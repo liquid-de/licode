@@ -1,29 +1,29 @@
 # Licode plan review
 
-Reviewed 2026-12-14, updated the same day after checking against the installed Claude Code 2.1.346 and Codex 0.177.4 and the current Claude Code documentation. The plan has a clear product direction, staged releases, capability-gated adapters, and explicit local-only history.
+Updated 2026-12-14. This review records decisions and pending verification against [the implementation plan](PLAN.md).
 
-Each item has a status: **open** items must be resolved in `docs/design.md` (written in Phase 0) before the affected phase is implemented; **in plan** items are now reflected in `docs/PLAN.md`, sometimes with a design decision still to make; **resolved** items need nothing further.
+**Resolved** means the product decision is settled. **In plan** identifies work that still requires design, compatibility or release checks. **Open** marks a decision still needed. The engineering checklist tracks verification separately from product decisions.
 
 | # | Item | Status |
 |---|---|---|
-| 1 | Own the mode definitions and define native Auto | in plan (ownership settled, native Auto design deferred) |
+| 1 | Own the mode definitions and define native Auto | in plan |
 | 2 | Make untrusted-project startup fail closed | resolved |
 | 3 | Define exactly what the 0.1 diff represents | resolved |
 | 4 | Use consistent permission terminology | resolved |
 | 5 | Specify headless permission behavior and flags | resolved |
 | 6 | Scope raw-event logging and deletion | resolved |
 | 7 | Claude `-p` loads untrusted project hooks and MCP servers | in plan |
-| 8 | Runtime-reported cost is an estimate | in plan |
+| 8 | Runtime-reported cost is an estimate | resolved |
 | 9 | Interactive terminal and executable naming | resolved |
-| 10 | Rule importer syntax | in plan |
-| 11 | License, provider discovery and authentication | Decisions settled, release checks pending |
-| 12 | Child sessions across models and providers | in plan, proposed for 1.1 |
+| 10 | Rule importer syntax | resolved |
+| 11 | License, provider discovery and authentication | in plan |
+| 12 | Child sessions across models and providers | in plan |
 
 ## High priority
 
 ### 1. Own the mode definitions and define native Auto (in plan)
 
-Claude's Auto mode uses a classifier model to review actions; it is not simply an allowlist or a no-prompt switch. Even in Auto, Claude still prompts for explicit ask rules, `AskUserQuestion`, MCP tools that require user interaction, writes to protected paths, certain critical-path removals, and reads from network paths. The plan describes Auto in Claude's vocabulary, but does not yet specify how Licode's own engine will implement it.
+Claude's Auto reviewer can still leave individual requests for the user, including explicit ask rules and tools that need user input. Keep the approval UI available.
 
 **Decision.** Licode owns the permission mode definitions, and the initial interface uses Claude Code's mode names. Each adapter delegates to the runtime when its behavior satisfies the Licode definition. Auto still uses approval cards for requests that need a human decision.
 
@@ -33,25 +33,43 @@ Claude's Auto mode uses a classifier model to review actions; it is not simply a
 
 **Decision.** Both products check trust before launch. An untrusted project can use chat only when the runtime can keep project configuration inactive. Otherwise both interactive interfaces disable **Open restricted** and headless runs exit before launching the agent. The interactive interfaces also offer **Cancel** and **Trust project**.
 
-Licode remembers trust across restarts and allows revocation in Settings. Each project hook and MCP server needs its own approval, renewed if its definition changes. Even in trusted projects, Licode blocks a launch that would activate unapproved entries. Phase 0 verifies which runtime versions can meet these requirements.
+Licode remembers trust across restarts and allows revocation in Settings. Independent approvals cover hooks, MCP servers, helpers, notifications, environment overrides and routing changes. Include inherited sources and revalidate live changes before activation. Block runtimes that cannot enforce these conditions.
 
 ### 3. Define exactly what the 0.1 diff represents (resolved)
 
-**Decision.** In 0.1, the default **Session** view shows net changes since session start, including concurrent edits from other processes. **Working tree** shows all current Git changes, including pre-existing staged, unstaged and untracked work. Both views support per-file and overall review.
+**Decision.** In 0.1, the default **Session** view shows net changes since session start, including concurrent edits from other processes. **Working tree** shows all current Git changes, including pre-existing staged, unstaged and untracked work. Outside Git, offer only Session. Apply exclusions and memory limits, with metadata for binary and oversized files. Both views support per-file and overall review.
 
 **Deferred.** Add **Agent**, **External** and **Mixed** labels when Licode can track attribution reliably. Allow selective reversal only when Licode can preserve pre-existing work and subsequent edits.
 
 ### 7. Claude `-p` loads untrusted project hooks and MCP servers (in plan)
 
-Claude's headless documentation says that without `--bare`, `claude -p` runs the hooks in a project's `.claude/settings.json` and connects the servers in its `.mcp.json` even in a folder that was never trusted, with no trust dialog and no per-server prompt. Licode's trust prompt is therefore the only gate for the Claude adapter, and "Licode never answers a runtime trust prompt" does not apply because no prompt appears. `--bare` skips that discovery but authenticates only with `ANTHROPIC_API_KEY`, so it does not work with the user's subscription sign-in.
+Claude print mode can activate hooks, helpers, environment settings and MCP servers before Licode receives an approval request. Check the effective configuration for each supported launch path, including inherited sources and runtime reloads.
 
-**Verification planned.** Phase 0 checks `--safe-mode`, `--setting-sources`, `--strict-mcp-config` with `--mcp-config`, and `--settings` under subscription sign-in. The desktop and CLI checks cover restricted startup, separate approvals, changed definitions and revoked trust.
+**Verification planned.** Start with `--setting-sources user` under subscription sign-in and verify any additional flags needed to isolate project settings. Explain which personal customizations are lost if the verified fallback requires `--safe-mode`.
 
-### 12. Child sessions across models and providers (in plan)
+## Engineering checks
 
-**Decision.** A parent agent can delegate work to multiple child sessions with independent model and provider choices. The [delegation design](PLAN.md#child-sessions-across-models-and-providers) uses Astra planning and Claude Opus workers as an example. Licode coordinates the children and returns their results to the original parent session.
+Each row tracks work to verify before its target milestone. Record Phase 0 evidence by runtime version in `docs/capabilities.md` and implementation choices in `docs/design.md`.
 
-**Verification planned.** Check parent and child capabilities separately. Confirm permission limits, explicit provider selection, offline and temporary sessions, isolated parallel edits, cancellation, failure reporting and usage accounting. The proposed first release supports one level of delegation.
+| ID | Target | Verification still due |
+|---|---|---|
+| E01 | Phase 0 | Check ancestor and nested configuration, including startup from a subdirectory. |
+| E02 | Phase 0 | Exercise helper commands, notifications, environment changes and provider URL overrides with independent approvals. |
+| E03 | Phase 0 | Confirm that live reload cannot activate changed entries ahead of approval. |
+| E04 | Phase 0 | Verify restricted launch with user settings retained where possible and document broader fallback effects. |
+| E05 | Phase 0 | Check Claude host prompt delivery and immediate unattended denial in each available mode. |
+| E06 | Phase 0 | Verify Codex token isolation across subprocesses, tools, hooks and MCP servers using a synthetic value. |
+| E07 | Phase 0 | Compare FTXUI and a line-oriented terminal, including resize, input preservation and restoration after interruption. |
+| E08 | Phase 0 | Verify parent tool registration or internal MCP bridge separately from child execution. |
+| E09 | 0.1a | Check filtered executable search paths, override errors, symlinks and `doctor` exit codes 0, 1 and 2. |
+| E10 | 0.1a | Check successful plan delivery, recovered denials, terminal failures and JSON denial records. |
+| E11 | 0.1a | Verify private configuration permissions and in-memory session boundaries. |
+| E12 | 0.1b | Check subcommand precedence, explicit paths, path typos and `/model` availability. |
+| E13 | 0.1b | Exercise snapshot budgets, ignored output, binary files and non-Git folders. |
+| E14 | 0.1 | Check integrated desktop and terminal behavior, license, applicable Anthropic terms, branding and built-in login choices. |
+| E15 | 0.2 | Verify opaque host ID, issued client ID, matching client names, OAuth renewal, thread resume and sign-out. |
+| E16 | 0.3 | Verify Claude's `--no-session-persistence`, other adapters' history behavior and temporary-session disclosures. |
+| E17 | 1.0 | Verify direct Gemini tool calls and offline local coding. |
 
 ## Medium priority
 
@@ -65,7 +83,7 @@ The plan uses **permission mode** for the selected mode, **approval request** fo
 
 Since Claude Code 2.1.302, `claude -p` defaults to Manual when no mode is configured. Licode passes the selected mode explicitly and denies any remaining request for human approval immediately. Substituting Claude's separate `dontAsk` mode could change which actions are allowed.
 
-The [headless CLI contract](PLAN.md#headless-cli-behavior) defines stable exit codes across backends and reserves stdout for `text`, `json` or `stream-json`. Diagnostics go to stderr. A denied action leads to exit code `3` only if permissions prevent completion.
+The [headless CLI contract](PLAN.md#headless-cli-behavior) uses structured outcomes. Successful completion or plan delivery returns `0`, an explicit terminal permission failure returns `3`, and an unclassified failure returns `1`. Record reported denials even on success. A denied transition from a delivered plan to implementation leaves the run in Plan mode.
 
 ### 6. Scope raw-event logging and deletion (resolved)
 
@@ -75,11 +93,11 @@ In 0.1, Developer mode shows sanitized events in memory. In 0.3, add saved histo
 
 Deletion covers Licode's transcript, associated attachments, diffs, tool output, diagnostics and index entries. Project files and worktrees are preserved. Explain independent runtime history and the limits of logical deletion in SQLite and WAL files.
 
-### 8. Runtime-reported cost is an estimate (in plan)
+### 8. Runtime-reported cost is an estimate (resolved)
 
 Claude's `total_cost_usd` and per-model cost breakdown are client-side estimates that can differ from the actual bill. The documentation does not say how they relate to subscription usage.
 
-**Resolution:** the plan labels runtime-reported cost by its source as an estimate, not a charge.
+**Decision.** Label Claude Code's cost as an estimate and preserve its source.
 
 ### 9. Interactive terminal and executable naming (resolved)
 
@@ -89,11 +107,11 @@ The 0.1 terminal streams responses, handles trust and approvals inline, supports
 
 ## Low priority
 
-### 10. Rule importer syntax (in plan)
+### 10. Rule importer syntax (resolved)
 
-The plan cited only `Bash(prefix:*)`. Claude documents the space form, `Bash(npm run test *)`, as the one its permission dialog writes; `:*` is an equivalent spelling recognized only at the end of a pattern. The space matters: `Bash(git commit*)` also matches `git commit-tree`.
+Claude accepts both `Bash(npm run test *)` and the trailing `:*` spelling. The space matters because `Bash(git commit*)` also matches `git commit-tree`.
 
-**Resolution:** the importer accepts both forms with Claude's word-boundary semantics.
+**Decision.** The importer preserves word boundaries for both spellings and reports unsupported rules.
 
 ### 11. License, provider discovery and authentication (in plan)
 
@@ -103,7 +121,13 @@ Claude Code handles its own sign-in. In 0.2, use the open-source Sign in with Ch
 
 **Release checks.** Confirm the root license and applicable Anthropic integration conditions before 0.1. Verify OpenAI registration, eligibility and credential lifecycle before 0.2. Verify Gemini tool use and offline local coding before 1.0.
 
-## Architecture note (resolved)
+## Architectural features
+
+### 12. Child sessions across models and providers (in plan)
+
+Astra is an illustrative planning model in the [delegation example](PLAN.md#child-sessions-across-models-and-providers). Resolve actual model IDs from configured providers. The proposed 1.1 release uses one level of children and a shared orchestration component. Parent adapters need a verified tool interface or private MCP bridge. Check permissions, offline and temporary sessions, isolated parallel edits, cancellation, failure reporting and usage accounting.
+
+### Product layout (resolved)
 
 The plan keeps `licode-cli/` and `licode-desktop/` as distinct top-level product folders backed by a shared `licode-core/`, with separate executable and install targets.
 
@@ -114,3 +138,12 @@ The plan keeps `licode-cli/` and `licode-desktop/` as distinct top-level product
 - Claude Code headless mode: <https://code.claude.com/docs/en/headless>
 - Claude Code CLI reference: <https://code.claude.com/docs/en/cli-reference>
 - OpenAI Codex app-server integration overview: <https://developers.openai.com/blog/codex-as-a-platform>
+- [Claude project configuration and reloads](https://code.claude.com/docs/en/settings)
+- [Claude instruction discovery](https://code.claude.com/docs/en/memory)
+- [Anthropic legal and compliance guidance](https://code.claude.com/docs/en/legal-and-compliance)
+- [Sign in with ChatGPT](https://developers.openai.com/siwc/quickstart)
+- [Open-source registration and host IDs](https://developers.openai.com/siwc/token-sharing-open-source)
+- [Codex app-server authentication](https://developers.openai.com/siwc/token-sharing-open-source/codex-app-server)
+- [Gemini API compatibility](https://ai.google.dev/gemini-api/docs/openai)
+- [Ollama compatibility](https://docs.ollama.com/api/openai-compatibility)
+- [LM Studio compatibility](https://lmstudio.ai/docs/developer/openai-compat)

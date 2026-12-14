@@ -11,7 +11,7 @@ The first releases run the installed Claude Code and Codex binaries. Claude Code
 - Repository: `liquid-de/licode`, `~/liquid-de/licode`, branch `main`
 - Run `licode` for interactive work, `licode -p "…"` for automation or `licode-desktop` for the Qt desktop app.
 
-A parent session can plan work and spawn child sessions using different models, providers and runtimes. For example, an Astra session can delegate two independent tasks to Claude Opus agents and review their results in the original conversation.
+A parent session can plan work and spawn child sessions using different models, providers and runtimes. For example, an Astra session can delegate two independent tasks to Claude Opus agents and review their results in the original conversation. Throughout this plan, Astra is an illustrative name for the user's chosen planning model. Its provider, runtime and model ID come from the active connection.
 
 ## Repository layout
 
@@ -20,6 +20,7 @@ Keep the two products in distinct top-level folders, with shared agent behavior 
 ```text
 licode/
   licode-core/       shared events, sessions, capabilities, permissions, backends, storage
+    orchestration/   parent and child sessions, task dispatch, context and results
   licode-cli/        interactive terminal UI and headless output for `licode`
   licode-desktop/    Qt Widgets `licode-desktop` app and desktop-only UI
   protocol/          pinned backend protocol schemas and fixtures
@@ -47,14 +48,20 @@ Use **GPL-3.0-or-later** for Licode's core, CLI and desktop. Include the GPLv3 t
 
 Before building the desktop and terminal interfaces, make small scripts against the installed Claude Code 2.1.346 and Codex 0.177.4 binaries. Verify streaming, approval callbacks, interrupt, model and permission changes, resume/fork, headless output, authentication status, and whether project settings can be kept inactive for an untrusted folder. Capture exact command lines, sample messages, version, and unsupported cases.
 
-For Claude, test `--safe-mode`, `--setting-sources`, `--strict-mcp-config` with `--mcp-config`, and `--settings` with the actual `-p` invocation and subscription sign-in. Record which project settings, instructions, hooks and MCP servers each combination loads. Check `--bare` separately given its authentication requirements. For Codex, test the equivalent for project `.codex/` config and `AGENTS.md`. Record whether each runtime version can enforce restricted startup and individual hook and server approvals in trusted projects.
+For Claude, exercise the actual `-p` invocation under subscription sign-in. Start restricted-mode checks with `--setting-sources user` and verify whether `--strict-mcp-config` with an explicit `--mcp-config` and `--settings` are needed. Check `--safe-mode` as a broader fallback and record which user customizations it disables. Check `--bare` separately, including authentication and any settings still loaded. For Codex, check project `.codex/` configuration and `AGENTS.md`. Cover inherited files, restricted launch, individual approvals and changes during a running session.
+
+Verify Claude's prompt routing for Manual, Accept edits, Auto and Plan where available. In interactive sessions test `--permission-prompts host` with the SDK control channel or `--permission-prompt-tool stdio`. Confirm that a request reaches Licode and that both acceptance and denial reach Claude. For headless runs verify `--permission-prompts none` immediately denies remaining prompts while preserving the selected mode. Capture structured success, denied calls, plan delivery, cancellation and terminal failure. Verify `--no-session-persistence` for temporary sessions.
+
+Use a synthetic credential to check Codex process isolation before any live sign-in. Verify that shell commands, tools, hooks and MCP servers cannot inherit the token even when project settings change. Record which controls enforce this per version. Check parent delegation and child execution capabilities separately, including tool registration or an internal MCP bridge.
+
+Evaluate FTXUI against a small line-oriented terminal prototype. Compare input preservation during streaming, resizing, inline approvals, Ctrl+C and terminal restoration. Record the choice in `docs/design.md` and keep the CLI independent of Qt Widgets.
 
 For Codex, generate and retain the app-server schema under `protocol/codex/<tested-version>/`. The generated schema must be treated as version-specific. For Claude, retain representative stream-json and control-protocol fixtures. Write:
 
 - `docs/capabilities.md`: supported capabilities by runtime and tested version.
 - `docs/design.md` covers canonical events, permission modes and mappings, project trust, session records, diffs, usage and transcript retention. Document how each adapter preserves the selected mode, maps outcomes to the headless exit codes below and handles its own history during temporary sessions. Cover interactive terminal input, interruption, approvals and the session handoff between terminal and desktop.
 
-Before 0.1 ships, include the root license and review the Claude Code integration against Anthropic's applicable Commercial Terms and distribution conditions. Before 0.2 ships, verify OpenAI client registration, eligibility, token renewal and sign-out for the open-source flow. Record the results and any limitations in the release documentation.
+Before 0.1 ships, include the root license and review Anthropic's Commercial Terms for the product integration and the applicable Consumer Terms for individual subscriptions. Check trademark and logo rules, preserve the unmodified binary and all built-in authentication methods, and document who authenticates and pays for usage. Before 0.2 ships, verify OpenAI registration, eligibility, token renewal and sign-out. Record findings and limitations in the release documentation.
 
 **Phase 0 exit gate.** Verify each capability or mark it unsupported. Demonstrate the 0.1 and 0.2 workflows with the Claude and Codex process-control spikes. Review `docs/design.md` with the user before phase 1.
 
@@ -69,11 +76,13 @@ Before 0.1 ships, include the root license and review the Claude Code integratio
 | 1.0 | Ollama, LM Studio and compatible local servers | Connect to a user-selected endpoint with a locally installed model. Credentials are optional for servers that allow anonymous access. |
 | 1.x | Anthropic Messages, OpenAI Responses and the native Gemini API | Use the corresponding provider's API key for dedicated protocol support. |
 
-**Executable discovery.** Both products use `licode-core/` to resolve `claude` and `codex`. Use a user-configured absolute path first. Otherwise search `PATH` with `QStandardPaths::findExecutable()`, then `~/.local/bin`, `~/.npm-global/bin`, `/usr/local/bin` and `/usr/bin` in order. Resolve paths outside the project context and exclude project-controlled overrides. Report an invalid explicit path and let the user correct or clear it. A missing backend disables only that backend.
+**Executable discovery.** Both products resolve `claude` and `codex` through `licode-core/` before invoking even a version or login check. Prefer an explicit absolute path from user settings. Otherwise search a filtered `PATH` using `QStandardPaths::findExecutable()`, then `~/.local/bin`, `~/.npm-global/bin`, `/usr/local/bin` and `/usr/bin` in order. Skip empty and relative entries. Exclude directories and binaries inside the project root, checking both the original and symlink-resolved paths. Apply the same exclusions to overrides. Reject project-supplied overrides and report an invalid user override so the user can correct or clear it. A missing backend disables only that backend.
 
 **Settings → Providers** shows each provider's status, executable path and version or endpoint URL, authentication state and available models. Offer path or URL overrides, a connection check and setup guidance. Share these settings with the CLI. `licode doctor` reports discovery results, versions, compatibility, authentication status and configuration problems with secrets redacted. It works before sign-in and without an active project.
 
-**Credentials.** Preserve Claude Code's built-in login choices and let the user authenticate directly with Anthropic. Keep Claude subscription access within that binary. From 0.2, store Licode's own OAuth credentials and subsequent provider keys in KWallet via QtKeychain. Scope each credential to its provider and endpoint. Keep secrets out of command arguments, project files, diagnostics and tool environments. A locked wallet affects only connections that need stored credentials.
+`licode doctor` exits with `0` when diagnostics complete with at least one usable backend and no critical configuration error, `1` for a failed diagnostic run, critical configuration error or no usable backend, and `2` for invalid arguments. Missing optional backends appear as individual findings.
+
+**Credentials.** Preserve Claude Code's built-in login choices and let the user authenticate directly with Anthropic. Keep Claude subscription access within that binary. From 0.2, store Licode's own OAuth credentials and subsequent provider keys in KWallet via QtKeychain. Scope each credential to its provider and endpoint. Keep secrets out of command arguments, project files, diagnostics and tool environments. A locked wallet affects only connections that need stored credentials. The Codex adapter passes `ACCESS_TOKEN` only to its app-server process via a dedicated environment. Pin the downstream environment and provider destination outside project control. Disable this authentication path if the runtime cannot prevent credentials from reaching tools, shells, hooks or MCP servers.
 
 See [Anthropic's integration conditions](https://code.claude.com/docs/en/legal-and-compliance), [OpenAI's sign-in options](https://developers.openai.com/siwc/quickstart) and [Codex app-server authentication](https://developers.openai.com/siwc/token-sharing-open-source/codex-app-server).
 
@@ -121,12 +130,12 @@ Running `licode` in a terminal opens a conversation in the current folder. Show 
 | `licode --help` | Print usage and exit. |
 | `licode doctor` | Diagnose provider setup and exit. |
 
-A single positional argument naming an existing directory selects that project. Use `-C` to make the directory explicit and treat the remaining argument as a prompt. If an interactive invocation lacks a terminal, print guidance to use `-p` on stderr and exit with code `2` before starting an agent.
+Parse options before interpreting positional text. The value of `-p` is always a prompt. For interactive use, resolve a reserved subcommand first, then an explicit `-C` directory, then an existing directory, then a natural-language prompt. With `-C`, the remaining argument is a prompt. Use `licode -C ./doctor` for a folder named `doctor`. An invalid `-C` directory or missing path beginning with `/`, `./`, `../` or `~/` returns `2` before agent launch. If an interactive invocation lacks a terminal, print guidance to use `-p` on stderr and exit with code `2`.
 
 Stream assistant text and tool progress while preserving input. Show pending approvals inline with the proposed action and the choices the runtime supports. Ctrl+C interrupts an active turn and returns to the prompt. Cancel any pending approval for that turn. Restore terminal settings on exit.
 
-- **0.1** supports `/help`, `/permissions`, `/plan`, `/diff`, `/clear` and `/exit`. `/clear` starts a fresh conversation and preserves saved history. `/diff` opens the Session view with access to Working tree.
-- **0.2** adds `/model` for runtime-supported model switching, `/cost` for available usage figures and improved terminal rendering.
+- **0.1** supports `/help`, `/model` (where supported), `/permissions`, `/plan`, `/diff`, `/clear` and `/exit`. `/clear` starts a fresh conversation and preserves saved history. `/diff` opens the Session view with access to Working tree.
+- **0.2** adds `/cost` for available usage figures and improved terminal rendering.
 - **0.3** adds `/resume` and shared saved sessions. Either interface can inspect the transcript and diffs. Only one interface drives a session at a time. Release control before continuing in the other interface, reusing the existing session and diff baseline.
 - **1.0** brings the native engine to the terminal and adds richer input editing and transcript navigation.
 
@@ -146,14 +155,16 @@ Bypass requires **Allow bypass permissions** in the user's Licode settings and a
 
 `--output-format` selects `text` (default, human-readable response), `json` (one structured final result) or `stream-json` (one JSON event per line as work progresses). Reserve stdout for the selected format. Send diagnostics to stderr.
 
-All backends use the same exit codes. A denied tool call can be recoverable. If the agent completes the task through another permitted action, return `0`. Use `3` only when permissions prevent completion.
+Map the runtime's structured terminal outcome to the exit codes below. Use the specific cause of failure when reported. A denied tool call alone never determines the exit code. Include every reported denial in a redacted `denials` array in JSON and emit corresponding events in stream JSON, including on successful runs. Mark incomplete denial reporting when the runtime lacks visibility. Never infer completion from assistant prose.
+
+For Plan mode, a successfully delivered plan ends the task. Return `0` when a structured result confirms plan delivery and only the subsequent request to begin implementation was denied. Stay in Plan mode. Preserve any independent cancellation or failure.
 
 | Exit code | Outcome |
 |---|---|
-| `0` | Task completed successfully |
-| `1` | General failure |
+| `0` | Structured success, including recovery after a denied action or successful plan delivery |
+| `1` | Unclassified failure or missing terminal result |
 | `2` | Invalid arguments, including unknown flag values |
-| `3` | Permissions blocked completion, including a missing Bypass opt-in |
+| `3` | Explicit terminal permission failure or missing Bypass opt-in |
 | `4` | Authentication failed |
 | `5` | Backend unavailable or incompatible |
 | `6` | Backend cannot support the requested permission mode |
@@ -165,13 +176,13 @@ All backends use the same exit codes. A denied tool call can be recoverable. If 
 
 `licode-core/` checks trust before either product starts or resumes an agent in a project. This includes the desktop's use of `claude -p`, which can run project hooks and connect MCP servers before the user sees an approval card. Tool permission modes, including Bypass, cannot override project trust. Licode leaves any runtime trust prompts to the user.
 
-For an unfamiliar folder, both interactive interfaces show its resolved path and list detected project configuration before launching the runtime. Inspect `CLAUDE.md`, `CLAUDE.local.md`, `AGENTS.md`, project settings and permission rules, `.codex/`, `.mcp.json`, hooks, skills, custom commands, subagents and plugins without executing them. Offer three choices.
+For an unfamiliar folder, both interactive interfaces show its resolved path and list detected project configuration before launching the runtime. Inspect `CLAUDE.md`, `CLAUDE.local.md`, `AGENTS.md`, project settings and permission rules, `.codex/`, `.mcp.json`, hooks, skills, custom commands, subagents and plugins without executing them. Include ancestor files up to each runtime's discovery boundary, inherited settings and nested sources loaded as the agent enters subdirectories. Show each source path and distinguish project entries from user and managed settings. Offer three choices.
 
 - **Cancel** leaves the agent stopped.
-- **Open restricted** allows chat with all project configuration and automatic instruction loading disabled. Disable this choice and explain why if the adapter cannot enforce these limits for the current runtime version.
-- **Trust project** enables project instructions, settings, rules and skills. Each project hook and MCP server still requires separate approval. If the runtime cannot keep unapproved entries inactive, block that launch and explain which entries are affected.
+- **Open restricted** allows chat while suppressing project and inherited workspace configuration, including automatic instructions. Preserve personal configuration where isolation is verified. Explain any broader fallback that disables personal customizations. Disable this choice if the adapter cannot enforce the boundary.
+- **Trust project** enables project instructions and ordinary settings, rules and skills. Require separate approval for each hook, MCP server, command or credential helper, notification command, environment override, provider URL change and other executable or routing entry, including entries inside skills or plugins. Show the source and effective action with secrets masked. Project settings cannot override Licode's credential isolation or grant Bypass.
 
-Starting in 0.1, save trust locally per resolved project root across restarts. Settings lets the user revoke trust and clear the associated approvals. Bind each approval to the hook or server definition. A changed definition requires fresh approval before it can run.
+Starting in 0.1, save trust per resolved project root. Bind each approval to the source, entry and effective definition. Revoking trust clears associated approvals. Recheck before launch, resume and activation of changed or newly discovered configuration. Invalidate changed entries and require fresh approval. Prevent unapproved changes taking effect by using controlled configuration or disabling runtime reload. A file watcher alone can react too late. Block launch or stop the affected runtime if the boundary cannot be maintained.
 
 The headless CLI uses the same saved decisions. For an untrusted folder, `licode -p` uses restricted startup when verified. If the selected runtime cannot enforce the required restrictions, exit before launch with code `7` and a clear diagnostic on stderr.
 
@@ -185,6 +196,8 @@ Switching runtimes creates a linked session with a visible, editable handoff sum
 
 `licode-core/` coordinates delegation. The parent keeps its model, conversation and project while each child gets its own session ID, parent ID, task, runtime, provider, model, transcript and execution status. Several children may use the same model or different ones. Resolve model names from the user's available connections.
 
+In `licode-core/orchestration/`, the agent manager owns child lifecycles, the task dispatcher schedules work, the context builder scopes input, and the result collector returns outcomes. A delegation bridge exposes these actions through runtime-supported tools or a private, session-scoped MCP server. This server can ship independently of the general MCP client. Register it only for verified parent runtimes and bind requests to the parent session and its permissions.
+
 **Example workflow.** Ask Astra to plan a sidebar redesign, assign the layout and keyboard navigation to separate Claude Opus sessions, then review the combined changes. Astra can delegate read-only research while in Plan mode. After the user approves implementation and selects an editing mode, Astra starts the two coding sessions in parallel. Each returns a summary, proposed changes, checks performed and outstanding issues. Astra reviews the results and reports any conflicts or incomplete work in the parent conversation.
 
 - **Delegation.** Let the user choose a worker model per task or let the parent select from an approved set. The parent can start, inspect, await and cancel children through structured actions. Verify these capabilities independently for each runtime. An adapter that only supports running a child can still receive tasks. If a requested model is unavailable, identify the blocked task and let the user choose another model.
@@ -194,7 +207,11 @@ Switching runtimes creates a linked session with a visible, editable handoff sum
 
 ### Workspace changes and diffs
 
-In 0.1, run Claude in the opened working tree. Before the agent starts, capture the current file contents, including existing edits and untracked files, as the session baseline. Keep the baseline fixed across turns. The desktop and interactive terminal offer two views.
+In 0.1, run Claude in the opened working tree. Establish the baseline before the first turn and keep it fixed across turns. Use existing Git object IDs for clean tracked files and in-memory snapshots for modified, staged or untracked text. Compare working file contents and record index state separately so pre-existing edits stay distinguishable. Include tracked files even when ignore patterns match. Exclude ignored untracked files, Git internals and untracked build or dependency directories such as `build/` and `node_modules/`. Leave Git's object store, index and working files untouched during capture.
+
+Outside Git, use a filesystem snapshot with the same build and dependency exclusions and applicable ignore patterns. Offer Session only and explain why Working tree is unavailable. For all folders, apply configurable per-file and total memory caps. Show metadata and a reason for binary, oversized or budget-excluded files. Mark incomplete comparisons explicitly and omit unavailable line counts. Keep snapshots in memory in 0.1, 0.2 and temporary sessions. From 0.3 persist permitted baseline data with saved diffs under the same privacy and deletion rules. If the original baseline is unavailable on resume, mark the comparison unavailable.
+
+In Git projects, the desktop and interactive terminal offer two views.
 
 - **Session** (default) shows net changes since session start, including edits from other processes. If a file already had changes when the session began, only subsequent differences appear. Restoring a file to its starting contents removes it from this view.
 - **Working tree** shows current Git changes across the checkout, including pre-existing staged, unstaged and untracked work. Show staged and unstaged changes separately when both affect the same file.
@@ -205,7 +222,18 @@ In a later release, label changes **Agent** for confirmed agent edits, **Externa
 
 ### Privacy, storage and deletion
 
-Both products use the same policy in `licode-core/`. Licode keeps session content in memory in 0.1 and 0.2. From 0.3, store saved history locally under `~/.local/share/licode`. Create directories with mode 0700 and files, including SQLite databases and WAL files, with mode 0600.
+Both products use the same policy in `licode-core/`. Follow the user's XDG directories with these default locations. Create private directories with mode `0700` and files with mode `0600`, including SQLite and its WAL files.
+
+| First release | Location | Contents |
+|---|---|---|
+| 0.1 | `~/.config/licode/settings.json` | User preferences, including Bypass opt-in and diff limits |
+| 0.1 | `~/.config/licode/providers.json` | Executable paths, endpoint settings and later non-secret registration IDs |
+| 0.1 | `~/.config/licode/trust.json` | Resolved roots and approval fingerprints |
+| 0.2 | KWallet via QtKeychain | Licode-managed OAuth credentials and subsequent provider keys |
+| 0.3 | `~/.local/share/licode/` | `sessions/`, `attachments/` and `index.sqlite` |
+| 1.0 | `~/.local/state/licode/diagnostics/` | Optional sanitized diagnostic logs |
+
+Licode keeps conversation content and diffs in memory in 0.1 and 0.2. Persistent configuration contains no transcript content or secret values.
 
 **Settings → Privacy & Storage** starts with these defaults as each feature ships.
 
@@ -223,7 +251,7 @@ Saved history includes prompts, assistant responses, tool calls, permission deci
 
 **Redaction.** Before storage, indexing, diagnostic logging or debug display, replace detected API keys, authentication tokens, passwords and authorization header values with `[REDACTED]`. Apply this to tool arguments, output, diffs and event payloads, including values split across stream chunks. Exclude environment dumps and private reasoning. Omit diagnostic fields that cannot be safely sanitized. Explain the limits of automatic detection. Add user-defined redaction patterns in 1.0.
 
-**Temporary sessions.** When history is disabled or the user selects **Temporary session**, keep Licode session data in memory only. Skip transcript files, saved attachments, index entries and disk diagnostics for that session, even in Developer mode. Discard session data on close. Disclose any independent history the selected runtime may retain before the session starts.
+**Temporary sessions.** When history is disabled or the user selects **Temporary session**, keep Licode session data in memory only. Skip transcript files, saved attachments, index entries and disk diagnostics for that session, even in Developer mode. Discard session data on close. For the Claude adapter, pass `--no-session-persistence` in print mode where verified. Disable equivalent runtime persistence when supported. Disclose any remaining independent history the selected runtime may retain before the session starts.
 
 **Developer mode.** Inspect sanitized backend events in memory by default. From 1.0, allow explicit opt-in to disk logging for saved sessions. Automatically delete diagnostic logs after seven days, independently of transcript retention.
 
@@ -237,6 +265,13 @@ Show three separate usage figures: tokens reported by the runtime; cost reported
 
 Use C++20, Qt 6 Widgets, KF6/ECM, CMake, and Ninja. Start with a plain KDE window and color scheme; defer glass styling.
 
+| Internal stage | Deliverable |
+|---|---|
+| 0.1a | Shared core, Claude adapter, trust enforcement, redaction, discovery, `doctor` and headless output |
+| 0.1b | Interactive terminal with streaming, inline approvals, interruption, slash commands and diffs |
+| 0.1c | Desktop interface, trust controls, approval cards and both diff views |
+| 0.1 release | Integrated verification of both products against the same contracts |
+
 - `licode-core/`: versioned events, capabilities, permission modes, in-memory session, shared redaction, backend interface, and Claude adapter.
 - `licode-desktop/`: session list, transcript cards, composer, model/permission-mode pickers, approval and diff cards, trust prompt, and sanitized in-memory debug view in Developer mode.
 - `licode-cli/` runs the interactive terminal by default and supports unattended `licode -p` with stable `text`, `json` and `stream-json` formats.
@@ -247,7 +282,7 @@ Use C++20, Qt 6 Widgets, KF6/ECM, CMake, and Ninja. Start with a plain KDE windo
 2. Approve or deny through desktop cards and inline terminal prompts matching the runtime's actual request.
 3. Interrupt a turn and change model/permission mode only where the capability map permits it.
 4. Open the default Session diff and switch to Working tree. Verify per-file and overall comparisons, expandable sections and line counts without changing files or staging.
-5. Both products enforce the project trust rules before launch. Trust survives restart, revocation restores restricted behavior, and changed hook or server definitions require fresh approval.
+5. Verify inherited configuration, per-entry approval, live changes and revocation in both products. Verify that saved trust survives a restart and changed entries stay inactive until reapproved.
 6. Developer mode shows sanitized unknown events in memory. Confirm that Licode writes no session content or raw event payloads to disk.
 7. Verify the headless Manual default, explicit modes, both Bypass requirements, and immediate denial of unanswered approvals. Check recoverable and blocking denials, stable exit codes, versioned JSON output and separation of stdout and stderr.
 8. Parser fixtures cover partial messages, malformed/unknown messages, stderr noise, and process termination. The README describes 0.1 honestly.
@@ -257,7 +292,11 @@ Use C++20, Qt 6 Widgets, KF6/ECM, CMake, and Ninja. Start with a plain KDE windo
 
 Add the Codex adapter in `licode-core/`, using `codex app-server` JSON-RPC over stdio and types generated from the schema captured for the tested version. Detect runtime versions at startup: tested versions run normally; untested versions warn and use only verified capabilities; known-incompatible versions disable the adapter with an explanation. Apply the same policy to Claude.
 
-Add KWallet integration and the official open-source Sign in with ChatGPT flow. Supply the authorized access token to the Codex app-server process using OpenAI's documented provider configuration. Licode handles renewal and restarts the server with the refreshed token when required. On sign-out, close the authenticated connection and remove Licode's stored credentials. Verify the flow in both products and handle expired sessions and unavailable credentials in headless mode.
+Add KWallet integration and the official open-source Sign in with ChatGPT flow. Licode registers its own client so users can authorize and manage its access separately. Explain that an existing Codex login may still require a separate Licode authorization.
+
+Before first sign-in persist a stable, opaque `ext_agent_host_id` for this host. Prefer an RFC 9278 JWK thumbprint URI, with a UUID as a supported alternative. Store the issued `client_id` against the relevant account and workspace. Use the same stable Licode identifier in registration's `agent_name_hint` and app-server initialization's `clientInfo.name`. Follow [OpenAI's registration guidance](https://developers.openai.com/siwc/token-sharing-open-source).
+
+Use the dedicated app-server environment described under [provider setup](#provider-setup-and-diagnostics). Keep refresh credentials in KWallet. On renewal restart app-server with the fresh access token, initialize it again and resume the saved thread where supported. On sign-out close the authenticated connection and remove Licode's stored credentials. Verify renewal, expiry and sign-out in both products, including headless authentication failure.
 
 The model picker reports Claude Code's own login status and Licode's ChatGPT connection separately. Verify model availability for the active account before treating a catalog entry as usable.
 
@@ -289,7 +328,7 @@ Implement the agent loop, Read/Write/Edit/Glob/Grep/Bash tools, Licode permissio
 
 In Phase 0, record which adapters can expose a delegation action to the parent model and which can run a child independently. In 0.3, reserve parent and task IDs in session storage. In 1.1, expose delegation to the native agent loop and verified parent adapters. Start with one level of children and a configurable concurrency limit.
 
-**Acceptance.** Use mock providers to verify that one parent can dispatch two tasks to a different provider, collect results in either order and continue its original conversation. Repeat with available live models, using Astra and Claude Opus when available. Check cancellation, a failed child, overlapping edits, Plan mode restrictions, offline operation and blocked transfers. Verify desktop and terminal visibility and include parent, child and task IDs in headless delegation events.
+**Acceptance.** Use mock providers to verify that one parent can dispatch two tasks to a different provider, collect results in either order and continue its original conversation. Repeat with available live models, recording the actual parent and worker model IDs. Check cancellation, a failed child, overlapping edits, Plan mode restrictions, offline operation and blocked transfers. Verify desktop and terminal visibility and include parent, child and task IDs in headless delegation events.
 
 ## Further extensions and polish
 
@@ -315,5 +354,9 @@ Manual 0.1/0.2 checks run `build/bin/licode-desktop` in a scratch git repo. Stre
 For the desktop diff check, start with staged and unstaged edits in one file and an existing untracked file. Session should start empty while Working tree shows all three changes. Have the agent edit the first file and use another editor to change both files. Check that Session includes only the net changes since launch, including overlapping edits, and that switching views leaves staging intact.
 
 Exercise both products with a scratch project containing a hook and an MCP server that leave observable startup markers. Check that neither runs in restricted mode or on project trust alone. Approve one entry at a time, restart, change its definition and revoke trust. Verify that only currently approved entries run. With an adapter that cannot enforce restricted startup, verify that both interactive interfaces disable **Open restricted** and the untrusted headless run exits before starting the agent.
+
+Repeat with a nested folder, inherited instructions, a command helper, an environment change and an endpoint override. Change an approved definition during a live turn and verify the replacement remains inactive. Exercise project-local and symlinked executable candidates with `licode doctor`. Confirm that malformed paths fail before launch and that `doctor` takes precedence over a same-named folder.
+
+Cover a non-Git folder, ignored output, a tracked file matching an ignore rule, binary content and an exhausted snapshot budget. Check structured outcomes for recovered denials, explicit permission failures, completed plans, interruption and unknown failures. Validate that synthetic credentials stay out of child tools and captured logs.
 
 Creating `liquid-de/licode` on GitHub and pushing are out of scope until explicitly requested.
