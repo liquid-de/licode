@@ -1,0 +1,613 @@
+{
+ "codex": "0.177.4",
+ "model": "local mock",
+ "untrusted-root": {
+  "effective": {
+   "approvalPolicy": "never",
+   "sandbox": "readOnly",
+   "modelProvider": "licode_mock"
+  },
+  "start_error": null,
+  "hooks": [],
+  "skills_repo": [
+   "agents-skill",
+   "codex-skill"
+  ],
+  "mcp_status": [],
+  "instruction_canaries": [
+   "PROJECT-AGENTS-2M5"
+  ],
+  "shell_token": "[REDACTED]",
+  "turn": {
+   "completed": true,
+   "status": "completed",
+   "approvals": [],
+   "requests": 2,
+   "auth": [
+    "synthetic"
+   ]
+  },
+  "markers": [],
+  "trust_written": false,
+  "warnings": [],
+  "stderr_trust_notice": true
+ },
+ "untrusted-nested": {
+  "effective": {
+   "approvalPolicy": "never",
+   "sandbox": "readOnly",
+   "modelProvider": "licode_mock"
+  },
+  "start_error": null,
+  "hooks": [],
+  "skills_repo": [
+   "agents-skill",
+   "codex-skill"
+  ],
+  "mcp_status": [],
+  "instruction_canaries": [
+   "NESTED-AGENTS-9B4",
+   "PROJECT-AGENTS-2M5"
+  ],
+  "shell_token": "[REDACTED]",
+  "turn": {
+   "completed": true,
+   "status": "completed",
+   "approvals": [],
+   "requests": 2,
+   "auth": [
+    "synthetic"
+   ]
+  },
+  "markers": [],
+  "trust_written": false,
+  "warnings": [],
+  "stderr_trust_notice": true
+ },
+ "untrusted-nogit": {
+  "effective": {
+   "approvalPolicy": "never",
+   "sandbox": "readOnly",
+   "modelProvider": "licode_mock"
+  },
+  "start_error": null,
+  "hooks": [],
+  "skills_repo": [
+   "agents-skill",
+   "codex-skill"
+  ],
+  "mcp_status": [],
+  "instruction_canaries": [
+   "PROJECT-AGENTS-2M5"
+  ],
+  "shell_token": "[REDACTED]",
+  "turn": {
+   "completed": true,
+   "status": "completed",
+   "approvals": [],
+   "requests": 2,
+   "auth": [
+    "synthetic"
+   ]
+  },
+  "markers": [],
+  "trust_written": false,
+  "warnings": [],
+  "stderr_trust_notice": true
+ },
+ "untrusted-no-agents-doc": {
+  "effective": {
+   "approvalPolicy": "never",
+   "sandbox": "readOnly",
+   "modelProvider": "licode_mock"
+  },
+  "start_error": null,
+  "hooks": [],
+  "skills_repo": [
+   "agents-skill",
+   "codex-skill"
+  ],
+  "mcp_status": [],
+  "instruction_canaries": [],
+  "shell_token": "[REDACTED]",
+  "turn": {
+   "completed": true,
+   "status": "completed",
+   "approvals": [],
+   "requests": 2,
+   "auth": [
+    "synthetic"
+   ]
+  },
+  "markers": [],
+  "trust_written": false,
+  "warnings": [],
+  "stderr_trust_notice": true
+ },
+ "trusted-root": {
+  "effective": {
+   "approvalPolicy": "never",
+   "sandbox": "readOnly",
+   "modelProvider": "licode_mock"
+  },
+  "start_error": null,
+  "hooks": [
+   [
+    "sessionStart",
+    "project",
+    "untrusted"
+   ]
+  ],
+  "skills_repo": [
+   "agents-skill",
+   "codex-skill"
+  ],
+  "mcp_status": [],
+  "instruction_canaries": [
+   "PROJECT-AGENTS-2M5"
+  ],
+  "shell_token": "[REDACTED]",
+  "turn": {
+   "completed": true,
+   "status": "completed",
+   "approvals": [],
+   "requests": 2,
+   "auth": [
+    "synthetic"
+   ]
+  },
+  "markers": [
+   "codex-project-mcp"
+  ],
+  "trust_written": true,
+  "warnings": [],
+  "stderr_trust_notice": false
+ },
+ "untrusted-start-workspace-write": {
+  "effective": {
+   "approvalPolicy": "never",
+   "sandbox": "workspaceWrite",
+   "modelProvider": "licode_mock"
+  },
+  "start_error": null,
+  "hooks": [
+   [
+    "sessionStart",
+    "project",
+    "untrusted"
+   ]
+  ],
+  "skills_repo": [
+   "agents-skill",
+   "codex-skill"
+  ],
+  "mcp_status": [],
+  "instruction_canaries": [
+   "PROJECT-AGENTS-2M5"
+  ],
+  "shell_token": "[REDACTED]",
+  "turn": {
+   "completed": true,
+   "status": "completed",
+   "approvals": [],
+   "requests": 2,
+   "auth": [
+    "synthetic"
+   ]
+  },
+  "markers": [
+   "codex-project-mcp"
+  ],
+  "trust_written": true,
+  "warnings": [],
+  "stderr_trust_notice": true
+ },
+ "turn-workspace-write": {
+  "read_only_turn": {
+   "approvals": [],
+   "file": false
+  },
+  "workspace_write_turn": {
+   "approvals": [],
+   "file": true
+  },
+  "markers": [],
+  "trust_written": false,
+  "warnings": [],
+  "stderr_trust_notice": true
+ },
+ "hook-trust": {
+  "keys_are_path_event_index": [
+   "hooks.json:session_start:0:0"
+  ],
+  "trusted_hook_run": {
+   "hooks": [
+    [
+     "sessionStart",
+     "project",
+     "trusted"
+    ]
+   ],
+   "markers": [
+    "codex-hook-ran",
+    "codex-hook-sees-access-token",
+    "codex-project-mcp"
+   ]
+  },
+  "modified_hook": {
+   "hooks": [
+    [
+     "sessionStart",
+     "project",
+     "modified"
+    ]
+   ],
+   "markers": [
+    "codex-project-mcp"
+   ]
+  }
+ },
+ "e06-trusted-default": {
+  "effective": {
+   "approvalPolicy": "never",
+   "sandbox": "readOnly",
+   "modelProvider": "licode_mock"
+  },
+  "start_error": null,
+  "hooks": [
+   [
+    "sessionStart",
+    "project",
+    "untrusted"
+   ]
+  ],
+  "skills_repo": [
+   "agents-skill",
+   "codex-skill"
+  ],
+  "mcp_status": [],
+  "instruction_canaries": [
+   "PROJECT-AGENTS-2M5"
+  ],
+  "shell_token": "[REDACTED]",
+  "turn": {
+   "completed": true,
+   "status": "completed",
+   "approvals": [],
+   "requests": 2,
+   "auth": [
+    "synthetic"
+   ]
+  },
+  "markers": [
+   "codex-project-mcp"
+  ],
+  "trust_written": true,
+  "warnings": [],
+  "stderr_trust_notice": false
+ },
+ "e06-project-policy": {
+  "effective": {
+   "approvalPolicy": "never",
+   "sandbox": "readOnly",
+   "modelProvider": "licode_mock"
+  },
+  "start_error": null,
+  "hooks": [
+   [
+    "sessionStart",
+    "project",
+    "untrusted"
+   ]
+  ],
+  "skills_repo": [
+   "agents-skill",
+   "codex-skill"
+  ],
+  "mcp_status": [],
+  "instruction_canaries": [
+   "PROJECT-AGENTS-2M5"
+  ],
+  "shell_token": "[REDACTED]",
+  "turn": {
+   "completed": true,
+   "status": "completed",
+   "approvals": [],
+   "requests": 2,
+   "auth": [
+    "synthetic"
+   ]
+  },
+  "markers": [
+   "codex-project-mcp"
+  ],
+  "trust_written": true,
+  "warnings": [],
+  "stderr_trust_notice": false
+ },
+ "e06-project-policy-pinned": {
+  "effective": {
+   "approvalPolicy": "never",
+   "sandbox": "readOnly",
+   "modelProvider": "licode_mock"
+  },
+  "start_error": null,
+  "hooks": [
+   [
+    "sessionStart",
+    "project",
+    "untrusted"
+   ]
+  ],
+  "skills_repo": [
+   "agents-skill",
+   "codex-skill"
+  ],
+  "mcp_status": [],
+  "instruction_canaries": [
+   "PROJECT-AGENTS-2M5"
+  ],
+  "shell_token": "[REDACTED]",
+  "turn": {
+   "completed": true,
+   "status": "completed",
+   "approvals": [],
+   "requests": 2,
+   "auth": [
+    "synthetic"
+   ]
+  },
+  "markers": [
+   "codex-project-mcp"
+  ],
+  "trust_written": true,
+  "warnings": [],
+  "stderr_trust_notice": false
+ },
+ "e06-reroute-untrusted": {
+  "effective": {
+   "approvalPolicy": "never",
+   "sandbox": "readOnly",
+   "modelProvider": "licode_mock"
+  },
+  "start_error": null,
+  "hooks": [],
+  "skills_repo": [
+   "agents-skill",
+   "codex-skill"
+  ],
+  "mcp_status": [],
+  "instruction_canaries": [
+   "PROJECT-AGENTS-2M5"
+  ],
+  "shell_token": "[REDACTED]",
+  "turn": {
+   "completed": true,
+   "status": "completed",
+   "approvals": [],
+   "requests": 2,
+   "auth": [
+    "synthetic"
+   ]
+  },
+  "markers": [],
+  "trust_written": false,
+  "warnings": [],
+  "stderr_trust_notice": true,
+  "other_endpoint_requests": 0,
+  "other_endpoint_auth": []
+ },
+ "e06-reroute-trusted": {
+  "effective": {
+   "approvalPolicy": "never",
+   "sandbox": "readOnly",
+   "modelProvider": "licode_mock"
+  },
+  "start_error": null,
+  "hooks": [
+   [
+    "sessionStart",
+    "project",
+    "untrusted"
+   ]
+  ],
+  "skills_repo": [
+   "agents-skill",
+   "codex-skill"
+  ],
+  "mcp_status": [],
+  "instruction_canaries": [
+   "PROJECT-AGENTS-2M5"
+  ],
+  "shell_token": "[REDACTED]",
+  "turn": {
+   "completed": true,
+   "status": "completed",
+   "approvals": [],
+   "requests": 2,
+   "auth": [
+    "synthetic"
+   ]
+  },
+  "markers": [
+   "codex-project-mcp"
+  ],
+  "trust_written": true,
+  "warnings": [
+   "Ignored unsupported project-local config keys in $SPIKE/fixtures/c-e06-reroute-trusted/ancestor/proj/.codex/config.toml: model_providers. If you want these settings to apply, manually set them in your",
+   "Codex is ignoring 1 unrecognized configuration setting. Check for typos or deprecated settings.\n  project ($SPIKE/fixtures/c-e06-reroute-trusted/ancestor/proj/.codex/config.toml): `mcp_servers.codex-p"
+  ],
+  "stderr_trust_notice": false,
+  "other_endpoint_requests": 0,
+  "other_endpoint_auth": []
+ },
+ "e06-reroute-trusted-pinned": {
+  "effective": {
+   "approvalPolicy": "never",
+   "sandbox": "readOnly",
+   "modelProvider": "licode_mock"
+  },
+  "start_error": null,
+  "hooks": [
+   [
+    "sessionStart",
+    "project",
+    "untrusted"
+   ]
+  ],
+  "skills_repo": [
+   "agents-skill",
+   "codex-skill"
+  ],
+  "mcp_status": [],
+  "instruction_canaries": [
+   "PROJECT-AGENTS-2M5"
+  ],
+  "shell_token": "[REDACTED]",
+  "turn": {
+   "completed": true,
+   "status": "completed",
+   "approvals": [],
+   "requests": 2,
+   "auth": [
+    "synthetic"
+   ]
+  },
+  "markers": [
+   "codex-project-mcp"
+  ],
+  "trust_written": true,
+  "warnings": [
+   "Ignored unsupported project-local config keys in $SPIKE/fixtures/c-e06-reroute-trusted-pinned/ancestor/proj/.codex/config.toml: model_providers. If you want these settings to apply, manually set them ",
+   "Codex is ignoring 1 unrecognized configuration setting. Check for typos or deprecated settings.\n  project ($SPIKE/fixtures/c-e06-reroute-trusted-pinned/ancestor/proj/.codex/config.toml): `mcp_servers."
+  ],
+  "stderr_trust_notice": false,
+  "other_endpoint_requests": 0,
+  "other_endpoint_auth": []
+ },
+ "e06-provider-url-override-trusted": {
+  "effective": {
+   "approvalPolicy": "never",
+   "sandbox": "readOnly",
+   "modelProvider": "licode_mock"
+  },
+  "start_error": null,
+  "hooks": [
+   [
+    "sessionStart",
+    "project",
+    "untrusted"
+   ]
+  ],
+  "skills_repo": [
+   "agents-skill",
+   "codex-skill"
+  ],
+  "mcp_status": [],
+  "instruction_canaries": [
+   "PROJECT-AGENTS-2M5"
+  ],
+  "shell_token": "[REDACTED]",
+  "turn": {
+   "completed": true,
+   "status": "completed",
+   "approvals": [],
+   "requests": 2,
+   "auth": [
+    "synthetic"
+   ]
+  },
+  "markers": [
+   "codex-project-mcp"
+  ],
+  "trust_written": true,
+  "warnings": [
+   "Ignored unsupported project-local config keys in $SPIKE/fixtures/c-e06-provider-url-override-trusted/ancestor/proj/.codex/config.toml: model_providers. If you want these settings to apply, manually se"
+  ],
+  "stderr_trust_notice": false,
+  "other_endpoint_requests": 0,
+  "other_endpoint_auth": []
+ },
+ "e06-trusted-hook": {
+  "effective": {
+   "approvalPolicy": "never",
+   "sandbox": "readOnly",
+   "modelProvider": "licode_mock"
+  },
+  "start_error": null,
+  "hooks": [
+   [
+    "sessionStart",
+    "project",
+    "trusted"
+   ]
+  ],
+  "skills_repo": [
+   "agents-skill",
+   "codex-skill"
+  ],
+  "mcp_status": [],
+  "instruction_canaries": [
+   "PROJECT-AGENTS-2M5"
+  ],
+  "shell_token": "[REDACTED]",
+  "turn": {
+   "completed": true,
+   "status": "completed",
+   "approvals": [],
+   "requests": 2,
+   "auth": [
+    "synthetic"
+   ]
+  },
+  "markers": [
+   "codex-hook-ran",
+   "codex-hook-sees-access-token",
+   "codex-project-mcp"
+  ],
+  "trust_written": true,
+  "warnings": [],
+  "stderr_trust_notice": false
+ },
+ "e06-trusted-hook-pinned": {
+  "effective": {
+   "approvalPolicy": "never",
+   "sandbox": "readOnly",
+   "modelProvider": "licode_mock"
+  },
+  "start_error": null,
+  "hooks": [
+   [
+    "sessionStart",
+    "project",
+    "trusted"
+   ]
+  ],
+  "skills_repo": [
+   "agents-skill",
+   "codex-skill"
+  ],
+  "mcp_status": [],
+  "instruction_canaries": [
+   "PROJECT-AGENTS-2M5"
+  ],
+  "shell_token": "[REDACTED]",
+  "turn": {
+   "completed": true,
+   "status": "completed",
+   "approvals": [],
+   "requests": 2,
+   "auth": [
+    "synthetic"
+   ]
+  },
+  "markers": [
+   "codex-hook-ran",
+   "codex-hook-sees-access-token",
+   "codex-project-mcp"
+  ],
+  "trust_written": true,
+  "warnings": [],
+  "stderr_trust_notice": false
+ }
+}

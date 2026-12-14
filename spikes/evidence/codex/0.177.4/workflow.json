@@ -1,0 +1,200 @@
+{
+ "codex": "0.177.4",
+ "model": "local mock",
+ "approval-accept": {
+  "requests": [
+   {
+    "method": "item/commandExecution/requestApproval",
+    "keys": [
+     "availableDecisions",
+     "command",
+     "commandActions",
+     "cwd",
+     "environmentId",
+     "itemId",
+     "kind",
+     "proposedExecpolicyAmendment",
+     "reason",
+     "startedAtMs",
+     "threadId",
+     "turnId"
+    ],
+    "reason": "Write approved.txt in the project"
+   }
+  ],
+  "resolved_notifications": 1,
+  "command_items": [
+   {
+    "status": "completed",
+    "exitCode": 0
+   }
+  ],
+  "file_written": true,
+  "turn": {
+   "status": "completed",
+   "error": null
+  },
+  "trust_written": false
+ },
+ "approval-decline": {
+  "requests": [
+   {
+    "method": "item/commandExecution/requestApproval",
+    "keys": [
+     "availableDecisions",
+     "command",
+     "commandActions",
+     "cwd",
+     "environmentId",
+     "itemId",
+     "kind",
+     "proposedExecpolicyAmendment",
+     "reason",
+     "startedAtMs",
+     "threadId",
+     "turnId"
+    ],
+    "reason": "Write approved.txt in the project"
+   }
+  ],
+  "resolved_notifications": 1,
+  "command_items": [
+   {
+    "status": "declined",
+    "exitCode": null
+   }
+  ],
+  "file_written": false,
+  "turn": {
+   "status": "completed",
+   "error": null
+  },
+  "trust_written": false
+ },
+ "approval-untrusted-policy": {
+  "requests": [
+   {
+    "method": "item/commandExecution/requestApproval",
+    "keys": [
+     "availableDecisions",
+     "command",
+     "commandActions",
+     "cwd",
+     "environmentId",
+     "itemId",
+     "kind",
+     "proposedExecpolicyAmendment",
+     "startedAtMs",
+     "threadId",
+     "turnId"
+    ],
+    "reason": null
+   }
+  ],
+  "resolved_notifications": 1,
+  "command_items": [
+   {
+    "status": "declined",
+    "exitCode": null
+   }
+  ],
+  "file_written": false,
+  "turn": {
+   "status": "completed",
+   "error": null
+  },
+  "trust_written": false
+ },
+ "interrupt-command": {
+  "command_started": true,
+  "interrupt_response": true,
+  "turn": {
+   "status": "interrupted",
+   "error": null
+  },
+  "seconds_to_completion": 0.0,
+  "next_turn": {
+   "status": "completed",
+   "error": null
+  }
+ },
+ "interrupt-approval": {
+  "request_pending": true,
+  "turn": {
+   "status": "interrupted",
+   "error": null
+  },
+  "resolved_notifications": 0,
+  "file_written_after_late_accept": false
+ },
+ "overrides": {
+  "model_in_request_after_override": "mock-model-b",
+  "approval_requests_with_never": 0,
+  "turn": {
+   "status": "completed",
+   "error": null
+  },
+  "file_written": false
+ },
+ "resume-fork": {
+  "resume_error": null,
+  "resume_effective": {
+   "approvalPolicy": "on-request",
+   "sandbox": "readOnly",
+   "approvalsReviewer": "user"
+  },
+  "resume_sends_history": true,
+  "fork_new_id": true,
+  "fork_sends_history": true,
+  "trust_written": false
+ },
+ "history": {
+  "wf-history-saved": {
+   "ephemeral": false,
+   "session_files": 1,
+   "sqlite_files": [
+    "goals_1.sqlite",
+    "logs_2.sqlite",
+    "memories_1.sqlite",
+    "queue_1.sqlite",
+    "state_5.sqlite",
+    "thread_history_1.sqlite",
+    "turn_metadata_1.sqlite"
+   ]
+  },
+  "wf-history-ephemeral": {
+   "ephemeral": true,
+   "session_files": 0,
+   "sqlite_files": [
+    "goals_1.sqlite",
+    "logs_2.sqlite",
+    "memories_1.sqlite",
+    "queue_1.sqlite",
+    "state_5.sqlite"
+   ]
+  }
+ },
+ "account": {
+  "account_read": {
+   "account": null,
+   "userId": null,
+   "requiresOpenaiAuth": false,
+   "workspaceRouting": null
+  }
+ },
+ "provider-error": {
+  "turn": {
+   "status": "failed",
+   "error": "We\u2019re currently experiencing high demand, which may cause temporary errors."
+  },
+  "error_notifications": 1,
+  "error_will_retry": [
+   false
+  ]
+ },
+ "runtime-exit": {
+  "turn_completed_seen": false,
+  "exit_code": -9,
+  "note": "the adapter sees end of output with no turn/completed"
+ }
+}

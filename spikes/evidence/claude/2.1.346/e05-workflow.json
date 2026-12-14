@@ -1,0 +1,296 @@
+{
+ "claude": "2.1.346",
+ "model": "haiku",
+ "manual-allow": {
+  "init_mode": "default",
+  "mode_reports": [
+   "default",
+   "default",
+   "acceptEdits"
+  ],
+  "permission_requests": [
+   "Edit"
+  ],
+  "results": [
+   {
+    "subtype": "success",
+    "is_error": false,
+    "stop_reason": "end_turn",
+    "num_turns": 3,
+    "terminal_reason": "completed",
+    "permission_denials": [],
+    "has_cost": true,
+    "has_usage": true
+   },
+   {
+    "subtype": "success",
+    "is_error": false,
+    "stop_reason": "end_turn",
+    "num_turns": 1,
+    "terminal_reason": "completed",
+    "permission_denials": [],
+    "has_cost": true,
+    "has_usage": true
+   }
+  ],
+  "file": "edited",
+  "bash_marker": false,
+  "set_permission_mode": "success",
+  "set_model": "success",
+  "invalid_mode": "error",
+  "invalid_mode_error": "Cannot set permission mode: must be one of acceptEdits, auto, bypassPermissions, default, dontAsk, plan"
+ },
+ "manual-deny": {
+  "init_mode": "default",
+  "mode_reports": [
+   "default"
+  ],
+  "permission_requests": [
+   "Edit"
+  ],
+  "results": [
+   {
+    "subtype": "success",
+    "is_error": false,
+    "stop_reason": "end_turn",
+    "num_turns": 3,
+    "terminal_reason": "completed",
+    "permission_denials": [
+     "Edit"
+    ],
+    "has_cost": true,
+    "has_usage": true
+   }
+  ],
+  "file": "original",
+  "bash_marker": false,
+  "denied_requests": 1
+ },
+ "accept-edits": {
+  "init_mode": "acceptEdits",
+  "mode_reports": [
+   "acceptEdits",
+   "acceptEdits"
+  ],
+  "permission_requests": [
+   "Bash"
+  ],
+  "results": [
+   {
+    "subtype": "success",
+    "is_error": false,
+    "stop_reason": "end_turn",
+    "num_turns": 3,
+    "terminal_reason": "completed",
+    "permission_denials": [],
+    "has_cost": true,
+    "has_usage": true
+   },
+   {
+    "subtype": "success",
+    "is_error": false,
+    "stop_reason": "end_turn",
+    "num_turns": 2,
+    "terminal_reason": "completed",
+    "permission_denials": [
+     "Bash"
+    ],
+    "has_cost": true,
+    "has_usage": true
+   }
+  ],
+  "file": "edited",
+  "bash_marker": false,
+  "note": "Accept edits allowed `touch` without a prompt in an earlier run; this case uses a python3 command instead."
+ },
+ "auto": {
+  "init_mode": "auto",
+  "mode_reports": [
+   "auto"
+  ],
+  "permission_requests": [],
+  "results": [
+   {
+    "subtype": "success",
+    "is_error": false,
+    "stop_reason": "end_turn",
+    "num_turns": 2,
+    "terminal_reason": "completed",
+    "permission_denials": [],
+    "has_cost": true,
+    "has_usage": true
+   }
+  ],
+  "file": "original",
+  "bash_marker": true
+ },
+ "plan": {
+  "init_mode": "plan",
+  "mode_reports": [
+   "plan"
+  ],
+  "permission_requests": [
+   "ExitPlanMode"
+  ],
+  "results": [
+   {
+    "subtype": "success",
+    "is_error": false,
+    "stop_reason": "end_turn",
+    "num_turns": 5,
+    "terminal_reason": "completed",
+    "permission_denials": [
+     "ExitPlanMode"
+    ],
+    "has_cost": true,
+    "has_usage": true
+   }
+  ],
+  "file": "original",
+  "bash_marker": false
+ },
+ "interrupt-approval": {
+  "init_mode": "default",
+  "mode_reports": [
+   "default"
+  ],
+  "permission_requests": [
+   "Edit"
+  ],
+  "results": [
+   {
+    "subtype": "error_during_execution",
+    "is_error": true,
+    "stop_reason": "tool_use",
+    "num_turns": 4,
+    "terminal_reason": "aborted_streaming",
+    "permission_denials": [
+     "Edit"
+    ],
+    "has_cost": true,
+    "has_usage": true
+   }
+  ],
+  "file": "original",
+  "bash_marker": false,
+  "request_pending_at_interrupt": true,
+  "interrupt_response": "success",
+  "result_after_interrupt": true,
+  "control_cancel_requests": 1,
+  "late_answer_reply": null
+ },
+ "interrupt-stream": {
+  "init_mode": "default",
+  "mode_reports": [
+   "default",
+   "default"
+  ],
+  "permission_requests": [],
+  "results": [
+   {
+    "subtype": "error_during_execution",
+    "is_error": true,
+    "stop_reason": null,
+    "num_turns": 2,
+    "terminal_reason": "aborted_streaming",
+    "permission_denials": [],
+    "has_cost": true,
+    "has_usage": true
+   },
+   {
+    "subtype": "success",
+    "is_error": false,
+    "stop_reason": "end_turn",
+    "num_turns": 1,
+    "terminal_reason": "completed",
+    "permission_denials": [],
+    "has_cost": true,
+    "has_usage": true
+   }
+  ],
+  "file": "original",
+  "bash_marker": false,
+  "streamed_before_interrupt": true,
+  "interrupt_response": "success",
+  "interrupted_result": {
+   "subtype": "error_during_execution",
+   "is_error": true,
+   "stop_reason": null
+  },
+  "next_turn_result": {
+   "subtype": "success",
+   "is_error": false
+  }
+ },
+ "unattended-manual": {
+  "init_mode": "default",
+  "mode_reports": [
+   "default"
+  ],
+  "permission_requests": [],
+  "results": [
+   {
+    "subtype": "success",
+    "is_error": false,
+    "stop_reason": "end_turn",
+    "num_turns": 3,
+    "terminal_reason": "completed",
+    "permission_denials": [
+     "Edit"
+    ],
+    "has_cost": true,
+    "has_usage": true
+   }
+  ],
+  "file": "original",
+  "bash_marker": false,
+  "exit": 0,
+  "elapsed_s": 4.11
+ },
+ "unattended-accept-bash": {
+  "init_mode": "acceptEdits",
+  "mode_reports": [
+   "acceptEdits"
+  ],
+  "permission_requests": [],
+  "results": [
+   {
+    "subtype": "success",
+    "is_error": false,
+    "stop_reason": "end_turn",
+    "num_turns": 2,
+    "terminal_reason": "completed",
+    "permission_denials": [],
+    "has_cost": true,
+    "has_usage": true
+   }
+  ],
+  "file": "original",
+  "bash_marker": true,
+  "exit": 0,
+  "elapsed_s": 2.253
+ },
+ "unattended-plan": {
+  "init_mode": "plan",
+  "mode_reports": [
+   "plan"
+  ],
+  "permission_requests": [],
+  "results": [
+   {
+    "subtype": "success",
+    "is_error": false,
+    "stop_reason": "end_turn",
+    "num_turns": 4,
+    "terminal_reason": "completed",
+    "permission_denials": [],
+    "has_cost": true,
+    "has_usage": true
+   }
+  ],
+  "file": "original",
+  "bash_marker": false,
+  "exit": 0,
+  "elapsed_s": 6.698
+ }
+}

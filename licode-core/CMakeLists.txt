@@ -1,0 +1,20 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# SPDX-FileCopyrightText: 2026 Licode contributors
+
+add_library(licode-core STATIC
+    exitcode.h
+    permissionmode.cpp permissionmode.h
+    events.cpp events.h
+    redactor.cpp redactor.h
+    privatefiles.cpp privatefiles.h
+    config.cpp config.h
+    discovery.cpp discovery.h
+    project.cpp project.h
+    claude/claudeversion.cpp claude/claudeversion.h
+    claude/claudetranslator.cpp claude/claudetranslator.h
+    claude/claudeoutcome.cpp claude/claudeoutcome.h
+    claude/claudeheadlessrun.cpp claude/claudeheadlessrun.h
+    claude/claudeprobe.cpp claude/claudeprobe.h
+)
+target_include_directories(licode-core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
+target_link_libraries(licode-core PUBLIC Qt6::Core)

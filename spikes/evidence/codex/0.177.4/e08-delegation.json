@@ -1,0 +1,83 @@
+{
+ "codex": "0.177.4",
+ "model": "local mock",
+ "host-tool": {
+  "start_error": null,
+  "tool_offered_to_model": true,
+  "server_requests": [
+   {
+    "method": "item/tool/call",
+    "tool": "licode_delegate",
+    "callId": "call_resp_1",
+    "arguments": {
+     "task": "licode-e08",
+     "correlation_id": "corr-7f3a"
+    },
+    "same_thread": true
+   }
+  ],
+  "tool_items": [
+   {
+    "type": "dynamicToolCall",
+    "status": "completed",
+    "tool": "licode_delegate",
+    "success": true
+   }
+  ],
+  "output_reached_model": {
+   "call_id": "call_resp_1",
+   "has_result": true
+  },
+  "correlated": true,
+  "turn": "completed"
+ },
+ "host-tool-stable": {
+  "start_error": "thread/start.dynamicTools requires experimentalApi capability"
+ },
+ "mcp-bridge": {
+  "server_requests": [
+   {
+    "method": "mcpServer/elicitation/request",
+    "keys": [
+     "_meta",
+     "environmentId",
+     "message",
+     "mode",
+     "requestedSchema",
+     "serverName",
+     "threadId",
+     "turnId"
+    ]
+   }
+  ],
+  "mcp_items": [
+   {
+    "server": "licode_bridge",
+    "tool": "licode_delegate",
+    "status": "completed"
+   }
+  ],
+  "bridge_calls": [
+   {
+    "task": "licode-e08",
+    "correlation_id": "corr-7f3a",
+    "sees_access_token": false
+   }
+  ],
+  "output_reached_model": {
+   "call_id": "call_resp_3",
+   "has_result": true
+  },
+  "correlated": true,
+  "trust_written": false,
+  "turn": "completed"
+ },
+ "child": {
+  "child_command_started": true,
+  "parent_turn_while_child_runs": "completed",
+  "child_turn_after_interrupt": "interrupted",
+  "child_cancel_seconds": 0.0,
+  "child_process_exit": 0,
+  "parent_turn_after_child_closed": "completed"
+ }
+}

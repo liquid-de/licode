@@ -1,6 +1,6 @@
 # Licode Phase 0 — Runtime prototypes and design decisions
 
-**Status** · Planned, awaiting execution  
+**Status** · In progress: step 1 done. Claude Code 2.1.346 E01–E05 recorded with open items. Codex 0.177.4 E01, E04 and E06 recorded against a local mock, with E06 failing for hooks ([capabilities](capabilities.md)). Codex 0.2 workflow recorded against the mock. E07 done: line-oriented terminal chosen for 0.1b. E08 done on both runtimes. [design.md](design.md) drafted for review, with open checks listed  
 **Starts from** · [Product plan](PLAN.md#phase-0-protocol-spikes-and-design-decisions) and [engineering checks E01–E08](REVIEW.md#engineering-checks)  
 **Next milestone** · 0.1a, shared core and headless Claude client
 
@@ -27,10 +27,10 @@ Phase 0 covers small, disposable prototypes. Production CLI and desktop work beg
 
 ### 1. Prepare the capture environment
 
-- [ ] Resolve the installed executables from outside the test project. Record paths and actual versions. The starting targets are Claude Code `2.1.346` and Codex `0.177.4`. Keep evidence for other versions in separate folders.
-- [ ] Create disposable Git and non-Git directories with a parent folder, a project root and a nested folder. Use synthetic files, harmless marker actions and local test endpoints. Keep runtime profiles, raw traces and temporary state outside the repository.
-- [ ] Capture stdin, stdout, stderr and process exit separately. Bound waits and clean up spawned processes on interrupt, timeout and failure. Sanitize captures before retaining them. Preserve message relationships while removing secrets, private reasoning, personal paths and account identifiers.
-- [ ] Generate the Codex schema using `codex app-server generate-json-schema --out protocol/codex/<version>/`, substituting the observed version. Record the invocation and schema version in the fixture notes.
+- [x] Resolve the installed executables from outside the test project. Record paths and actual versions. The starting targets are Claude Code `2.1.346` and Codex `0.177.4`. Keep evidence for other versions in separate folders.
+- [x] Create disposable Git and non-Git directories with a parent folder, a project root and a nested folder. Use synthetic files, harmless marker actions and local test endpoints. Keep runtime profiles, raw traces and temporary state outside the repository.
+- [x] Capture stdin, stdout, stderr and process exit separately. Bound waits and clean up spawned processes on interrupt, timeout and failure. Sanitize captures before retaining them. Preserve message relationships while removing secrets, private reasoning, personal paths and account identifiers.
+- [x] Generate the Codex schema using `codex app-server generate-json-schema --out protocol/codex/<version>/`, substituting the observed version. Record the invocation and schema version in the fixture notes.
 
 ### 2. Establish startup and credential boundaries
 
@@ -50,8 +50,8 @@ If an adapter cannot enforce the requested trust boundary, disable that launch p
 
 Use the same scratch task in both drivers. Ask the agent to read a small file, propose a one-line edit, explain the edit in a follow-up turn and stop on request. Run separate approval and denial cases. Check the actual file after each. Select a test action that reliably requires approval under the active policy.
 
-- [ ] **Claude Code · 0.1 workflow and E05.** Run `claude -p` with streaming JSON input and output and the user's official sign-in. Test Manual, Accept edits, Auto and Plan where available. Exercise `--permission-prompts host` with the control channel or `--permission-prompt-tool stdio`. Match each response to the pending request. Repeat unattended with `--permission-prompts none` and verify that prompts are denied immediately while the chosen mode stays active.
-- [ ] **Codex · 0.2 workflow.** Start `codex app-server` over stdio, initialize the connection, create a thread and stream two turns. Answer a server approval request in both directions across runs. Interrupt a turn and capture its terminal status. Record the effective sandbox, approval policy and reviewer at start and resume. Document any difference from the requested settings.
+- [x] **Claude Code · 0.1 workflow and E05.** Run `claude -p` with streaming JSON input and output and the user's official sign-in. Test Manual, Accept edits, Auto and Plan where available. Exercise `--permission-prompts host` with the control channel or `--permission-prompt-tool stdio`. Match each response to the pending request. Repeat unattended with `--permission-prompts none` and verify that prompts are denied immediately while the chosen mode stays active.
+- [x] **Codex · 0.2 workflow.** Start `codex app-server` over stdio, initialize the connection, create a thread and stream two turns. Answer a server approval request in both directions across runs. Interrupt a turn and capture its terminal status. Record the effective sandbox, approval policy and reviewer at start and resume. Document any difference from the requested settings.
 - [ ] **Both drivers.** Check login status without reading credential stores. Record model discovery, model and mode changes, interruption during an approval, resume, fork, token and cost reporting, and runtime history behavior. For Claude, check `--no-session-persistence` and whether the temporary session can be resumed.
 - [ ] **Failure cases.** Capture structured success, recovery after denial, terminal permission failure, completed plan with implementation declined, cancellation and unexpected runtime exit. Replay split messages, unknown events and stderr noise. Record any outcome the adapter cannot distinguish reliably.
 
@@ -59,8 +59,8 @@ Use the [headless exit codes](PLAN.md#headless-cli-behavior) when describing res
 
 ### 4. Resolve two design dependencies
 
-- [ ] **E07 · Terminal.** Replay the same text stream and approval event in FTXUI and a line-oriented prototype. Type during streaming, resize, answer the request, interrupt a second turn and exit. Compare preserved input, output ordering, terminal restoration, build dependencies and integration with Qt's event loop. Choose a terminal approach for 0.1b and record the trade-offs.
-- [ ] **E08 · Delegation.** Use a harmless mock task to check whether a parent can invoke a registered tool or a private, session-scoped MCP bridge and receive a correlated result. Separately start an independent child session and cancel it. Record parent and child support independently for each runtime. Leave scheduling and worktree integration to the delegation milestone.
+- [x] **E07 · Terminal.** Replay the same text stream and approval event in FTXUI and a line-oriented prototype. Type during streaming, resize, answer the request, interrupt a second turn and exit. Compare preserved input, output ordering, terminal restoration, build dependencies and integration with Qt's event loop. Choose a terminal approach for 0.1b and record the trade-offs.
+- [x] **E08 · Delegation.** Use a harmless mock task to check whether a parent can invoke a registered tool or a private, session-scoped MCP bridge and receive a correlated result. Separately start an independent child session and cancel it. Record parent and child support independently for each runtime. Leave scheduling and worktree integration to the delegation milestone.
 
 ### 5. Turn evidence into decisions
 

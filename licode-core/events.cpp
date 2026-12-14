@@ -1,0 +1,43 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Licode contributors
+
+#include "events.h"
+
+namespace licode {
+
+QString eventTypeName(EventType type)
+{
+    switch (type) {
+    case EventType::SessionStarted: return QStringLiteral("session_started");
+    case EventType::Text: return QStringLiteral("text");
+    case EventType::TextDelta: return QStringLiteral("text_delta");
+    case EventType::ToolCall: return QStringLiteral("tool_call");
+    case EventType::ToolResult: return QStringLiteral("tool_result");
+    case EventType::ApprovalRequested: return QStringLiteral("approval_requested");
+    case EventType::ApprovalDenied: return QStringLiteral("approval_denied");
+    case EventType::ApprovalCancelled: return QStringLiteral("approval_cancelled");
+    case EventType::Usage: return QStringLiteral("usage");
+    case EventType::Error: return QStringLiteral("error");
+    case EventType::TurnCompleted: return QStringLiteral("turn_completed");
+    case EventType::RuntimeExited: return QStringLiteral("runtime_exited");
+    case EventType::Raw: return QStringLiteral("raw");
+    }
+    return QStringLiteral("raw");
+}
+
+QJsonObject Event::toJson() const
+{
+    QJsonObject out = data;
+    out.insert(QStringLiteral("schema"), kEventSchemaVersion);
+    out.insert(QStringLiteral("seq"), seq);
+    out.insert(QStringLiteral("type"), eventTypeName(type));
+    return out;
+}
+
+const Event &SessionRecord::append(EventType type, QJsonObject data)
+{
+    m_events.append(Event{type, m_nextSeq++, std::move(data)});
+    return m_events.constLast();
+}
+
+} // namespace licode

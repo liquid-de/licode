@@ -1,0 +1,88 @@
+{
+ "e07-line": {
+  "main": {
+   "started": true,
+   "turn1_submitted": true,
+   "resize_seen": true,
+   "approval_requested": true,
+   "approval_answered_with_draft_present": true,
+   "turn1_completed": true,
+   "draft_preserved_and_submitted": true,
+   "interrupted": true,
+   "exit_code": 0,
+   "terminal_restored": true,
+   "output_order_ok": true,
+   "bytes_written": 6395,
+   "seconds": 3.0,
+   "log": [
+    "start line",
+    "submit 1 hello",
+    "resize 72 24",
+    "approval-requested",
+    "answer allow",
+    "turn-finished 1 completed",
+    "submit 2 draft two",
+    "interrupt 2",
+    "turn-finished 2 interrupted",
+    "exit"
+   ]
+  },
+  "sigterm": {
+   "exit_code": -15,
+   "terminal_restored": true
+  },
+  "idle_ctrl_c": {
+   "still_running_after_idle_ctrl_c": true,
+   "exit_code": 0,
+   "terminal_restored": true
+  },
+  "no_tty": {
+   "exit_code": 2,
+   "stderr": "e07-line: needs a terminal; use -p for unattended runs"
+  },
+  "binary_bytes": 1375440
+ },
+ "e07-ftxui": {
+  "main": {
+   "started": true,
+   "turn1_submitted": true,
+   "resize_seen": true,
+   "approval_requested": true,
+   "approval_answered_with_draft_present": true,
+   "turn1_completed": true,
+   "draft_preserved_and_submitted": true,
+   "interrupted": true,
+   "exit_code": 0,
+   "terminal_restored": true,
+   "output_order_ok": true,
+   "bytes_written": 32044,
+   "seconds": 3.9,
+   "log": [
+    "start ftxui",
+    "submit 1 hello",
+    "resize 72 24",
+    "approval-requested",
+    "answer allow",
+    "turn-finished 1 completed",
+    "submit 2 draft two",
+    "interrupt 2",
+    "turn-finished 2 interrupted",
+    "exit"
+   ]
+  },
+  "sigterm": {
+   "exit_code": -15,
+   "terminal_restored": true
+  },
+  "idle_ctrl_c": {
+   "still_running_after_idle_ctrl_c": true,
+   "exit_code": 0,
+   "terminal_restored": true
+  },
+  "no_tty": {
+   "exit_code": 2,
+   "stderr": "e07-ftxui: needs a terminal; use -p for unattended runs"
+  },
+  "binary_bytes": 14540872
+ }
+}

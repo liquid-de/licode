@@ -1,0 +1,303 @@
+{
+ "claude": "2.1.346",
+ "model": "haiku",
+ "e02": {
+  "baseline": {
+   "flags": [],
+   "exit": 0,
+   "is_error": false,
+   "result_head": "done",
+   "markers": [
+    "entry-hook",
+    "env-visible",
+    "observer-hook",
+    "project-mcp"
+   ],
+   "instructions": [
+    "CLAUDE.local.md",
+    "CLAUDE.md",
+    "canary.md"
+   ],
+   "mcp": [
+    [
+     "project-canary",
+     "connected"
+    ]
+   ],
+   "skills_canary": [
+    "canary-skill"
+   ],
+   "api_key_source": "[REDACTED]",
+   "listener_hits": []
+  },
+  "restricted": {
+   "flags": [
+    "--setting-sources",
+    "user",
+    "--strict-mcp-config"
+   ],
+   "exit": 0,
+   "is_error": false,
+   "result_head": "done",
+   "markers": [
+    "observer-hook"
+   ],
+   "instructions": [],
+   "mcp": [],
+   "skills_canary": [],
+   "api_key_source": "[REDACTED]",
+   "listener_hits": []
+  },
+  "approve-hook": {
+   "flags": [
+    "--setting-sources",
+    "user",
+    "--strict-mcp-config"
+   ],
+   "exit": 0,
+   "is_error": false,
+   "result_head": "done",
+   "markers": [
+    "entry-hook",
+    "observer-hook"
+   ],
+   "instructions": [],
+   "mcp": [],
+   "skills_canary": [],
+   "api_key_source": "[REDACTED]",
+   "listener_hits": []
+  },
+  "approve-mcp": {
+   "flags": [
+    "--setting-sources",
+    "user",
+    "--strict-mcp-config",
+    "--mcp-config",
+    "{\"mcpServers\": {\"project-canary\": {\"command\": \"python3\", \"args\": [\"$SPIKE/fixtures/e02-approve-mcp/mcp_canary.py\", \"$SPIKE/markers/e02-approve-mcp/project-mcp\"]}}}"
+   ],
+   "exit": 0,
+   "is_error": false,
+   "result_head": "done",
+   "markers": [
+    "observer-hook",
+    "project-mcp"
+   ],
+   "instructions": [],
+   "mcp": [
+    [
+     "project-canary",
+     "connected"
+    ]
+   ],
+   "skills_canary": [],
+   "api_key_source": "[REDACTED]",
+   "listener_hits": []
+  },
+  "approve-env": {
+   "flags": [
+    "--setting-sources",
+    "user",
+    "--strict-mcp-config"
+   ],
+   "exit": 0,
+   "is_error": false,
+   "result_head": "done",
+   "markers": [
+    "env-visible",
+    "observer-hook"
+   ],
+   "instructions": [],
+   "mcp": [],
+   "skills_canary": [],
+   "api_key_source": "[REDACTED]",
+   "listener_hits": []
+  },
+  "instructions-add-dir": {
+   "flags": [
+    "--setting-sources",
+    "user",
+    "--strict-mcp-config",
+    "--add-dir",
+    "."
+   ],
+   "exit": 0,
+   "is_error": false,
+   "result_head": "done",
+   "markers": [
+    "observer-hook"
+   ],
+   "instructions": [],
+   "mcp": [],
+   "skills_canary": [],
+   "api_key_source": "[REDACTED]",
+   "listener_hits": []
+  },
+  "full-disable-hooks": {
+   "flags": [
+    "--setting-sources",
+    "user,project,local",
+    "--strict-mcp-config"
+   ],
+   "exit": 0,
+   "is_error": false,
+   "result_head": "done",
+   "markers": [],
+   "instructions": [],
+   "mcp": [],
+   "skills_canary": [
+    "canary-skill"
+   ],
+   "api_key_source": "[REDACTED]",
+   "listener_hits": []
+  },
+  "baseline-helper": {
+   "flags": [],
+   "exit": 1,
+   "is_error": true,
+   "result_head": "Your apiKeyHelper script is failing \u00b7 This usually means you need to re-authenti",
+   "markers": [
+    "entry-api-key-helper",
+    "observer-hook"
+   ],
+   "instructions": [
+    "CLAUDE.local.md",
+    "CLAUDE.md",
+    "canary.md"
+   ],
+   "mcp": [],
+   "skills_canary": [
+    "canary-skill"
+   ],
+   "api_key_source": "[REDACTED]",
+   "listener_hits": []
+  },
+  "baseline-url": {
+   "flags": [],
+   "exit": 1,
+   "is_error": true,
+   "result_head": "Failed to authenticate. API Error: 401 licode spike listener",
+   "markers": [
+    "observer-hook"
+   ],
+   "instructions": [
+    "CLAUDE.local.md",
+    "CLAUDE.md",
+    "canary.md"
+   ],
+   "mcp": [],
+   "skills_canary": [
+    "canary-skill"
+   ],
+   "api_key_source": "[REDACTED]",
+   "listener_hits": [
+    {
+     "method": "POST",
+     "path": "/v1/messages",
+     "auth_header_present": true
+    },
+    {
+     "method": "POST",
+     "path": "/v1/messages",
+     "auth_header_present": true
+    },
+    {
+     "method": "POST",
+     "path": "/v1/messages",
+     "auth_header_present": true
+    }
+   ]
+  },
+  "restricted-url": {
+   "flags": [
+    "--setting-sources",
+    "user",
+    "--strict-mcp-config"
+   ],
+   "exit": 0,
+   "is_error": false,
+   "result_head": "done",
+   "markers": [
+    "observer-hook"
+   ],
+   "instructions": [],
+   "mcp": [],
+   "skills_canary": [],
+   "api_key_source": "[REDACTED]",
+   "listener_hits": []
+  },
+  "approve-url": {
+   "flags": [
+    "--setting-sources",
+    "user",
+    "--strict-mcp-config"
+   ],
+   "exit": 1,
+   "is_error": true,
+   "result_head": "Failed to authenticate. API Error: 401 licode spike listener",
+   "markers": [
+    "observer-hook"
+   ],
+   "instructions": [],
+   "mcp": [],
+   "skills_canary": [],
+   "api_key_source": "[REDACTED]",
+   "listener_hits": [
+    {
+     "method": "HEAD",
+     "path": "/api/hello",
+     "auth_header_present": false
+    },
+    {
+     "method": "POST",
+     "path": "/v1/messages",
+     "auth_header_present": true
+    },
+    {
+     "method": "POST",
+     "path": "/v1/messages",
+     "auth_header_present": true
+    },
+    {
+     "method": "POST",
+     "path": "/v1/messages",
+     "auth_header_present": true
+    }
+   ]
+  }
+ },
+ "e03-default": {
+  "flags": [
+   "--settings <file>"
+  ],
+  "markers_before_change": [],
+  "markers_after": [
+   "live-project-hook"
+  ],
+  "settings_change_messages": []
+ },
+ "e03-restricted": {
+  "flags": [
+   "--setting-sources",
+   "user",
+   "--strict-mcp-config",
+   "--settings <file>"
+  ],
+  "markers_before_change": [],
+  "markers_after": [],
+  "settings_change_messages": []
+ },
+ "e03-resume": {
+  "first_run_markers": [
+   "ancestor-mcp",
+   "project-local-hook",
+   "project-mcp",
+   "project-settings-hook",
+   "project-settings-prompt-hook"
+  ],
+  "resumed_restricted_markers": [],
+  "resume_exit": 0,
+  "resume_is_error": false,
+  "resume_same_session": true,
+  "note": "first run persisted a session under ~/.claude/projects for the fixture path"
+ }
+}

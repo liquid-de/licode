@@ -53,14 +53,14 @@ Each row tracks work to verify before its target milestone. Record Phase 0 evide
 
 | ID | Target | Verification still due |
 |---|---|---|
-| E01 | Phase 0 | Check ancestor and nested configuration, including startup from a subdirectory. |
-| E02 | Phase 0 | Exercise helper commands, notifications, environment changes and provider URL overrides with independent approvals. |
-| E03 | Phase 0 | Confirm that live reload cannot activate changed entries ahead of approval. |
-| E04 | Phase 0 | Verify restricted launch with user settings retained where possible and document broader fallback effects. |
-| E05 | Phase 0 | Check Claude host prompt delivery and immediate unattended denial in each available mode. |
-| E06 | Phase 0 | Verify Codex token isolation across subprocesses, tools, hooks and MCP servers using a synthetic value. |
-| E07 | Phase 0 | Compare FTXUI and a line-oriented terminal, including resize, input preservation and restoration after interruption. |
-| E08 | Phase 0 | Verify parent tool registration or internal MCP bridge separately from child execution. |
+| E01 | Phase 0 | Claude 2.1.346 verified: [discovery results](capabilities.md#e01--discovery-default-launch-no-restriction-flags). Codex 0.177.4: project `AGENTS.md` and skills load untrusted; config, MCP servers and hooks need trust; hooks need individual trust. [Results](capabilities.md#e01--discovery). |
+| E02 | Phase 0 | Claude 2.1.346: hooks, MCP servers and `env` can be approved one at a time under restricted launch. A project `apiKeyHelper` runs untrusted, and a project `ANTHROPIC_BASE_URL` sends the user's credential to the project's URL. No switch yet loads project instructions without project executables. Notifications blocked. [Results](capabilities.md#e02--individual-approvals). Codex pending. |
+| E03 | Phase 0 | Claude 2.1.346: project settings reload mid-session without approval at default launch; restricted launch and Licode's `--settings` file don't reload; resume follows the current launch flags. [Results](capabilities.md#e03--live-changes-and-resume). Codex 0.177.4: a changed hook definition becomes `modified` and stays inactive; mid-session changes not yet run. [Results](capabilities.md#e03--definition-changes-codex). |
+| E04 | Phase 0 | Claude 2.1.346: `--setting-sources user` [verified](capabilities.md#e04--restricted-startup), including against helpers, URL overrides and live changes; personal `CLAUDE.md` retention blocked. Codex 0.177.4: read-only start is restricted; **`workspace-write` at `thread/start` persists folder trust**, so grant writes per turn instead. [Results](capabilities.md#e04--restricted-startup-and-the-trust-side-effect). |
+| E05 | Phase 0 | Claude 2.1.346 verified for Manual, Accept edits, Auto (allow path), Plan, interruption and unattended denial. Explicit permission failure, login status and fork still open. [Results](capabilities.md#e05--approvals-modes-and-outcomes-01-workflow). |
+| E06 | Phase 0 | **Fails** on Codex 0.177.4: shell (when pinned), MCP servers and provider destination are isolated, but trusted hooks inherit `ACCESS_TOKEN`. Live ChatGPT sign-in stays disabled. [Results](capabilities.md#e06--credential-isolation). |
+| E07 | Phase 0 | Done: both prototypes pass input preservation, resize, inline approval, interrupt and restoration. **Line-oriented chosen for 0.1b** (scrollback, no idle polling, no extra dependency); FTXUI kept for a possible full-screen mode. [Results](capabilities.md#e07--terminal). |
+| E08 | Phase 0 | Done: a correlated parent result works through a private stdio MCP bridge on both runtimes, through Claude's in-process SDK MCP server, and through Codex `dynamicTools` (experimental API only). An independent child session can be cancelled on both without affecting the parent. [Results](capabilities.md#e08--delegation). |
 | E09 | 0.1a | Check filtered executable search paths, override errors, symlinks and `doctor` exit codes 0, 1 and 2. |
 | E10 | 0.1a | Check successful plan delivery, recovered denials, terminal failures and JSON denial records. |
 | E11 | 0.1a | Verify private configuration permissions and in-memory session boundaries. |

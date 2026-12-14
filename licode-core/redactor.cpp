@@ -1,0 +1,152 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Licode contributors
+
+#include "redactor.h"
+
+#include <QJsonArray>
+#include <QJsonObject>
+#include <QRegularExpression>
+
+namespace licode {
+
+namespace {
+
+struct Rule {
+    QRegularExpression re;
+    // Text kept in front of the mask: capture group 1, or nothing.
+    bool keepPrefix;
+};
+
+const QList<Rule> &rules()
+{
+    using RE = QRegularExpression;
+    static const QList<Rule> list = {
+        // PEM private keys, whole block.
+        {RE(QStringLiteral("-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\\s\\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----")), false},
+        // Authorization headers and similar "key: scheme value" pairs.
+        {RE(QStringLiteral("((?:proxy-)?authorization[\"']?\\s*[:=]\\s*[\"']?(?:bearer|basic|token|digest)?\\s*)[^\\s\"',;]+"),
+            RE::CaseInsensitiveOption), true},
+        {RE(QStringLiteral("(\\bbearer\\s+)[A-Za-z0-9._~+/=-]{8,}"), RE::CaseInsensitiveOption), true},
+        // Labelled secrets: password=..., api_key: ..., "client_secret": "...".
+        {RE(QStringLiteral("(\\b(?:password|passwd|pwd|secret|api[_-]?key|access[_-]?token|refresh[_-]?token|"
+                           "auth[_-]?token|session[_-]?token|client[_-]?secret|private[_-]?key)[\"']?\\s*[:=]\\s*[\"']?)"
+                           "[^\\s\"',;]+"),
+            RE::CaseInsensitiveOption), true},
+        // Credentials inside URLs: scheme://user:pass@host
+        {RE(QStringLiteral("([a-z][a-z0-9+.-]*://)[^/\\s:@]+:[^/\\s@]+@"), RE::CaseInsensitiveOption), true},
+        // Well-known token shapes.
+        {RE(QStringLiteral("\\bsk-ant-[A-Za-z0-9_-]{8,}")), false},
+        {RE(QStringLiteral("\\bsk-(?:proj-|svcacct-)?[A-Za-z0-9_-]{20,}")), false},
+        {RE(QStringLiteral("\\bgh[pousr]_[A-Za-z0-9]{20,}")), false},
+        {RE(QStringLiteral("\\bgithub_pat_[A-Za-z0-9_]{20,}")), false},
+        {RE(QStringLiteral("\\bglpat-[A-Za-z0-9_-]{20,}")), false},
+        {RE(QStringLiteral("\\bxox[abprs]-[A-Za-z0-9-]{10,}")), false},
+        {RE(QStringLiteral("\\bAKIA[0-9A-Z]{16}\\b")), false},
+        {RE(QStringLiteral("\\bAIza[0-9A-Za-z_-]{35}")), false},
+        {RE(QStringLiteral("\\beyJ[A-Za-z0-9_-]{10,}\\.[A-Za-z0-9_-]{10,}\\.[A-Za-z0-9_-]{10,}")), false},
+    };
+    return list;
+}
+
+QString applyRule(const QString &text, const Rule &rule)
+{
+    QString out;
+    qsizetype last = 0;
+    auto it = rule.re.globalMatch(text);
+    bool any = false;
+    while (it.hasNext()) {
+        const auto m = it.next();
+        any = true;
+        out += QStringView(text).mid(last, m.capturedStart() - last);
+        if (rule.keepPrefix)
+            out += m.captured(1);
+        out += Redactor::kMask;
+        last = m.capturedEnd();
+    }
+    if (!any)
+        return text;
+    out += QStringView(text).mid(last);
+    return out;
+}
+
+} // namespace
+
+QString Redactor::redact(const QString &text)
+{
+    QString out = text;
+    for (const Rule &rule : rules())
+        out = applyRule(out, rule);
+    return out;
+}
+
+bool Redactor::isSensitiveKey(const QString &key)
+{
+    static const QRegularExpression re(
+        QStringLiteral("^(token|.*(password|passwd|secret|api_?key|access_?token|refresh_?token|auth_?token|"
+                       "id_?token|session_?token|bearer|authorization|cookie|private_?key|credentials?))$"));
+    QString k = key.toLower();
+    k.replace(QLatin1Char('-'), QLatin1Char('_'));
+    return re.match(k).hasMatch();
+}
+
+QJsonValue Redactor::redact(const QJsonValue &value)
+{
+    switch (value.type()) {
+    case QJsonValue::String:
+        return redact(value.toString());
+    case QJsonValue::Array: {
+        QJsonArray out;
+        for (const QJsonValue &v : value.toArray())
+            out.append(redact(v));
+        return out;
+    }
+    case QJsonValue::Object: {
+        QJsonObject out;
+        const QJsonObject obj = value.toObject();
+        for (auto it = obj.begin(); it != obj.end(); ++it) {
+            if (isSensitiveKey(it.key()) && (it->isString() || it->isObject() || it->isArray())
+                && !(it->isString() && it->toString().isEmpty()))
+                out.insert(it.key(), kMask);
+            else
+                out.insert(it.key(), redact(*it));
+        }
+        return out;
+    }
+    default:
+        return value;
+    }
+}
+
+QString StreamRedactor::push(const QString &chunk)
+{
+    static constexpr qsizetype kMaxHold = 64 * 1024;
+    m_pending += chunk;
+    qsizetype cut = m_pending.lastIndexOf(QLatin1Char('\n'));
+    if (cut < 0) {
+        if (m_pending.size() < kMaxHold)
+            return {};
+        cut = m_pending.size() - 1;
+    }
+    // Hold back an unterminated private key block.
+    const qsizetype begin = m_pending.lastIndexOf(QLatin1String("-----BEGIN "), cut);
+    if (begin >= 0 && m_pending.indexOf(QLatin1String("PRIVATE KEY-----"), begin) >= 0
+        && m_pending.indexOf(QLatin1String("-----END "), begin) < 0 && m_pending.size() < kMaxHold) {
+        if (begin == 0)
+            return {};
+        cut = m_pending.lastIndexOf(QLatin1Char('\n'), begin - 1);
+        if (cut < 0)
+            return {};
+    }
+    const QString ready = m_pending.left(cut + 1);
+    m_pending.remove(0, cut + 1);
+    return Redactor::redact(ready);
+}
+
+QString StreamRedactor::finish()
+{
+    const QString rest = Redactor::redact(m_pending);
+    m_pending.clear();
+    return rest;
+}
+
+} // namespace licode

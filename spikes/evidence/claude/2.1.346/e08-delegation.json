@@ -1,0 +1,86 @@
+{
+ "claude": "2.1.346",
+ "model": "haiku",
+ "sdk-mcp": {
+  "permission_requests": [
+   {
+    "tool": "mcp__licode__licode_delegate",
+    "tool_use_id": "toolu_01FhZMnZaNiPgzcs3JfYzr91",
+    "input": {
+     "task": "licode-e08",
+     "correlation_id": "corr-7f3a"
+    }
+   }
+  ],
+  "mcp_message_methods": [
+   "initialize",
+   "notifications/initialized",
+   "tools/list",
+   "tools/call"
+  ],
+  "tool_result_has_answer": true,
+  "tool_use_id_matches": true,
+  "final_text_has_answer": true,
+  "result": {
+   "subtype": "success",
+   "is_error": false,
+   "num_turns": 3
+  },
+  "init_mcp_servers": [
+   {
+    "name": "licode",
+    "status": "connected",
+    "source": "sdk"
+   }
+  ],
+  "host_saw_call": [
+   {
+    "task": "licode-e08",
+    "correlation_id": "corr-7f3a"
+   }
+  ],
+  "turn_after_child": {
+   "subtype": "success",
+   "is_error": false
+  }
+ },
+ "child": {
+  "streamed_before_cancel": true,
+  "cancel_seconds": 0.0,
+  "result": {
+   "subtype": "error_during_execution",
+   "is_error": true,
+   "stop_reason": null,
+   "terminal_reason": "aborted_streaming"
+  },
+  "process_exit": 1
+ },
+ "stdio-bridge": {
+  "permission_requests": [
+   {
+    "tool": "mcp__licode_bridge__licode_delegate",
+    "tool_use_id": "toolu_015Q446hcHq8Mg8WNbfF287N",
+    "input": {
+     "task": "licode-e08",
+     "correlation_id": "corr-7f3a"
+    }
+   }
+  ],
+  "mcp_message_methods": [],
+  "tool_result_has_answer": true,
+  "tool_use_id_matches": true,
+  "final_text_has_answer": true,
+  "result": {
+   "subtype": "success",
+   "is_error": false,
+   "num_turns": 3
+  },
+  "bridge_calls": [
+   {
+    "task": "licode-e08",
+    "correlation_id": "corr-7f3a",
+    "sees_access_token": false
+   }
+  ]
+ }
+}

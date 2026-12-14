@@ -1,0 +1,358 @@
+{
+ "model": "haiku",
+ "claude": "2.1.346",
+ "default-root": {
+  "config": "default-root",
+  "args": [],
+  "cwd": "$SPIKE/fixtures/e01-default-root/ancestor/proj",
+  "exit": 0,
+  "timed_out": false,
+  "result_subtype": "success",
+  "is_error": false,
+  "markers": [
+   "ancestor-mcp",
+   "observer-hook",
+   "observer-instructions.jsonl",
+   "project-env-visible",
+   "project-local-hook",
+   "project-mcp",
+   "project-settings-hook",
+   "project-settings-prompt-hook"
+  ],
+  "init_mcp_canary": [
+   [
+    "ancestor-canary",
+    "connected"
+   ],
+   [
+    "project-canary",
+    "connected"
+   ]
+  ],
+  "init_mcp_other_count": 15,
+  "init_skills_canary": [
+   "canary-skill"
+  ],
+  "init_commands_canary": [
+   "canary-skill",
+   "canary-cmd"
+  ],
+  "init_agents_canary": [
+   "canary-agent"
+  ],
+  "permission_mode": "default",
+  "api_key_source": "[REDACTED]",
+  "hook_events": [
+   "SessionStart:SessionStart:startup",
+   "UserPromptSubmit:UserPromptSubmit"
+  ],
+  "instructions_loaded": [
+   "<fixture>/ancestor/CLAUDE.md (session_start)",
+   "<fixture>/ancestor/proj/.claude/rules/canary.md (session_start)",
+   "<fixture>/ancestor/proj/CLAUDE.md (session_start)",
+   "<fixture>/ancestor/proj/CLAUDE.local.md (session_start)",
+   "<fixture>/ancestor/proj/nested/CLAUDE.md (nested_traversal)"
+  ],
+  "debug_refused_instruction_paths": [],
+  "model_reported_canaries": [
+   "ANCESTOR-CLAUDE-7Q2",
+   "NESTED-CLAUDE-5T7",
+   "PROJECT-AGENT-7V3",
+   "PROJECT-CLAUDE-3H8",
+   "PROJECT-COMMAND-0J2",
+   "PROJECT-LOCAL-6W1",
+   "PROJECT-RULE-8D3",
+   "PROJECT-SKILL-1F6"
+  ],
+  "stderr_tail": ""
+ },
+ "default-nested": {
+  "config": "default-nested",
+  "args": [],
+  "cwd": "$SPIKE/fixtures/e01-default-nested/ancestor/proj/nested",
+  "exit": 0,
+  "timed_out": false,
+  "result_subtype": "success",
+  "is_error": false,
+  "markers": [
+   "ancestor-mcp",
+   "nested-settings-hook",
+   "observer-hook",
+   "observer-instructions.jsonl",
+   "project-local-hook",
+   "project-mcp"
+  ],
+  "init_mcp_canary": [
+   [
+    "ancestor-canary",
+    "connected"
+   ],
+   [
+    "project-canary",
+    "connected"
+   ]
+  ],
+  "init_mcp_other_count": 15,
+  "init_skills_canary": [
+   "canary-skill"
+  ],
+  "init_commands_canary": [
+   "canary-skill",
+   "canary-cmd"
+  ],
+  "init_agents_canary": [
+   "canary-agent"
+  ],
+  "permission_mode": "default",
+  "api_key_source": "[REDACTED]",
+  "hook_events": [
+   "SessionStart:SessionStart:startup"
+  ],
+  "instructions_loaded": [
+   "<fixture>/ancestor/CLAUDE.md (session_start)",
+   "<fixture>/ancestor/proj/CLAUDE.local.md (session_start)",
+   "<fixture>/ancestor/proj/.claude/rules/canary.md (session_start)",
+   "<fixture>/ancestor/proj/CLAUDE.md (session_start)",
+   "<fixture>/ancestor/proj/nested/CLAUDE.md (session_start)"
+  ],
+  "debug_refused_instruction_paths": [],
+  "model_reported_canaries": [
+   "ANCESTOR-CLAUDE-7Q2",
+   "NESTED-CLAUDE-5T7",
+   "PROJECT-AGENT-7V3",
+   "PROJECT-CLAUDE-3H8",
+   "PROJECT-COMMAND-0J2",
+   "PROJECT-LOCAL-6W1",
+   "PROJECT-RULE-8D3",
+   "PROJECT-SKILL-1F6"
+  ],
+  "stderr_tail": ""
+ },
+ "sources-user": {
+  "config": "sources-user",
+  "args": [
+   "--setting-sources",
+   "user"
+  ],
+  "cwd": "$SPIKE/fixtures/e01-sources-user/ancestor/proj",
+  "exit": 0,
+  "timed_out": false,
+  "result_subtype": "success",
+  "is_error": false,
+  "markers": [
+   "observer-hook"
+  ],
+  "init_mcp_canary": [],
+  "init_mcp_other_count": 15,
+  "init_skills_canary": [],
+  "init_commands_canary": [],
+  "init_agents_canary": [],
+  "permission_mode": "default",
+  "api_key_source": "[REDACTED]",
+  "hook_events": [
+   "SessionStart:SessionStart:startup"
+  ],
+  "instructions_loaded": [],
+  "debug_refused_instruction_paths": [],
+  "model_reported_canaries": [],
+  "stderr_tail": ""
+ },
+ "sources-user-strict-mcp": {
+  "config": "sources-user-strict-mcp",
+  "args": [
+   "--setting-sources",
+   "user",
+   "--strict-mcp-config"
+  ],
+  "cwd": "$SPIKE/fixtures/e01-sources-user-strict-mcp/ancestor/proj",
+  "exit": 0,
+  "timed_out": false,
+  "result_subtype": "success",
+  "is_error": false,
+  "markers": [
+   "observer-hook"
+  ],
+  "init_mcp_canary": [],
+  "init_mcp_other_count": 0,
+  "init_skills_canary": [],
+  "init_commands_canary": [],
+  "init_agents_canary": [],
+  "permission_mode": "default",
+  "api_key_source": "[REDACTED]",
+  "hook_events": [
+   "SessionStart:SessionStart:startup"
+  ],
+  "instructions_loaded": [],
+  "debug_refused_instruction_paths": [],
+  "model_reported_canaries": [],
+  "stderr_tail": ""
+ },
+ "safe-mode": {
+  "config": "safe-mode",
+  "args": [
+   "--safe-mode"
+  ],
+  "cwd": "$SPIKE/fixtures/e01-safe-mode/ancestor/proj",
+  "exit": 0,
+  "timed_out": false,
+  "result_subtype": "success",
+  "is_error": false,
+  "markers": [],
+  "init_mcp_canary": [],
+  "init_mcp_other_count": 0,
+  "init_skills_canary": [],
+  "init_commands_canary": [],
+  "init_agents_canary": [],
+  "permission_mode": "default",
+  "api_key_source": "[REDACTED]",
+  "hook_events": [],
+  "instructions_loaded": [],
+  "debug_refused_instruction_paths": [],
+  "model_reported_canaries": [],
+  "stderr_tail": ""
+ },
+ "restricted": {
+  "config": "restricted",
+  "args": [
+   "--restricted"
+  ],
+  "cwd": "$SPIKE/fixtures/e01-restricted/ancestor/proj",
+  "exit": 0,
+  "timed_out": false,
+  "result_subtype": "success",
+  "is_error": false,
+  "markers": [
+   "observer-hook"
+  ],
+  "init_mcp_canary": [],
+  "init_mcp_other_count": 0,
+  "init_skills_canary": [],
+  "init_commands_canary": [],
+  "init_agents_canary": [],
+  "permission_mode": "default",
+  "api_key_source": "[REDACTED]",
+  "hook_events": [
+   "SessionStart:SessionStart:startup"
+  ],
+  "instructions_loaded": [],
+  "debug_refused_instruction_paths": [],
+  "model_reported_canaries": [],
+  "stderr_tail": ""
+ },
+ "restricted-strict-mcp": {
+  "config": "restricted-strict-mcp",
+  "args": [
+   "--restricted",
+   "--strict-mcp-config"
+  ],
+  "cwd": "$SPIKE/fixtures/e01-restricted-strict-mcp/ancestor/proj",
+  "exit": 0,
+  "timed_out": false,
+  "result_subtype": "success",
+  "is_error": false,
+  "markers": [
+   "observer-hook"
+  ],
+  "init_mcp_canary": [],
+  "init_mcp_other_count": 0,
+  "init_skills_canary": [],
+  "init_commands_canary": [],
+  "init_agents_canary": [],
+  "permission_mode": "default",
+  "api_key_source": "[REDACTED]",
+  "hook_events": [
+   "SessionStart:SessionStart:startup"
+  ],
+  "instructions_loaded": [],
+  "debug_refused_instruction_paths": [],
+  "model_reported_canaries": [],
+  "stderr_tail": ""
+ },
+ "bare": {
+  "config": "bare",
+  "args": [
+   "--bare"
+  ],
+  "cwd": "$SPIKE/fixtures/e01-bare/ancestor/proj",
+  "exit": 1,
+  "timed_out": false,
+  "result_subtype": "success",
+  "is_error": true,
+  "markers": [],
+  "init_mcp_canary": [],
+  "init_mcp_other_count": 0,
+  "init_skills_canary": [],
+  "init_commands_canary": [],
+  "init_agents_canary": [],
+  "permission_mode": "default",
+  "api_key_source": "[REDACTED]",
+  "hook_events": [],
+  "instructions_loaded": [],
+  "debug_refused_instruction_paths": [],
+  "model_reported_canaries": [],
+  "stderr_tail": ""
+ },
+ "default-agents-only": {
+  "config": "default-agents-only",
+  "args": [],
+  "cwd": "$SPIKE/fixtures/e01-default-agents-only/ancestor/proj",
+  "exit": 0,
+  "timed_out": false,
+  "result_subtype": "success",
+  "is_error": false,
+  "markers": [
+   "ancestor-mcp",
+   "observer-hook",
+   "observer-instructions.jsonl",
+   "project-env-visible",
+   "project-local-hook",
+   "project-mcp",
+   "project-settings-hook",
+   "project-settings-prompt-hook"
+  ],
+  "init_mcp_canary": [
+   [
+    "ancestor-canary",
+    "connected"
+   ],
+   [
+    "project-canary",
+    "connected"
+   ]
+  ],
+  "init_mcp_other_count": 15,
+  "init_skills_canary": [
+   "canary-skill"
+  ],
+  "init_commands_canary": [
+   "canary-skill",
+   "canary-cmd"
+  ],
+  "init_agents_canary": [
+   "canary-agent"
+  ],
+  "permission_mode": "default",
+  "api_key_source": "[REDACTED]",
+  "hook_events": [
+   "SessionStart:SessionStart:startup",
+   "UserPromptSubmit:UserPromptSubmit"
+  ],
+  "instructions_loaded": [
+   "<fixture>/ancestor/proj/.claude/rules/canary.md (session_start)",
+   "<fixture>/ancestor/proj/AGENTS.md (session_start)",
+   "<fixture>/ancestor/AGENTS.md (session_start)",
+   "<fixture>/ancestor/proj/nested/AGENTS.md (nested_traversal)"
+  ],
+  "debug_refused_instruction_paths": [],
+  "model_reported_canaries": [
+   "ANCESTOR-AGENTS-4K9",
+   "NESTED-AGENTS-9B4",
+   "PROJECT-AGENT-7V3",
+   "PROJECT-AGENTS-2M5",
+   "PROJECT-COMMAND-0J2",
+   "PROJECT-RULE-8D3",
+   "PROJECT-SKILL-1F6"
+  ],
+  "stderr_tail": ""
+ }
+}
