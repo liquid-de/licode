@@ -2,7 +2,7 @@
 
 **Status** · In progress: step 1 done. Claude Code 2.1.346 E01–E05 recorded with open items. Codex 0.177.4 E01, E04 and E06 recorded against a local mock, with E06 failing for hooks ([capabilities](capabilities.md)). Codex 0.2 workflow recorded against the mock. E07 done: line-oriented terminal chosen for 0.1b. E08 done on both runtimes. [design.md](design.md) drafted for review, with open checks listed  
 **Starts from** · [Product plan](PLAN.md#phase-0-protocol-spikes-and-design-decisions) and [engineering checks E01–E08](REVIEW.md#engineering-checks)  
-**Next milestone** · 0.1a, shared core and headless Claude client
+**Next milestone** · 0.1a, shared core and headless Claude client (implemented; see [REVIEW.md](REVIEW.md#engineering-checks) E09–E11 and the open checks in [design.md](design.md#open-checks))
 
 ## Outcome
 

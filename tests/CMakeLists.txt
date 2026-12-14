@@ -1,0 +1,24 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# SPDX-FileCopyrightText: 2026 Licode contributors
+
+# A fake `claude` that replays recorded or synthetic protocol fixtures.
+add_executable(fake-claude fakeclaude.cpp)
+target_link_libraries(fake-claude PRIVATE Qt6::Core)
+
+function(licode_add_test name)
+    add_executable(${name} ${name}.cpp testutil.h)
+    target_link_libraries(${name} PRIVATE licode-cli-lib Qt6::Test)
+    target_compile_definitions(${name} PRIVATE
+        LICODE_BIN="$<TARGET_FILE:licode>"
+        FAKE_CLAUDE_BIN="$<TARGET_FILE:fake-claude>"
+        PROTOCOL_DIR="${CMAKE_SOURCE_DIR}/protocol/claude/2.1.346"
+        SYNTHETIC_DIR="${CMAKE_CURRENT_SOURCE_DIR}/fixtures")
+    add_dependencies(${name} licode fake-claude)
+    add_test(NAME ${name} COMMAND ${name})
+endfunction()
+
+licode_add_test(test_core)          # events, modes, redaction, versions, outcomes, arguments
+licode_add_test(test_claude_parser) # recorded fixtures through the translator
+licode_add_test(test_discovery)     # E09
+licode_add_test(test_headless)      # E10
+licode_add_test(test_privacy)       # E11

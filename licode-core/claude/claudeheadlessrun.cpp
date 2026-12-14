@@ -163,7 +163,10 @@ void ClaudeHeadlessRun::handleLine(const QByteArray &line)
                        .arg(*t.reportedMode, m_expectedMode);
         record(EventType::Error, {{QStringLiteral("kind"), QStringLiteral("mode_not_preserved")},
                                   {QStringLiteral("message"), m_detail}});
-        interrupt();
+        // The mode's guarantees no longer hold: stop at once, without
+        // letting the turn continue until an interrupt lands.
+        stopProcess();
+        return;
     }
 
     if (t.controlResponse) {

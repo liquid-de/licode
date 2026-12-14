@@ -1,0 +1,7 @@
+{"fixture": "synthetic-runtime-error", "runtime": "claude", "version": "2.1.346", "synthetic": true, "note": "is_error result without a known cause"}
+{"seq": 1, "dir": "in", "msg": {"type": "control_request", "request_id": "init-1", "request": {"subtype": "initialize"}}}
+{"seq": 2, "dir": "out", "msg": {"type": "control_response", "response": {"subtype": "success", "request_id": "init-1", "response": {}}}}
+{"seq": 3, "dir": "in", "msg": {"type": "user", "message": {"role": "user", "content": "prompt"}}}
+{"seq": 4, "dir": "out", "msg": {"type": "system", "subtype": "init", "session_id": "00000000-0000-4000-8000-000000000001", "model": "claude-haiku-5-5", "permissionMode": "default", "claude_code_version": "2.1.346", "cwd": "$PROJECT", "tools": ["Read", "Edit", "Bash"]}}
+{"seq": 5, "dir": "out", "msg": {"type": "result", "subtype": "error_max_turns", "is_error": true, "num_turns": 1, "duration_ms": 10, "session_id": "00000000-0000-4000-8000-000000000001", "permission_denials": [], "terminal_reason": "max_turns", "stop_reason": "end_turn", "total_cost_usd": 0.001, "usage": {"input_tokens": 3, "output_tokens": 4}, "api_error_status": null, "result": null, "errors": ["Reached the maximum number of turns"]}}
+{"exit": 1}
