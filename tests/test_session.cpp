@@ -29,6 +29,7 @@ struct Harness {
     QStringList models;
     QList<PermissionMode> modes;
     QList<std::optional<ReasoningEffort>> efforts;
+    QList<ClaudeUsageReport> usages;
     QStringList failures;
     std::optional<std::pair<int, QString>> ended;
     bool ready = false;
@@ -62,6 +63,7 @@ struct Harness {
         QObject::connect(s, &ClaudeSession::modelChanged, [this](const QString &m) { models << m; });
         QObject::connect(s, &ClaudeSession::modeChanged, [this](PermissionMode m) { modes << m; });
         QObject::connect(s, &ClaudeSession::effortChanged, [this](std::optional<ReasoningEffort> e) { efforts << e; });
+        QObject::connect(s, &ClaudeSession::usageReceived, [this](const ClaudeUsageReport &r) { usages << r; });
         QObject::connect(s, &ClaudeSession::controlFailed, [this](const QString &m) { failures << m; });
         QObject::connect(s, &ClaudeSession::ended, [this](int code, const QString &m) { ended = std::pair{code, m}; });
         s->start();
@@ -413,6 +415,45 @@ private Q_SLOTS:
         QVERIFY(h.session->supportedEfforts().isEmpty());
         QVERIFY(!h.session->requestEffort(ReasoningEffort::Low, &why));
         QVERIFY(why.contains(QStringLiteral("does not support reasoning effort")));
+        QVERIFY(h.mismatches().isEmpty());
+    }
+
+    void usageReportAndError()
+    {
+        Harness h(synthetic("synthetic-usage.jsonl"));
+        QVERIFY(QTest::qWaitFor([&] { return h.ready; }, 10000));
+
+        QString why;
+        QVERIFY(h.session->requestUsage(&why));
+        // A second concurrent request while one is in flight is refused locally.
+        QVERIFY(!h.session->requestUsage(&why));
+        QVERIFY(why.contains(QStringLiteral("already in flight")));
+
+        QVERIFY(QTest::qWaitFor([&] { return h.usages.size() == 1; }, 10000));
+        const ClaudeUsageReport &r = h.usages.first();
+        QCOMPARE(r.subscriptionType, QStringLiteral("pro"));
+        QVERIFY(r.rateLimitsAvailable);
+        QCOMPARE(r.limits.size(), 2);
+        QCOMPARE(r.limits.at(0).kind, QStringLiteral("session"));
+        QCOMPARE(r.limits.at(0).usedPercent, 64.5);
+        QVERIFY(r.limits.at(0).hasPrecise);
+        QCOMPARE(r.limits.at(1).kind, QStringLiteral("weekly_all"));
+        QCOMPARE(r.limits.at(1).usedPercent, 90.9);
+        QCOMPARE(r.limits.at(1).severity, QStringLiteral("critical"));
+        QVERIFY(r.extraUsage.has_value());
+        QVERIFY(r.extraUsage->enabled);
+        QCOMPARE(r.extraUsage->usedAmount, 4.20);
+        QCOMPARE(r.extraUsage->limitAmount, 20.00);
+        QCOMPARE(r.extraUsage->currency, QStringLiteral("USD"));
+        QVERIFY(r.hasSessionCost);
+        QCOMPARE(r.sessionCostUsd, 0.42);
+
+        // Second request returns an error control_response.
+        QVERIFY(h.session->requestUsage(&why));
+        QVERIFY(QTest::qWaitFor([&] { return h.failures.size() == 1; }, 10000));
+        QVERIFY(h.failures.first().contains(QStringLiteral("could not fetch usage")));
+        QVERIFY(h.failures.first().contains(QStringLiteral("temporarily unavailable")));
+        QCOMPARE(h.controlRequests("get_usage").size(), 2);
         QVERIFY(h.mismatches().isEmpty());
     }
 };

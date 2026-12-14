@@ -588,6 +588,42 @@ private Q_SLOTS:
             QVERIFY2(!l.contains(QStringLiteral("mismatch")), QJsonDocument(l).toJson().constData());
     }
 
+    void usageCommandInteractive()
+    {
+        Sandbox sb;
+        sb.setClaudePath(fakeClaude());
+        Pty pty;
+        QVERIFY(pty.start({QStringLiteral("--model"), QStringLiteral("haiku")},
+                          fixtureEnv(sb, synthetic("synthetic-usage.jsonl")), sb.project));
+        QVERIFY2(pty.waitFor("ready"), pty.plain().constData());
+
+        // /usage fetches live limits and shows used, remaining, extra usage, and session cost.
+        qsizetype mark = pty.out.size();
+        pty.type("/usage\r");
+        QVERIFY2(pty.waitFor("Usage (Pro)", 10000, mark), plainText(pty.out.mid(mark)).constData());
+        QVERIFY2(pty.waitFor("This session", 10000, mark), plainText(pty.out.mid(mark)).constData());
+        const QByteArray out = plainText(pty.out.mid(mark));
+        QVERIFY2(out.contains("Session (5h)"), out.constData());
+        QVERIFY2(out.contains("64.5% used"), out.constData());
+        QVERIFY2(out.contains("35.5% left"), out.constData());
+        QVERIFY2(out.contains("Weekly (all)"), out.constData());
+        QVERIFY2(out.contains("90.9% used"), out.constData());
+        QVERIFY2(out.contains("9.1% left"), out.constData());
+        QVERIFY2(out.contains("$4.20 / $20.00 ($15.80 left)"), out.constData());
+        QVERIFY2(out.contains("$0.42"), out.constData());
+
+        // Second /usage hits the error response and displays it cleanly.
+        mark = pty.out.size();
+        pty.type("/usage\r");
+        QVERIFY2(pty.waitFor("temporarily unavailable", 10000, mark), plainText(pty.out.mid(mark)).constData());
+
+        pty.type("/exit\r");
+        QCOMPARE(pty.waitExit(), 0);
+        QVERIFY(pty.terminalRestored());
+        for (const QJsonObject &l : sb.fakeLog())
+            QVERIFY2(!l.contains(QStringLiteral("mismatch")), QJsonDocument(l).toJson().constData());
+    }
+
     void interruptWithOpenApproval()
     {
         Sandbox sb;

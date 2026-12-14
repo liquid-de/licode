@@ -7,6 +7,8 @@
 
 #include <QJsonDocument>
 
+#include <cmath>
+
 namespace licode {
 
 namespace {
@@ -38,6 +40,133 @@ QString describeSuggestion(const QJsonObject &s)
     if (type == QLatin1String("setMode"))
         return QStringLiteral("switch to %1 (%2)").arg(str(s, "mode"), destination);
     return Redactor::redact(QStringLiteral("%1 (%2)").arg(type, destination));
+}
+
+std::optional<double> parseMoneyAmount(const QJsonValue &v, QString *currencyOut)
+{
+    if (!v.isObject())
+        return std::nullopt;
+    const QJsonObject o = v.toObject();
+    const QJsonValue minor = o.value(QStringLiteral("amount_minor"));
+    if (!minor.isDouble())
+        return std::nullopt;
+    const int exp = o.value(QStringLiteral("exponent")).toInt(2);
+    if (currencyOut && currencyOut->isEmpty()) {
+        const QString cur = Redactor::redact(str(o, "currency"));
+        if (!cur.isEmpty())
+            *currencyOut = cur;
+    }
+    return minor.toDouble() / std::pow(10.0, exp);
+}
+
+ClaudeUsageReport parseUsageReport(const QJsonObject &body)
+{
+    ClaudeUsageReport report;
+    report.subscriptionType = Redactor::redact(str(body, "subscription_type"));
+    report.rateLimitsAvailable = body.value(QStringLiteral("rate_limits_available")).toBool();
+    for (const char *k : {"rate_limits_error", "rate_limits_unavailable_reason", "error"}) {
+        const QString reason = Redactor::redact(str(body, k));
+        if (!reason.isEmpty()) {
+            report.rateLimitsUnavailableReason = reason;
+            break;
+        }
+    }
+
+    const QJsonObject rl = body.value(QStringLiteral("rate_limits")).toObject();
+    if (rl.value(QStringLiteral("limits")).isArray()) {
+        for (const QJsonValue &v : rl.value(QStringLiteral("limits")).toArray()) {
+            const QJsonObject obj = v.toObject();
+            const QJsonValue precise = obj.value(QStringLiteral("percent_precise"));
+            const QJsonValue pct = obj.value(QStringLiteral("percent"));
+            ClaudeUsageLimit lim;
+            if (precise.isDouble()) {
+                lim.usedPercent = precise.toDouble();
+                lim.hasPrecise = true;
+            } else if (pct.isDouble()) {
+                lim.usedPercent = pct.toDouble();
+            } else {
+                continue;
+            }
+            lim.kind = Redactor::redact(str(obj, "kind"));
+            lim.group = Redactor::redact(str(obj, "group"));
+            lim.scope = Redactor::redact(str(obj, "scope"));
+            lim.severity = Redactor::redact(str(obj, "severity"));
+            lim.resetsAt = Redactor::redact(str(obj, "resets_at"));
+            lim.isActive = obj.value(QStringLiteral("is_active")).toBool();
+            report.limits.append(std::move(lim));
+        }
+    }
+
+    if (report.limits.isEmpty() && !rl.isEmpty()) {
+        struct BucketDef {
+            const char *key;
+            const char *kind;
+            const char *group;
+        };
+        static constexpr BucketDef kBuckets[] = {
+            {"five_hour", "session", "session"},
+            {"seven_day", "weekly_all", "weekly"},
+            {"seven_day_sonnet", "weekly_sonnet", "weekly"},
+            {"seven_day_opus", "weekly_opus", "weekly"},
+            {"seven_day_oauth_apps", "weekly_oauth_apps", "weekly"},
+            {"seven_day_cowork", "weekly_cowork", "weekly"},
+        };
+        for (const BucketDef &b : kBuckets) {
+            const QJsonValue v = rl.value(QLatin1StringView(b.key));
+            if (!v.isObject())
+                continue;
+            const QJsonObject obj = v.toObject();
+            const QJsonValue precise = obj.value(QStringLiteral("utilization_precise"));
+            const QJsonValue util = obj.value(QStringLiteral("utilization"));
+            ClaudeUsageLimit lim;
+            if (precise.isDouble()) {
+                lim.usedPercent = precise.toDouble();
+                lim.hasPrecise = true;
+            } else if (util.isDouble()) {
+                lim.usedPercent = util.toDouble();
+            } else {
+                continue;
+            }
+            lim.kind = QString::fromLatin1(b.kind);
+            lim.group = QString::fromLatin1(b.group);
+            lim.resetsAt = Redactor::redact(str(obj, "resets_at"));
+            report.limits.append(std::move(lim));
+        }
+    }
+
+    const QJsonValue spendVal = rl.value(QStringLiteral("spend"));
+    const QJsonValue extraVal = rl.value(QStringLiteral("extra_usage"));
+    if (spendVal.isObject() || extraVal.isObject()) {
+        const QJsonObject spend = spendVal.toObject();
+        const QJsonObject extra = extraVal.toObject();
+        ClaudeExtraUsage eu;
+        eu.enabled = spend.value(QStringLiteral("enabled")).toBool()
+            || extra.value(QStringLiteral("is_enabled")).toBool();
+        eu.spendLimitReached = extra.value(QStringLiteral("spend_limit_reached")).toBool();
+        eu.disabledReason = Redactor::redact(str(spend, "disabled_reason"));
+        if (eu.disabledReason.isEmpty())
+            eu.disabledReason = Redactor::redact(str(extra, "disabled_reason"));
+        eu.usedAmount = parseMoneyAmount(spend.value(QStringLiteral("used")), &eu.currency);
+        eu.limitAmount = parseMoneyAmount(spend.value(QStringLiteral("limit")), &eu.currency);
+        if (!eu.limitAmount)
+            eu.limitAmount = parseMoneyAmount(spend.value(QStringLiteral("cap")), &eu.currency);
+        if (eu.currency.isEmpty())
+            eu.currency = Redactor::redact(str(extra, "currency"));
+        if (spend.value(QStringLiteral("percent")).isDouble() && (eu.enabled || eu.limitAmount))
+            eu.usedPercent = spend.value(QStringLiteral("percent")).toDouble();
+        else if (extra.value(QStringLiteral("utilization")).isDouble())
+            eu.usedPercent = extra.value(QStringLiteral("utilization")).toDouble();
+        report.extraUsage = std::move(eu);
+    }
+
+    const QJsonObject sess = body.value(QStringLiteral("session")).toObject();
+    if (sess.value(QStringLiteral("total_cost_usd")).isDouble()) {
+        report.hasSessionCost = true;
+        report.sessionCostUsd = sess.value(QStringLiteral("total_cost_usd")).toDouble();
+    }
+    report.sessionDurationMs = static_cast<qint64>(sess.value(QStringLiteral("total_duration_ms")).toDouble());
+    report.sessionApiDurationMs = static_cast<qint64>(sess.value(QStringLiteral("total_api_duration_ms")).toDouble());
+    return report;
 }
 } // namespace
 
@@ -306,6 +435,10 @@ void ClaudeSession::handleInitialize(const QJsonObject &resp)
     // Only the fields Licode uses are read; the response also carries
     // account details, which are never kept.
     const QJsonObject r = resp.value(QStringLiteral("response")).toObject();
+    for (const QJsonValue &cap : r.value(QStringLiteral("capabilities")).toArray()) {
+        if (cap.toString() == QLatin1String("get_usage_detached_v1"))
+            m_usageDetachedSupported = true;
+    }
     const QJsonValue models = r.value(QStringLiteral("models"));
     if (models.isArray()) {
         m_modelsReported = true;
@@ -357,12 +490,19 @@ void ClaudeSession::handleControlResponse(const QJsonObject &message)
     const Pending p = m_pending.take(id);
     if (str(resp, "subtype") != QLatin1String("success")) {
         const QString error = Redactor::redact(str(resp, "error")).left(300);
-        emit controlFailed(QStringLiteral("Claude Code refused the %1 change: %2")
-                               .arg(p.kind, error.isEmpty() ? QStringLiteral("no reason given") : error));
+        if (p.kind == QLatin1String("usage")) {
+            emit controlFailed(QStringLiteral("Claude Code could not fetch usage: %1")
+                                   .arg(error.isEmpty() ? QStringLiteral("no reason given") : error));
+        } else {
+            emit controlFailed(QStringLiteral("Claude Code refused the %1 change: %2")
+                                   .arg(p.kind, error.isEmpty() ? QStringLiteral("no reason given") : error));
+        }
         return;
     }
     const QJsonObject body = resp.value(QStringLiteral("response")).toObject();
-    if (p.kind == QLatin1String("model")) {
+    if (p.kind == QLatin1String("usage")) {
+        emit usageReceived(parseUsageReport(body));
+    } else if (p.kind == QLatin1String("model")) {
         const QString reported = str(body, "model");
         m_requestedModel = p.value;
         m_model = reported.isEmpty() ? p.value : reported;
@@ -607,6 +747,31 @@ bool ClaudeSession::requestMode(PermissionMode mode, QString *error)
     // set_permission_mode takes Claude's own names ("default", not "manual").
     sendControl(id, {{QStringLiteral("subtype"), QStringLiteral("set_permission_mode")},
                      {QStringLiteral("mode"), s.reportedMode}});
+    return true;
+}
+
+bool ClaudeSession::requestUsage(QString *error)
+{
+    auto refuse = [error](const QString &why) {
+        if (error)
+            *error = why;
+        return false;
+    };
+    if (m_state == State::NotStarted || m_state == State::Starting)
+        return refuse(QStringLiteral("Claude Code is still starting"));
+    if (m_state == State::Ended)
+        return refuse(QStringLiteral("Claude Code is not running"));
+    if (m_state == State::Interrupting)
+        return refuse(QStringLiteral("a turn is being interrupted"));
+    if (m_state == State::Busy && !m_usageDetachedSupported)
+        return refuse(QStringLiteral("usage can be checked only between turns"));
+    for (const Pending &p : m_pending) {
+        if (p.kind == QLatin1String("usage"))
+            return refuse(QStringLiteral("a usage request is already in flight"));
+    }
+    const QString id = QStringLiteral("licode-usage-%1").arg(m_nextId++);
+    m_pending.insert(id, {QStringLiteral("usage"), {}, PermissionMode::Manual, std::nullopt});
+    sendControl(id, {{QStringLiteral("subtype"), QStringLiteral("get_usage")}});
     return true;
 }
 

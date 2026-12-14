@@ -67,6 +67,39 @@ struct ClaudeTurnOutcome {
     int denials = 0;
 };
 
+struct ClaudeUsageLimit {
+    QString kind;          // e.g. "session", "weekly_all", "weekly_sonnet", "weekly_opus"
+    QString group;         // e.g. "session", "weekly"
+    QString scope;         // optional scope
+    double usedPercent = 0.0;
+    bool hasPrecise = false;
+    QString severity;      // "normal", "warning", "critical"
+    QString resetsAt;      // ISO-8601 timestamp, may be empty
+    bool isActive = false;
+};
+
+struct ClaudeExtraUsage {
+    bool enabled = false;
+    bool spendLimitReached = false;
+    std::optional<double> usedAmount;
+    std::optional<double> limitAmount;
+    std::optional<double> usedPercent;
+    QString currency;
+    QString disabledReason;
+};
+
+struct ClaudeUsageReport {
+    QString subscriptionType; // e.g. "pro", "max", "team", "enterprise"
+    bool rateLimitsAvailable = false;
+    QString rateLimitsUnavailableReason;
+    QList<ClaudeUsageLimit> limits;
+    std::optional<ClaudeExtraUsage> extraUsage;
+    bool hasSessionCost = false;
+    double sessionCostUsd = 0.0;
+    qint64 sessionDurationMs = 0;
+    qint64 sessionApiDurationMs = 0;
+};
+
 // An interactive Claude Code session: one runtime process, several turns.
 //
 // Same restricted launch as ClaudeHeadlessRun (`--setting-sources user
@@ -110,6 +143,10 @@ public:
     bool requestModel(const QString &value, QString *error);
     bool requestMode(PermissionMode mode, QString *error);
     bool requestEffort(std::optional<ReasoningEffort> effort, QString *error);
+    // Fetches live account usage and rate limits from Claude Code (`get_usage`).
+    // Works between turns, and during a turn when Claude advertises
+    // `get_usage_detached_v1`. Emits `usageReceived` or `controlFailed`.
+    bool requestUsage(QString *error);
     // Closes stdin and stops the runtime.
     void stop();
 
@@ -138,6 +175,7 @@ Q_SIGNALS:
     void modelChanged(const QString &model);
     void modeChanged(licode::PermissionMode mode);
     void effortChanged(std::optional<licode::ReasoningEffort> effort);
+    void usageReceived(const licode::ClaudeUsageReport &report);
     // A model or mode change Claude refused, or a control request that failed.
     void controlFailed(const QString &message);
     // The runtime is gone. `exitCode` follows the headless codes: 5 for a
@@ -195,6 +233,7 @@ private:
     QList<ClaudeModelInfo> m_models;
     bool m_modelsReported = false;
     bool m_effortCapabilitiesReported = false;
+    bool m_usageDetachedSupported = false;
     QString m_runtimeVersion;
     QMap<QString, ClaudeApproval> m_open;
     QMap<QString, QJsonObject> m_rawInputs; // request id -> raw tool input, memory only

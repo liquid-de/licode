@@ -17,6 +17,7 @@
 #include "terminal/termio.h"
 #include "terminal/textwidth.h"
 
+#include <QDateTime>
 #include <QDir>
 #include <QElapsedTimer>
 #include <QEventLoop>
@@ -26,7 +27,9 @@
 #include <QSocketNotifier>
 #include <QTimer>
 
+#include <algorithm>
 #include <cerrno>
+#include <cmath>
 #include <csignal>
 #include <memory>
 #include <unistd.h>
@@ -64,6 +67,81 @@ QString effortDescription(ReasoningEffort e)
     case ReasoningEffort::Max: return QStringLiteral("maximum reasoning");
     }
     return {};
+}
+
+QString usageLimitLabel(const ClaudeUsageLimit &lim)
+{
+    QString base;
+    if (lim.kind == QLatin1String("session") || lim.kind == QLatin1String("five_hour"))
+        base = QStringLiteral("Session (5h)");
+    else if (lim.kind == QLatin1String("weekly_all") || lim.kind == QLatin1String("seven_day"))
+        base = QStringLiteral("Weekly (all)");
+    else if (lim.kind == QLatin1String("weekly_sonnet") || lim.kind == QLatin1String("seven_day_sonnet"))
+        base = QStringLiteral("Weekly (Sonnet)");
+    else if (lim.kind == QLatin1String("weekly_opus") || lim.kind == QLatin1String("seven_day_opus"))
+        base = QStringLiteral("Weekly (Opus)");
+    else if (lim.kind == QLatin1String("weekly_oauth_apps") || lim.kind == QLatin1String("seven_day_oauth_apps"))
+        base = QStringLiteral("Weekly (OAuth apps)");
+    else if (lim.kind == QLatin1String("weekly_cowork") || lim.kind == QLatin1String("seven_day_cowork"))
+        base = QStringLiteral("Weekly (Cowork)");
+    else {
+        base = sanitizeForTerminal(lim.kind).replace(QLatin1Char('_'), QLatin1Char(' '));
+        if (!base.isEmpty())
+            base[0] = base.at(0).toUpper();
+    }
+    if (!lim.scope.isEmpty())
+        base += QStringLiteral(" (%1)").arg(sanitizeForTerminal(lim.scope));
+    return base;
+}
+
+QString formatPercent(double value, bool precise)
+{
+    if (precise)
+        return QStringLiteral("%1%").arg(value, 0, 'f', 1);
+    return QStringLiteral("%1%").arg(qRound(value));
+}
+
+QString formatResetTime(const QString &iso)
+{
+    if (iso.isEmpty())
+        return {};
+    QDateTime dt = QDateTime::fromString(iso, Qt::ISODateWithMs);
+    if (!dt.isValid())
+        dt = QDateTime::fromString(iso, Qt::ISODate);
+    if (!dt.isValid())
+        return {};
+    const qint64 secs = QDateTime::currentDateTimeUtc().secsTo(dt.toUTC());
+    if (secs <= 0)
+        return QStringLiteral("resets soon");
+    QString rel;
+    if (secs < 60) {
+        rel = QStringLiteral("<1m");
+    } else if (secs < 3600) {
+        rel = QStringLiteral("%1m").arg((secs + 30) / 60);
+    } else if (secs < 86400) {
+        const qint64 h = secs / 3600;
+        const qint64 m = ((secs % 3600) + 30) / 60;
+        rel = m > 0 ? QStringLiteral("%1h %2m").arg(h).arg(m) : QStringLiteral("%1h").arg(h);
+    } else {
+        const qint64 d = secs / 86400;
+        const qint64 h = ((secs % 86400) + 1800) / 3600;
+        rel = h > 0 ? QStringLiteral("%1d %2h").arg(d).arg(h) : QStringLiteral("%1d").arg(d);
+    }
+    const QDateTime local = dt.toLocalTime();
+    const QString clock = secs < 86400 ? local.toString(QStringLiteral("HH:mm"))
+                                       : local.toString(QStringLiteral("ddd HH:mm"));
+    return QStringLiteral("resets in %1 (%2)").arg(rel, clock);
+}
+
+QString formatMoney(double amount, const QString &currency)
+{
+    if (currency.isEmpty() || currency.compare(QLatin1String("USD"), Qt::CaseInsensitive) == 0)
+        return QStringLiteral("$%1").arg(amount, 0, 'f', 2);
+    if (currency.compare(QLatin1String("EUR"), Qt::CaseInsensitive) == 0)
+        return QStringLiteral("€%1").arg(amount, 0, 'f', 2);
+    if (currency.compare(QLatin1String("GBP"), Qt::CaseInsensitive) == 0)
+        return QStringLiteral("£%1").arg(amount, 0, 'f', 2);
+    return QStringLiteral("%1 %2").arg(sanitizeForTerminal(currency)).arg(amount, 0, 'f', 2);
 }
 
 struct Choice {
@@ -182,6 +260,9 @@ private:
                      .arg(effort ? reasoningEffortName(*effort) : QStringLiteral("default")));
             m_completer.update(m_editor.text(), m_editor.cursor());
             render();
+        });
+        connect(s, &ClaudeSession::usageReceived, this, [this](const ClaudeUsageReport &report) {
+            onUsageReceived(report);
         });
         connect(s, &ClaudeSession::controlFailed, this, [this](const QString &message) {
             error(message);
@@ -480,6 +561,7 @@ private:
             {QStringLiteral("/plan"), QStringLiteral("switch to Plan mode"), false, {}},
             {QStringLiteral("/diff"), QStringLiteral("show Session or Working tree diff"), true,
              [this](const QString &args) { return completeDiffArgs(args); }},
+            {QStringLiteral("/usage"), QStringLiteral("show live usage limits and remaining quota"), false, {}},
             {QStringLiteral("/clear"), QStringLiteral("start a new conversation"), false, {}},
             {QStringLiteral("/exit"), QStringLiteral("leave Licode"), false, {}},
             {QStringLiteral("/quit"), QStringLiteral("alias for /exit"), false, {}},
@@ -673,6 +755,8 @@ private:
             commandPermissions({QStringLiteral("plan")});
         } else if (cmd == QLatin1String("/diff")) {
             commandDiff(args);
+        } else if (cmd == QLatin1String("/usage")) {
+            commandUsage(args);
         } else if (cmd == QLatin1String("/clear")) {
             commandClear();
         } else {
@@ -690,6 +774,7 @@ private:
             QStringLiteral("  /permissions [MODE]        show or change the permission mode between turns"),
             QStringLiteral("  /plan                      switch to Plan mode"),
             QStringLiteral("  /diff [tree] [N|PATH|all]  Session diff since start; tree: the Git working tree"),
+            QStringLiteral("  /usage                     show live usage limits and how much is left"),
             QStringLiteral("  /clear                     start a new conversation (the diff baseline stays)"),
             QStringLiteral("  /exit                      leave (also Ctrl+D on an empty prompt)"),
             QStringLiteral("Keys"),
@@ -837,6 +922,102 @@ private:
         QString error;
         if (!m_session->requestMode(*mode, &error))
             this->error(QStringLiteral("/permissions: ") + error);
+    }
+
+    void commandUsage(const QStringList &args)
+    {
+        if (!args.isEmpty()) {
+            error(QStringLiteral("/usage takes no arguments."));
+            return;
+        }
+        if (!m_session || m_session->state() == ClaudeSession::State::Ended) {
+            error(QStringLiteral("Claude Code is not running. /clear starts a new conversation."));
+            return;
+        }
+        QString err;
+        if (!m_session->requestUsage(&err)) {
+            error(QStringLiteral("/usage: ") + err);
+            return;
+        }
+        note(QStringLiteral("Fetching usage…"));
+    }
+
+    void onUsageReceived(const ClaudeUsageReport &report)
+    {
+        QStringList rows;
+        QString header = QStringLiteral("Usage");
+        if (!report.subscriptionType.isEmpty()) {
+            QString plan = sanitizeForTerminal(report.subscriptionType);
+            if (!plan.isEmpty())
+                plan[0] = plan.at(0).toUpper();
+            header += QStringLiteral(" (%1)").arg(plan);
+        }
+        rows << sgr(style::bold) + header;
+
+        if (!report.rateLimitsAvailable) {
+            const QString why = report.rateLimitsUnavailableReason.isEmpty()
+                ? QStringLiteral("not reported for this account")
+                : sanitizeForTerminal(report.rateLimitsUnavailableReason);
+            rows << QStringLiteral("  ") + sgr(style::dim) + QStringLiteral("Rate limits unavailable: ") + why;
+        } else if (report.limits.isEmpty()) {
+            rows << QStringLiteral("  ") + sgr(style::dim) + QStringLiteral("No rate limits reported.");
+        } else {
+            for (const ClaudeUsageLimit &lim : report.limits) {
+                const double used = std::clamp(lim.usedPercent, 0.0, 100.0);
+                const double left = std::clamp(100.0 - used, 0.0, 100.0);
+                const int barWidth = 20;
+                const int filled = std::clamp(int(qRound(used / 100.0 * barWidth)), 0, barWidth);
+                const QString bar = QString(filled, QChar(0x2588)) + QString(barWidth - filled, QChar(0x2591));
+                const char *color = style::green;
+                if (lim.severity == QLatin1String("critical") || used >= 90.0)
+                    color = style::red;
+                else if (lim.severity == QLatin1String("warning") || used >= 75.0)
+                    color = style::yellow;
+                const bool precise = lim.hasPrecise && std::abs(used - std::round(used)) >= 0.05;
+                QString detail = QStringLiteral("%1%2%3 used · %4 left")
+                                     .arg(sgr(color), formatPercent(used, precise), sgr(style::reset),
+                                          formatPercent(left, precise));
+                const QString reset = formatResetTime(lim.resetsAt);
+                if (!reset.isEmpty())
+                    detail += sgr(style::dim) + QStringLiteral(" · ") + reset;
+                rows << QStringLiteral("  %1  %2[%3]%4  %5")
+                            .arg(usageLimitLabel(lim), -18)
+                            .arg(sgr(color), bar, sgr(style::reset), detail);
+            }
+        }
+
+        if (report.extraUsage) {
+            const ClaudeExtraUsage &eu = *report.extraUsage;
+            QString extraLine;
+            if (!eu.enabled) {
+                extraLine = sgr(style::dim) + QStringLiteral("disabled");
+                if (!eu.disabledReason.isEmpty())
+                    extraLine += QStringLiteral(" (%1)").arg(sanitizeForTerminal(eu.disabledReason));
+            } else if (eu.usedAmount && eu.limitAmount) {
+                const double remaining = std::max(0.0, *eu.limitAmount - *eu.usedAmount);
+                extraLine = QStringLiteral("%1 / %2 (%3 left)")
+                                .arg(formatMoney(*eu.usedAmount, eu.currency),
+                                     formatMoney(*eu.limitAmount, eu.currency),
+                                     formatMoney(remaining, eu.currency));
+                if (eu.spendLimitReached)
+                    extraLine += QStringLiteral(" · ") + sgr(style::red) + QStringLiteral("limit reached");
+            } else if (eu.usedAmount) {
+                extraLine = QStringLiteral("%1 used").arg(formatMoney(*eu.usedAmount, eu.currency));
+            } else {
+                extraLine = QStringLiteral("enabled");
+            }
+            rows << QStringLiteral("  %1  %2").arg(QStringLiteral("Extra usage"), -18).arg(extraLine);
+        }
+
+        if (report.hasSessionCost) {
+            rows << QStringLiteral("  %1  %2%3")
+                        .arg(QStringLiteral("This session"), -18)
+                        .arg(formatMoney(report.sessionCostUsd, QStringLiteral("USD")),
+                             sgr(style::dim) + QStringLiteral(" (estimated by Claude Code)"));
+        }
+
+        printRows(rows);
+        render();
     }
 
     void commandClear()

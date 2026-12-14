@@ -116,6 +116,7 @@ at once, and whatever you were typing stays in the prompt:
 | `/plan` | Switch to Plan mode |
 | `/diff [N\|PATH\|all]` | The Session diff: what changed since Licode started |
 | `/diff tree [N\|PATH\|all]` | The Working tree diff: staged, unstaged and untracked changes against Git |
+| `/usage` | Fetch live account usage limits, how much quota is left, and reset times from Claude Code |
 | `/clear` | Start a new conversation. The Session diff keeps its starting point. |
 | `/help`, `/exit`, `/quit` | |
 
