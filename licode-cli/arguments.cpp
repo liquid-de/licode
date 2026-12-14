@@ -16,6 +16,7 @@ QString usageText()
         "  licode -C DIR [options] [PROMPT]  The same, with the folder given explicitly\n"
         "  licode -p PROMPT [options]        Run one headless turn and exit\n"
         "  licode doctor [--json]            Diagnose provider setup and exit\n"
+        "  licode --desktop [DIR]            Open the desktop app for DIR (default: current folder)\n"
         "  licode --help | --version\n"
         "\n"
         "Options:\n"
@@ -79,7 +80,7 @@ Request parseArguments(const QStringList &args)
         return r;
     }
 
-    bool promptSet = false, help = false, version = false;
+    bool promptSet = false, help = false, version = false, desktop = false;
     bool formatSet = false;
     QStringList positional;
     for (qsizetype i = 0; i < args.size(); ++i) {
@@ -149,6 +150,8 @@ Request parseArguments(const QStringList &args)
             else
                 return fail(QStringLiteral("unknown output format \"%1\" (expected text, json, stream-json)").arg(v));
             formatSet = true;
+        } else if (a == QLatin1String("--desktop")) {
+            desktop = true;
         } else if (a == QLatin1String("-h") || a == QLatin1String("--help")) {
             help = true;
         } else if (a == QLatin1String("--version")) {
@@ -178,6 +181,26 @@ Request parseArguments(const QStringList &args)
             return fail(QStringLiteral("-C: \"%1\" does not exist").arg(r.directory));
         if (!dir.isDir())
             return fail(QStringLiteral("-C: \"%1\" is not a directory").arg(r.directory));
+    }
+
+    if (desktop) {
+        if (promptSet)
+            return fail(QStringLiteral("--desktop cannot be combined with -p"));
+        if (formatSet)
+            return fail(QStringLiteral("--output-format cannot be combined with --desktop"));
+        if (!positional.isEmpty()) {
+            if (!r.directory.isEmpty() || positional.size() > 1)
+                return fail(QStringLiteral("--desktop takes at most one project folder"));
+            const QString expanded = expandHome(positional.first());
+            const QFileInfo fi(expanded);
+            if (!fi.exists())
+                return fail(QStringLiteral("\"%1\" does not exist").arg(positional.first()));
+            if (!fi.isDir())
+                return fail(QStringLiteral("\"%1\" is not a directory").arg(positional.first()));
+            r.directory = expanded;
+        }
+        r.kind = Request::Kind::Desktop;
+        return r;
     }
 
     if (promptSet) {

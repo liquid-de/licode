@@ -26,3 +26,16 @@ licode_add_test(test_session)       # 0.1b: interactive Claude session, several 
 licode_add_test(test_terminal)      # 0.1b: width, wrapping, line editor, keys, screen
 licode_add_test(test_diff)          # E13: Session and Working tree diffs
 licode_add_test(test_interactive)   # 0.1b + E12: the terminal through a pty against the fake claude
+
+if(BUILD_DESKTOP)
+    add_executable(test_desktop test_desktop.cpp testutil.h)
+    target_link_libraries(test_desktop PRIVATE licode-desktop-lib licode-cli-lib Qt6::Test)
+    target_compile_definitions(test_desktop PRIVATE
+        LICODE_BIN="$<TARGET_FILE:licode>"
+        FAKE_CLAUDE_BIN="$<TARGET_FILE:fake-claude>"
+        PROTOCOL_DIR="${CMAKE_SOURCE_DIR}/protocol/claude/2.1.346"
+        SYNTHETIC_DIR="${CMAKE_CURRENT_SOURCE_DIR}/fixtures")
+    add_dependencies(test_desktop licode licode-desktop fake-claude)
+    add_test(NAME test_desktop COMMAND test_desktop)
+    set_tests_properties(test_desktop PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen;XDG_CONFIG_HOME=/tmp/licode-test-xdg-config")
+endif()

@@ -17,6 +17,7 @@ add_library(licode-core STATIC
     claude/claudeoutcome.cpp claude/claudeoutcome.h
     claude/claudeheadlessrun.cpp claude/claudeheadlessrun.h
     claude/claudeprobe.cpp claude/claudeprobe.h
+    claude/claudelaunch.cpp claude/claudelaunch.h
     claude/claudesession.cpp claude/claudesession.h
     diff/gitreader.cpp diff/gitreader.h
     diff/textdiff.cpp diff/textdiff.h

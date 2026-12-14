@@ -43,4 +43,11 @@ QString configDirectory();
 QString configDirectoryProblem(const QStringList &projectRoots, const QString &directory = configDirectory());
 UserConfig loadUserConfig(const QString &directory = configDirectory());
 
+// Writes settings.json or providers.json privately (0700 dir, 0600 file).
+// An empty `claudePath` removes the override from providers.json.
+bool saveUserSettings(bool allowBypassPermissions, qint64 diffMaxFileBytes, qint64 diffMaxTotalBytes,
+                      QString *error, const QString &directory = configDirectory());
+bool saveClaudeProviderOverride(const QString &claudePath, QString *error,
+                                const QString &directory = configDirectory());
+
 } // namespace licode

@@ -81,4 +81,40 @@ UserConfig loadUserConfig(const QString &directory)
     return cfg;
 }
 
+bool saveUserSettings(bool allowBypassPermissions, qint64 diffMaxFileBytes, qint64 diffMaxTotalBytes,
+                      QString *error, const QString &directory)
+{
+    QJsonObject obj;
+    obj.insert(QStringLiteral("allowBypassPermissions"), allowBypassPermissions);
+    if (diffMaxFileBytes > 0)
+        obj.insert(QStringLiteral("diffMaxFileBytes"), double(diffMaxFileBytes));
+    if (diffMaxTotalBytes > 0)
+        obj.insert(QStringLiteral("diffMaxTotalBytes"), double(diffMaxTotalBytes));
+    return PrivateFiles::writeJson(directory + QStringLiteral("/settings.json"), obj, error);
+}
+
+bool saveClaudeProviderOverride(const QString &claudePath, QString *error, const QString &directory)
+{
+    const QString filePath = directory + QStringLiteral("/providers.json");
+    QJsonObject obj;
+    const auto existing = PrivateFiles::readJson(filePath);
+    if (existing.ok)
+        obj = existing.object;
+    else if (existing.exists) {
+        if (error)
+            *error = QStringLiteral("providers.json %1").arg(existing.problem);
+        return false;
+    }
+
+    const QString trimmed = claudePath.trimmed();
+    if (trimmed.isEmpty()) {
+        obj.remove(QStringLiteral("claude"));
+    } else {
+        QJsonObject claude = obj.value(QStringLiteral("claude")).toObject();
+        claude.insert(QStringLiteral("path"), trimmed);
+        obj.insert(QStringLiteral("claude"), claude);
+    }
+    return PrivateFiles::writeJson(filePath, obj, error);
+}
+
 } // namespace licode

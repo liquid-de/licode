@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Licode
+GenericName=Coding Agent
+Comment=Supervised coding-agent client for the Liquid Desktop Environment
+Exec=licode-desktop %f
+Icon=utilities-terminal
+Terminal=false
+Categories=Qt;KDE;Development;IDE;
+StartupWMClass=licode-desktop
+Keywords=code;agent;claude;ai;programming;development;
+X-DBUS-StartupType=Unique

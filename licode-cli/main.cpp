@@ -9,6 +9,10 @@
 #include "output.h"
 
 #include <QCoreApplication>
+#include <QDir>
+#include <QFileInfo>
+#include <QProcess>
+#include <QStandardPaths>
 
 
 using namespace licode;
@@ -40,6 +44,22 @@ int main(int argc, char **argv)
         return runHeadless(req);
     case Request::Kind::Interactive:
         return runInteractive(req);
+    case Request::Kind::Desktop: {
+        const QString sibling = QCoreApplication::applicationDirPath() + QStringLiteral("/licode-desktop");
+        const QString exe = QFileInfo(sibling).isExecutable()
+            ? sibling
+            : QStandardPaths::findExecutable(QStringLiteral("licode-desktop"));
+        if (exe.isEmpty()) {
+            diagnostic(QStringLiteral("licode-desktop executable was not found"));
+            return ExitBackendUnavailable;
+        }
+        const QString targetDir = req.directory.isEmpty() ? QDir::currentPath() : QDir(req.directory).absolutePath();
+        if (!QProcess::startDetached(exe, {targetDir})) {
+            diagnostic(QStringLiteral("could not launch %1").arg(exe));
+            return ExitFailure;
+        }
+        return ExitSuccess;
+    }
     }
     return ExitFailure;
 }

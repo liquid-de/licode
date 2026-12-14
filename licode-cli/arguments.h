@@ -16,7 +16,7 @@ namespace licode::cli {
 enum class OutputFormat { Text, Json, StreamJson };
 
 struct Request {
-    enum class Kind { Help, Version, Doctor, Print, Interactive };
+    enum class Kind { Help, Version, Doctor, Print, Interactive, Desktop };
     Kind kind = Kind::Help;
 
     QString prompt;                 // -p value, or the interactive initial prompt
