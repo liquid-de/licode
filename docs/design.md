@@ -255,6 +255,18 @@ Delegation tool calls go through the parent's normal approval path: Claude `can_
 - **A reported mode change** (`system/init` or a status `permissionMode` that differs from the requested one) stops the runtime at once and exits `6`.
 - **Tests:** `tests/` runs a fake `claude` over the recorded E05 fixtures and the synthetic ones in `tests/fixtures/` (made by `make_synthetic.py`, each labelled synthetic). The suite passes with a temporary `HOME`.
 
+### 0.1b implementation notes
+
+- **Terminal** (`licode-cli/terminal/`, `interactive.cpp`): line-oriented as chosen in E07. Raw termios on Qt's event loop; stdin and a self-pipe for SIGINT, SIGTERM, SIGHUP, SIGWINCH, SIGTSTP and SIGCONT go through `QSocketNotifier`. Fatal signals (SIGQUIT, SIGSEGV, SIGBUS, SIGILL, SIGFPE, SIGABRT) restore the terminal with async-signal-safe writes and re-raise. Finished output goes to scrollback; the live area (partial streaming line, approval, input, inverse status line) is redrawn in place inside synchronized-output markers, at most width−1 columns per row, and a resize erases it counting rows the terminal re-wrapped. Widths are per grapheme cluster (wide CJK, emoji ZWJ sequences, flags and VS16 count 2; combining marks 0). Runtime text passes through `sanitizeForTerminal`, which shows control characters as visible symbols, so a runtime cannot move the cursor or change terminal modes.
+- **Session** (`licode-core/claude/claudesession.cpp`): one long-lived `claude -p --input-format stream-json` process with the 0.1a restricted launch and `--include-partial-messages`; the prompt waits for a successful `initialize`, from whose response only `models` and `current_permission_mode` are read. Each turn's result is validated as in 0.1a; an invalid one stops the runtime. Approvals are answered with `allow` plus the original input (kept in memory only) or `deny`. A reported mode Licode did not choose stops the runtime (exit `6` before the first turn, otherwise an error with the terminal left open).
+- **Mode changes** use `set_permission_mode` with Claude's mode names between turns, the only point verified. An approval's mode suggestion (`a`) and an approved plan's target mode are applied when the turn ends. After an approved `ExitPlanMode`, Claude may report `plan`, `default` or the target mode; anything else stops it. Rule suggestions that write Claude's settings files are shown as not offered. `updatedPermissions` in an allow is not used.
+- **Interruption** sends `interrupt`, closes open approvals itself (Claude's later `control_cancel_request` is then ignored), and waits for the aborted result; with none within the grace period, or on a second Ctrl+C, the runtime is stopped.
+- **Diffs** (`licode-core/diff/`): the Session baseline is captured before Claude starts. Git runs with `--no-optional-locks`, `core.fsmonitor=false`, `core.untrackedCache=false`, `core.hooksPath=/dev/null` and a clean environment, and only `ls-files`, `ls-tree`, `cat-file` and `rev-parse`. Licode hashes working files itself (SHA-1 or SHA-256 blob IDs), so filters, textconv and external diff never run. Both sides are redacted before a Myers line diff, capped at 4000 edits (beyond that the file is marked incomplete and its counts left out).
+
+**Verified live** with Claude 2.1.346 and Haiku (scratch project): two turns in one session; a Write approved with `y` (file created) and one denied with `n` (Claude reported the denial); Ctrl+C mid-stream (aborted result, next prompt works); `/diff`, `/diff 1`, `/diff tree`; `/model` listing Claude's models. In Plan mode, `ExitPlanMode` approved with `a`: Claude reported `default`, continued and asked before a Bash command, and Licode set Accept edits when the turn ended. In Plan mode Claude also wrote its plan to `~/.claude/plans/` with Write **without** an approval request: plan text reaches disk outside Licode's control.
+
+**Still needs live checks:** `AskUserQuestion` (Licode only declines it), the Claude-side effect of `set_model` beyond the acknowledgement, a mode change requested mid-turn, Ctrl+C with an approval open against the real runtime (covered by synthetic fixtures only), and terminals other than the one the pty tests emulate (reflow on resize, synchronized output support).
+
 ### Open before the 0.1 release (Claude)
 
 Every Claude version besides 2.1.346, the headless Auto and Bypass guarantees, and:
@@ -266,6 +278,7 @@ Every Claude version besides 2.1.346, the headless Auto and Bypass guarantees, a
 5. **Invalid `--settings` JSON** is silently ignored (per `--help`), so Licode must validate its generated file before launch. Confirm the behavior.
 6. **A terminal permission failure** to anchor exit code `3`, and a blocked action in Auto.
 7. **Fork** (`--fork-session`).
+8. **Plan files:** Claude writes plans to `~/.claude/plans/` without asking (seen in 0.1b). Find a launch option that keeps them in memory, or disclose it.
 
 ### Before 0.2 (Codex)
 

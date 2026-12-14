@@ -6,6 +6,15 @@ add_library(licode-cli-lib STATIC
     output.cpp output.h
     headless.cpp headless.h
     doctor.cpp doctor.h
+    launch.cpp launch.h
+    interactive.cpp interactive.h
+    diffrender.cpp diffrender.h
+    terminal/textwidth.cpp terminal/textwidth.h
+    terminal/lineeditor.cpp terminal/lineeditor.h
+    terminal/inputdecoder.cpp terminal/inputdecoder.h
+    terminal/commandcompleter.cpp terminal/commandcompleter.h
+    terminal/termio.cpp terminal/termio.h
+    terminal/screen.cpp terminal/screen.h
 )
 target_include_directories(licode-cli-lib PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(licode-cli-lib PUBLIC licode-core)

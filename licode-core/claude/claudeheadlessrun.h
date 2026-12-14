@@ -4,6 +4,7 @@
 #pragma once
 
 #include "claude/claudeoutcome.h"
+#include "effort.h"
 #include "events.h"
 #include "permissionmode.h"
 #include "redactor.h"
@@ -25,6 +26,7 @@ struct ClaudeRunOptions {
     QString prompt;
     PermissionMode mode = PermissionMode::Manual;
     QString model;                 // empty: Claude Code's default
+    std::optional<ReasoningEffort> effort; // nullopt: Claude Code's default
     int handshakeTimeoutMs = 30000;
     int interruptGraceMs = 10000;  // wait for the interrupted turn's result
     int exitGraceMs = 5000;        // wait for exit after the result

@@ -3,6 +3,7 @@
 
 #include "arguments.h"
 
+#include <QDir>
 #include <QFileInfo>
 
 namespace licode::cli {
@@ -11,20 +12,50 @@ QString usageText()
 {
     return QStringLiteral(
         "Usage:\n"
-        "  licode -p PROMPT [options]   Run one headless turn and exit\n"
-        "  licode doctor [--json]       Diagnose provider setup and exit\n"
+        "  licode [options] [DIR] [PROMPT]   Interactive session in DIR (default: current folder)\n"
+        "  licode -C DIR [options] [PROMPT]  The same, with the folder given explicitly\n"
+        "  licode -p PROMPT [options]        Run one headless turn and exit\n"
+        "  licode doctor [--json]            Diagnose provider setup and exit\n"
         "  licode --help | --version\n"
         "\n"
-        "Options for -p:\n"
+        "Options:\n"
         "  -C, --directory DIR          Project folder (default: current folder)\n"
         "  --model MODEL                Model to request from the runtime\n"
+        "  --effort LEVEL               Reasoning effort: low, medium, high, xhigh, max\n"
         "  --permission-mode MODE       manual (default), accept-edits, auto, plan, bypass\n"
-        "  --output-format FORMAT       text (default), json, stream-json\n"
+        "  --output-format FORMAT       text (default), json, stream-json (with -p only)\n"
         "\n"
         "Headless runs deny every request that needs a person and keep the selected\n"
         "permission mode. Project configuration stays inactive (restricted launch).\n"
-        "The interactive terminal arrives in Licode 0.1b.\n");
+        "In the interactive terminal, type /help for commands.\n"
+        "A folder named like a subcommand opens with -C: licode -C ./doctor\n");
 }
+
+namespace {
+
+bool isReservedSubcommand(const QString &word)
+{
+    return word == QLatin1String("doctor");
+}
+
+bool looksLikePath(const QString &arg)
+{
+    return arg.startsWith(QLatin1Char('/')) || arg.startsWith(QLatin1String("./")) || arg.startsWith(QLatin1String("../"))
+        || arg.startsWith(QLatin1String("~/")) || arg == QLatin1String("~") || arg == QLatin1String(".")
+        || arg == QLatin1String("..");
+}
+
+// "~" and "~/x" as the shell would have expanded them (quoted arguments).
+QString expandHome(const QString &arg)
+{
+    if (arg == QLatin1String("~"))
+        return QDir::homePath();
+    if (arg.startsWith(QLatin1String("~/")))
+        return QDir::homePath() + arg.mid(1);
+    return arg;
+}
+
+} // namespace
 
 Request parseArguments(const QStringList &args)
 {
@@ -49,7 +80,7 @@ Request parseArguments(const QStringList &args)
     }
 
     bool promptSet = false, help = false, version = false;
-    bool modeSet = false, formatSet = false;
+    bool formatSet = false;
     QStringList positional;
     for (qsizetype i = 0; i < args.size(); ++i) {
         QString a = args.at(i);
@@ -87,6 +118,15 @@ Request parseArguments(const QStringList &args)
         } else if (a == QLatin1String("--model")) {
             if (!value(&r.model) || r.model.isEmpty())
                 return fail(QStringLiteral("--model needs a value"));
+        } else if (a == QLatin1String("--effort")) {
+            QString v;
+            if (!value(&v) || v.isEmpty())
+                return fail(QStringLiteral("--effort needs a value"));
+            const auto effort = parseReasoningEffort(v);
+            if (!effort)
+                return fail(QStringLiteral("unknown reasoning effort \"%1\" (expected %2)")
+                                .arg(v, reasoningEffortNames().join(QStringLiteral(", "))));
+            r.effort = *effort;
         } else if (a == QLatin1String("--permission-mode")) {
             QString v;
             if (!value(&v))
@@ -96,7 +136,6 @@ Request parseArguments(const QStringList &args)
                 return fail(QStringLiteral("unknown permission mode \"%1\" (expected %2)")
                                 .arg(v, permissionModeNames().join(QStringLiteral(", "))));
             r.mode = *mode;
-            modeSet = true;
         } else if (a == QLatin1String("--output-format")) {
             QString v;
             if (!value(&v))
@@ -133,6 +172,7 @@ Request parseArguments(const QStringList &args)
     }
 
     if (!r.directory.isEmpty()) {
+        r.directory = expandHome(r.directory);
         const QFileInfo dir(r.directory);
         if (!dir.exists())
             return fail(QStringLiteral("-C: \"%1\" does not exist").arg(r.directory));
@@ -149,9 +189,35 @@ Request parseArguments(const QStringList &args)
         return r;
     }
 
-    if (modeSet || formatSet)
-        return fail(QStringLiteral("--permission-mode and --output-format need -p"));
+    if (formatSet)
+        return fail(QStringLiteral("--output-format needs -p"));
     r.kind = Request::Kind::Interactive;
+    if (positional.isEmpty())
+        return r;
+
+    if (!r.directory.isEmpty()) {
+        // With -C, the remaining text is the prompt, whatever it looks like.
+        r.prompt = positional.join(QLatin1Char(' '));
+        return r;
+    }
+
+    const QString first = positional.first();
+    if (isReservedSubcommand(first))
+        return fail(QStringLiteral("\"%1\" is a subcommand: run \"licode %1\" on its own, or \"licode -C ./%1\" "
+                                   "to open a folder of that name").arg(first));
+    const QString expanded = expandHome(first);
+    const QFileInfo fi(expanded);
+    if (fi.isDir()) {
+        r.directory = expanded;
+        r.prompt = positional.mid(1).join(QLatin1Char(' '));
+        return r;
+    }
+    if (looksLikePath(first)) {
+        if (fi.exists())
+            return fail(QStringLiteral("\"%1\" is not a directory").arg(first));
+        return fail(QStringLiteral("\"%1\" does not exist (to send it as a prompt, use: licode -C . \"%1\")").arg(first));
+    }
+    r.prompt = positional.join(QLatin1Char(' '));
     return r;
 }
 

@@ -268,7 +268,7 @@ Use C++20, Qt 6 Widgets, KF6/ECM, CMake, and Ninja. Start with a plain KDE windo
 | Internal stage | Deliverable |
 |---|---|
 | 0.1a | Shared core, Claude adapter, trust enforcement, redaction, discovery, `doctor` and headless output. **Implemented** for Claude 2.1.346 with restricted launch only; project trust waits for the instruction-delivery check ([open checks](design.md#open-checks)). |
-| 0.1b | Interactive terminal with streaming, inline approvals, interruption, slash commands and diffs |
+| 0.1b | Interactive terminal with streaming, inline approvals, interruption, slash commands and diffs. **Implemented** for Claude 2.1.346, restricted launch only: line-oriented terminal on Qt's event loop, follow-up turns, single-key approvals, Ctrl+C interruption, `/model`, `/permissions`, `/plan`, the Session and Working tree diffs, and E12/E13 tests ([notes](design.md#01b-implementation-notes)). |
 | 0.1c | Desktop interface, trust controls, approval cards and both diff views |
 | 0.1 release | Integrated verification of both products against the same contracts |
 

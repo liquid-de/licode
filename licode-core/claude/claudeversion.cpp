@@ -54,4 +54,31 @@ ClaudeModeSupport claudeHeadlessModeSupport(PermissionMode mode)
     return {};
 }
 
+ClaudeModeSupport claudeInteractiveModeSupport(PermissionMode mode)
+{
+    // Manual, Accept edits and Plan were verified with a person answering
+    // (E05: manual-allow, manual-deny, accept-edits, plan), and a change of
+    // mode between turns with set_permission_mode (manual-allow).
+    ClaudeModeSupport s = claudeHeadlessModeSupport(mode);
+    switch (mode) {
+    case PermissionMode::Auto:
+        s.reason = QStringLiteral("Auto is not verified yet: only an allowed action was observed, never one its "
+                                  "reviewer blocks (docs/capabilities.md, E05)");
+        break;
+    default:
+        break;
+    }
+    return s;
+}
+
+std::optional<PermissionMode> permissionModeFromClaude(const QString &reported)
+{
+    for (PermissionMode m : {PermissionMode::Manual, PermissionMode::AcceptEdits, PermissionMode::Plan,
+                             PermissionMode::Auto, PermissionMode::Bypass}) {
+        if (claudeHeadlessModeSupport(m).reportedMode == reported)
+            return m;
+    }
+    return std::nullopt;
+}
+
 } // namespace licode

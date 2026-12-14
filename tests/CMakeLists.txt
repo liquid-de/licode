@@ -22,3 +22,7 @@ licode_add_test(test_claude_parser) # recorded fixtures through the translator
 licode_add_test(test_discovery)     # E09
 licode_add_test(test_headless)      # E10
 licode_add_test(test_privacy)       # E11
+licode_add_test(test_session)       # 0.1b: interactive Claude session, several turns
+licode_add_test(test_terminal)      # 0.1b: width, wrapping, line editor, keys, screen
+licode_add_test(test_diff)          # E13: Session and Working tree diffs
+licode_add_test(test_interactive)   # 0.1b + E12: the terminal through a pty against the fake claude

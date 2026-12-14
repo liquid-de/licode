@@ -39,4 +39,13 @@ struct ClaudeModeSupport {
 
 ClaudeModeSupport claudeHeadlessModeSupport(PermissionMode mode);
 
+// The same for an interactive session (licode in a terminal), where a person
+// answers approval requests: at start and for a mid-session change through
+// `set_permission_mode` (Verified for Claude 2.1.346, E05 manual-allow).
+ClaudeModeSupport claudeInteractiveModeSupport(PermissionMode mode);
+
+// Licode's mode for a mode name Claude reports ("default", "acceptEdits",
+// "plan", "auto", "bypassPermissions"); nullopt for anything else.
+std::optional<PermissionMode> permissionModeFromClaude(const QString &reported);
+
 } // namespace licode

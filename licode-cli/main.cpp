@@ -5,11 +5,11 @@
 #include "doctor.h"
 #include "exitcode.h"
 #include "headless.h"
+#include "interactive.h"
 #include "output.h"
 
 #include <QCoreApplication>
 
-#include <unistd.h>
 
 using namespace licode;
 using namespace licode::cli;
@@ -39,11 +39,7 @@ int main(int argc, char **argv)
     case Request::Kind::Print:
         return runHeadless(req);
     case Request::Kind::Interactive:
-        if (!::isatty(STDIN_FILENO) || !::isatty(STDOUT_FILENO))
-            diagnostic(QStringLiteral("interactive use needs a terminal; use -p \"PROMPT\" for unattended runs"));
-        else
-            diagnostic(QStringLiteral("the interactive terminal arrives in Licode 0.1b; use -p \"PROMPT\" for now"));
-        return ExitInvalidArguments;
+        return runInteractive(req);
     }
     return ExitFailure;
 }

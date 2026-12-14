@@ -41,6 +41,16 @@ UserConfig loadUserConfig(const QString &directory)
                 else
                     cfg.problems.append({QStringLiteral("settings.json"),
                                          QStringLiteral("allowBypassPermissions must be true or false")});
+            } else if (it.key() == QLatin1String("diffMaxFileBytes") || it.key() == QLatin1String("diffMaxTotalBytes")) {
+                const double v = it->toDouble(-1);
+                if (!it->isDouble() || v < 1 || v > 1e12 || v != double(qint64(v))) {
+                    cfg.problems.append({QStringLiteral("settings.json"),
+                                         QStringLiteral("%1 must be a positive whole number of bytes").arg(it.key())});
+                } else if (it.key() == QLatin1String("diffMaxFileBytes")) {
+                    cfg.diffMaxFileBytes = qint64(v);
+                } else {
+                    cfg.diffMaxTotalBytes = qint64(v);
+                }
             } else {
                 cfg.warnings << QStringLiteral("settings.json: unknown key \"%1\" ignored").arg(it.key());
             }

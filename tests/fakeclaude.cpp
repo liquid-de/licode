@@ -12,11 +12,15 @@
 // {"exit":N} line). An "in" record waits for one line on stdin; an "out"
 // record is written to stdout. A control_response is rewritten to answer the
 // request id of the last control_request read from stdin, when the recorded
-// response answered the recorded request at that point. After the last
-// record the fake reads stdin to EOF and exits with the recorded status.
+// response answered the recorded request at that point (or the recorded
+// request has no request_id, as in the synthetic interactive fixtures).
+// After the last record the fake reads stdin to EOF and exits with the
+// recorded status.
 //
 // $FAKE_CLAUDE_LOG receives JSON lines: {"argv":[..],"cwd":"..","env":{..}}
-// and {"stdin":".."} for every line read.
+// and {"stdin":".."} for every line read, plus {"mismatch":{..}} when a line
+// read from stdin has another type (or control request subtype) than the
+// fixture's "in" record expects.
 //
 // Licode passes only an allowlisted environment to runtimes, so every
 // setting can also come from $HOME/../fake-claude.json, e.g.
@@ -161,11 +165,23 @@ int main(int argc, char **argv)
         const QString dir = rec.value(QStringLiteral("dir")).toString();
         QJsonObject msg = rec.value(QStringLiteral("msg")).toObject();
         if (dir == QLatin1String("in")) {
-            if (msg.value(QStringLiteral("type")).toString() == QLatin1String("control_request"))
+            if (msg.value(QStringLiteral("type")).toString() == QLatin1String("control_request")) {
                 recordedRequestId = msg.value(QStringLiteral("request_id")).toString();
+                if (recordedRequestId.isEmpty())
+                    recordedRequestId = QStringLiteral("*");
+            }
             if (!readLine(line))
                 return exitCode;
             const QJsonObject got = QJsonDocument::fromJson(QByteArray::fromStdString(line)).object();
+            const QString wantType = msg.value(QStringLiteral("type")).toString();
+            const QString wantSub = msg.value(QStringLiteral("request")).toObject().value(QStringLiteral("subtype")).toString();
+            const QString gotType = got.value(QStringLiteral("type")).toString();
+            const QString gotSub = got.value(QStringLiteral("request")).toObject().value(QStringLiteral("subtype")).toString();
+            if ((!wantType.isEmpty() && wantType != gotType) || (!wantSub.isEmpty() && wantSub != gotSub))
+                logLine({{QStringLiteral("mismatch"),
+                          QJsonObject{{QStringLiteral("expected"), QString(wantType + QLatin1Char('/') + wantSub)},
+                                      {QStringLiteral("got"), QString(gotType + QLatin1Char('/') + gotSub)},
+                                      {QStringLiteral("record"), qint64(i)}}}});
             if (got.value(QStringLiteral("type")).toString() == QLatin1String("control_request"))
                 lastRequestId = got.value(QStringLiteral("request_id")).toString();
             continue;
@@ -175,7 +191,8 @@ int main(int argc, char **argv)
         // Answer the live request id where the recording answered its own.
         QJsonObject resp = msg.value(QStringLiteral("response")).toObject();
         if (msg.value(QStringLiteral("type")).toString() == QLatin1String("control_response") && !lastRequestId.isEmpty()
-            && resp.value(QStringLiteral("request_id")).toString() == recordedRequestId) {
+            && (resp.value(QStringLiteral("request_id")).toString() == recordedRequestId
+                || recordedRequestId == QLatin1String("*"))) {
             resp.insert(QStringLiteral("request_id"), lastRequestId);
             msg.insert(QStringLiteral("response"), resp);
         }

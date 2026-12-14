@@ -9,14 +9,19 @@ QString eventTypeName(EventType type)
 {
     switch (type) {
     case EventType::SessionStarted: return QStringLiteral("session_started");
+    case EventType::TurnStarted: return QStringLiteral("turn_started");
     case EventType::Text: return QStringLiteral("text");
     case EventType::TextDelta: return QStringLiteral("text_delta");
     case EventType::ToolCall: return QStringLiteral("tool_call");
     case EventType::ToolResult: return QStringLiteral("tool_result");
     case EventType::ApprovalRequested: return QStringLiteral("approval_requested");
+    case EventType::ApprovalAllowed: return QStringLiteral("approval_allowed");
     case EventType::ApprovalDenied: return QStringLiteral("approval_denied");
     case EventType::ApprovalCancelled: return QStringLiteral("approval_cancelled");
     case EventType::Usage: return QStringLiteral("usage");
+    case EventType::ModeChanged: return QStringLiteral("mode_changed");
+    case EventType::ModelChanged: return QStringLiteral("model_changed");
+    case EventType::EffortChanged: return QStringLiteral("effort_changed");
     case EventType::Error: return QStringLiteral("error");
     case EventType::TurnCompleted: return QStringLiteral("turn_completed");
     case EventType::RuntimeExited: return QStringLiteral("runtime_exited");

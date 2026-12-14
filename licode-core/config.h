@@ -12,7 +12,8 @@ namespace licode {
 // Lives only in the user's config directory: Licode reads no
 // project-supplied Licode configuration.
 //
-//   ~/.config/licode/settings.json   {"allowBypassPermissions": false}
+//   ~/.config/licode/settings.json   {"allowBypassPermissions": false,
+//                                     "diffMaxFileBytes": 1048576, "diffMaxTotalBytes": 67108864}
 //   ~/.config/licode/providers.json  {"claude": {"path": "/abs/path/to/claude"}}
 struct ConfigProblem {
     QString file;    // "settings.json" or "providers.json"
@@ -22,6 +23,9 @@ struct ConfigProblem {
 struct UserConfig {
     QString directory;
     bool allowBypassPermissions = false;
+    // Diff snapshot limits; 0 keeps Licode's defaults (DiffLimits).
+    qint64 diffMaxFileBytes = 0;
+    qint64 diffMaxTotalBytes = 0;
     QString claudePathOverride;     // empty when not set
     bool claudeOverrideSet = false; // a "path" key was present, even if invalid
     // A file that exists but is not private or not valid. Its settings are

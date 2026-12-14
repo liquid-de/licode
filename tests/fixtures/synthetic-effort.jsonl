@@ -1,0 +1,12 @@
+{"fixture": "synthetic-effort", "runtime": "claude", "version": "2.1.346", "synthetic": true, "note": "per-model effort capabilities and apply_flag_settings changes"}
+{"seq": 1, "dir": "in", "msg": {"type": "control_request", "request_id": "init-1", "request": {"subtype": "initialize"}}}
+{"seq": 2, "dir": "out", "msg": {"type": "control_response", "response": {"subtype": "success", "request_id": "init-1", "response": {"models": [{"value": "haiku", "resolvedModel": "claude-haiku-5-5", "displayName": "Haiku 5.5", "description": "Fastest", "supportsEffort": true, "supportedEffortLevels": ["low", "medium", "high", "xhigh", "max"]}, {"value": "claude-sonnet-4-6", "resolvedModel": "claude-sonnet-4-6", "displayName": "Sonnet 4.6", "description": "Four levels", "supportsEffort": true, "supportedEffortLevels": ["low", "medium", "high", "max"]}, {"value": "claude-haiku-4-5-20251001", "resolvedModel": "claude-haiku-4-5-20251001", "displayName": "Haiku 4.5", "description": "No effort support"}], "current_permission_mode": "default", "claude_code_version": "2.1.346", "account": "[ACCOUNT]"}}}}
+{"seq": 3, "dir": "in", "msg": {"type": "control_request", "request": {"subtype": "apply_flag_settings"}}}
+{"seq": 4, "dir": "out", "msg": {"type": "control_response", "response": {"subtype": "success", "request_id": "eff-1"}}}
+{"seq": 5, "dir": "in", "msg": {"type": "control_request", "request": {"subtype": "apply_flag_settings"}}}
+{"seq": 6, "dir": "out", "msg": {"type": "control_response", "response": {"subtype": "success", "request_id": "eff-2"}}}
+{"seq": 7, "dir": "in", "msg": {"type": "control_request", "request": {"subtype": "set_model"}}}
+{"seq": 8, "dir": "out", "msg": {"type": "control_response", "response": {"subtype": "success", "request_id": "m-1", "response": {"model": "claude-sonnet-4-6"}}}}
+{"seq": 9, "dir": "in", "msg": {"type": "control_request", "request": {"subtype": "set_model"}}}
+{"seq": 10, "dir": "out", "msg": {"type": "control_response", "response": {"subtype": "success", "request_id": "m-2", "response": {"model": "claude-haiku-4-5-20251001"}}}}
+{"exit": 0}

@@ -15,14 +15,19 @@ inline constexpr int kEventSchemaVersion = 1;
 
 enum class EventType {
     SessionStarted,    // runtime reported its session: model, mode, runtime session id
+    TurnStarted,       // Licode sent a user message (interactive sessions)
     Text,              // a complete assistant text block
     TextDelta,         // a partial text chunk (partial messages only)
     ToolCall,          // the model asked to run a tool
     ToolResult,        // the tool's result came back
     ApprovalRequested, // the runtime asked the host to approve a tool call
-    ApprovalDenied,    // a tool call was denied (by Licode headless or by the runtime)
+    ApprovalAllowed,   // the user allowed a tool call (interactive sessions)
+    ApprovalDenied,    // a tool call was denied (by Licode headless, the user or the runtime)
     ApprovalCancelled, // the runtime withdrew a pending request
     Usage,             // token and cost figures
+    ModeChanged,       // the runtime confirmed a permission-mode change (interactive sessions)
+    ModelChanged,      // the runtime confirmed a model change (interactive sessions)
+    EffortChanged,     // the runtime confirmed a reasoning-effort change (interactive sessions)
     Error,             // an error reported by the runtime or the adapter
     TurnCompleted,     // the runtime's terminal message for the turn
     RuntimeExited,     // the runtime process ended

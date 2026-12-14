@@ -4,6 +4,7 @@
 add_library(licode-core STATIC
     exitcode.h
     permissionmode.cpp permissionmode.h
+    effort.cpp effort.h
     events.cpp events.h
     redactor.cpp redactor.h
     privatefiles.cpp privatefiles.h
@@ -16,6 +17,10 @@ add_library(licode-core STATIC
     claude/claudeoutcome.cpp claude/claudeoutcome.h
     claude/claudeheadlessrun.cpp claude/claudeheadlessrun.h
     claude/claudeprobe.cpp claude/claudeprobe.h
+    claude/claudesession.cpp claude/claudesession.h
+    diff/gitreader.cpp diff/gitreader.h
+    diff/textdiff.cpp diff/textdiff.h
+    diff/workspacesnapshot.cpp diff/workspacesnapshot.h
 )
 target_include_directories(licode-core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(licode-core PUBLIC Qt6::Core)

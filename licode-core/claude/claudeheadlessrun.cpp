@@ -72,6 +72,8 @@ QStringList ClaudeHeadlessRun::claudeArguments(const ClaudeRunOptions &o)
         args << QStringLiteral("--include-partial-messages");
     if (!o.model.isEmpty())
         args << QStringLiteral("--model") << o.model;
+    if (o.effort)
+        args << QStringLiteral("--effort") << reasoningEffortName(*o.effort);
     return args;
 }
 

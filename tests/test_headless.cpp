@@ -115,6 +115,7 @@ private Q_SLOTS:
         QCOMPARE(valueOf("--permission-prompts"), QStringLiteral("host"));
         QCOMPARE(valueOf("--permission-prompt-tool"), QStringLiteral("stdio"));
         QCOMPARE(valueOf("--model"), QStringLiteral("haiku"));
+        QVERIFY(!argv.contains(QStringLiteral("--effort")));
         for (const char *forbidden : {"--dangerously-skip-permissions", "--settings", "--mcp-config", "--add-dir",
                                       "--allow-dangerously-skip-permissions"})
             QVERIFY2(!argv.contains(QLatin1StringView(forbidden)), forbidden);
@@ -126,6 +127,21 @@ private Q_SLOTS:
                 cwdOk = l.value(QStringLiteral("cwd")).toString() == QFileInfo(sb.project).canonicalFilePath();
         }
         QVERIFY(cwdOk);
+    }
+
+    void effortFlagPassedThrough()
+    {
+        Sandbox sb;
+        sb.setClaudePath(fakeClaude());
+        const Run r = runLicode(json("x", "json", {QStringLiteral("--effort"), QStringLiteral("high")}),
+                                withFixture(sb, recorded("e05-manual-deny.jsonl")), sb.project);
+        QCOMPARE(r.exitCode, 0);
+        const QStringList argv = runArgv(sb);
+        const qsizetype i = argv.indexOf(QStringLiteral("--effort"));
+        QVERIFY(i >= 0 && i + 1 < argv.size());
+        QCOMPARE(argv.at(i + 1), QStringLiteral("high"));
+        QCOMPARE(r.json().value(QStringLiteral("runtime")).toObject().value(QStringLiteral("effort")).toString(),
+                 QStringLiteral("high"));
     }
 
     void planDelivered()

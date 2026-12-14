@@ -5,6 +5,7 @@
 #include "claude/claudeoutcome.h"
 #include "claude/claudeversion.h"
 #include "config.h"
+#include "effort.h"
 #include "events.h"
 #include "project.h"
 #include "permissionmode.h"
@@ -27,6 +28,18 @@ private Q_SLOTS:
             QCOMPARE(permissionModeName(*parsePermissionMode(name)), name);
         QVERIFY(!parsePermissionMode(QStringLiteral("acceptEdits"))); // CLI spelling only
         QVERIFY(!parsePermissionMode(QStringLiteral("default")));
+    }
+
+    void reasoningEfforts()
+    {
+        for (const QString &name : reasoningEffortNames())
+            QCOMPARE(reasoningEffortName(*parseReasoningEffort(name)), name);
+        QCOMPARE(reasoningEffortNames(), (QStringList{QStringLiteral("low"), QStringLiteral("medium"),
+                                                      QStringLiteral("high"), QStringLiteral("xhigh"),
+                                                      QStringLiteral("max")}));
+        QVERIFY(!parseReasoningEffort(QStringLiteral("default")));
+        QVERIFY(!parseReasoningEffort(QStringLiteral("HIGH")));
+        QVERIFY(!parseReasoningEffort(QStringLiteral("extreme")));
     }
 
     void eventSerialization()
@@ -373,13 +386,22 @@ private Q_SLOTS:
         QTest::newRow("doctor-extra") << QStringList{QStringLiteral("doctor"), QStringLiteral("x")} << int(K::Doctor) << true;
         QTest::newRow("unknown-flag") << QStringList{QStringLiteral("--frobnicate")} << 0 << true;
         QTest::newRow("bad-mode") << QStringList{QStringLiteral("-p"), QStringLiteral("x"), QStringLiteral("--permission-mode"), QStringLiteral("yolo")} << 0 << true;
+        QTest::newRow("effort-print") << QStringList{QStringLiteral("-p"), QStringLiteral("x"), QStringLiteral("--effort"), QStringLiteral("high")} << int(K::Print) << false;
+        QTest::newRow("effort-interactive") << QStringList{QStringLiteral("--effort=max")} << int(K::Interactive) << false;
+        QTest::newRow("bad-effort") << QStringList{QStringLiteral("-p"), QStringLiteral("x"), QStringLiteral("--effort"), QStringLiteral("extreme")} << 0 << true;
+        QTest::newRow("missing-effort") << QStringList{QStringLiteral("--effort")} << 0 << true;
         QTest::newRow("bad-format") << QStringList{QStringLiteral("-p"), QStringLiteral("x"), QStringLiteral("--output-format=xml")} << 0 << true;
         QTest::newRow("empty-prompt") << QStringList{QStringLiteral("-p"), QString()} << 0 << true;
         QTest::newRow("missing-prompt") << QStringList{QStringLiteral("-p")} << 0 << true;
         QTest::newRow("extra-positional") << QStringList{QStringLiteral("-p"), QStringLiteral("x"), QStringLiteral("y")} << 0 << true;
         QTest::newRow("bad-dir") << QStringList{QStringLiteral("-C"), QStringLiteral("/no/such/dir"), QStringLiteral("-p"), QStringLiteral("x")} << 0 << true;
         QTest::newRow("interactive") << QStringList{} << int(K::Interactive) << false;
-        QTest::newRow("mode-without-p") << QStringList{QStringLiteral("--permission-mode"), QStringLiteral("plan")} << 0 << true;
+        QTest::newRow("mode-interactive") << QStringList{QStringLiteral("--permission-mode"), QStringLiteral("plan")} << int(K::Interactive) << false;
+        QTest::newRow("format-without-p") << QStringList{QStringLiteral("--output-format"), QStringLiteral("json")} << 0 << true;
+        QTest::newRow("prompt") << QStringList{QStringLiteral("fix the sidebar")} << int(K::Interactive) << false;
+        QTest::newRow("doctor-not-first") << QStringList{QStringLiteral("--model"), QStringLiteral("x"), QStringLiteral("doctor")} << 0 << true;
+        QTest::newRow("path-typo") << QStringList{QStringLiteral("./no-such-licode-dir"), QStringLiteral("hi")} << 0 << true;
+        QTest::newRow("root-dir") << QStringList{QStringLiteral("/"), QStringLiteral("hi")} << int(K::Interactive) << false;
     }
 
     void arguments()
@@ -398,11 +420,13 @@ private Q_SLOTS:
         const cli::Request r = cli::parseArguments({QStringLiteral("-p"), QStringLiteral("x")});
         QCOMPARE(r.mode, PermissionMode::Manual);
         QCOMPARE(r.format, cli::OutputFormat::Text);
-        const cli::Request s = cli::parseArguments({QStringLiteral("--permission-mode=plan"), QStringLiteral("-p"),
-                                                    QStringLiteral("x"), QStringLiteral("--output-format"),
-                                                    QStringLiteral("stream-json")});
+        QVERIFY(!r.effort.has_value());
+        const cli::Request s = cli::parseArguments({QStringLiteral("--permission-mode=plan"), QStringLiteral("--effort"),
+                                                    QStringLiteral("xhigh"), QStringLiteral("-p"), QStringLiteral("x"),
+                                                    QStringLiteral("--output-format"), QStringLiteral("stream-json")});
         QCOMPARE(s.mode, PermissionMode::Plan);
         QCOMPARE(s.format, cli::OutputFormat::StreamJson);
+        QCOMPARE(s.effort, ReasoningEffort::XHigh);
     }
 };
 

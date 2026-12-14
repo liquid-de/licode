@@ -1,0 +1,741 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Licode contributors
+
+#include "claudesession.h"
+
+#include "claude/claudeversion.h"
+
+#include <QJsonDocument>
+
+namespace licode {
+
+namespace {
+constexpr int kStderrTailLines = 20;
+const QString kInitId = QStringLiteral("licode-init");
+const QString kUserDenyMessage = QStringLiteral("The user denied this action in Licode.");
+const QString kStaleDenyMessage = QStringLiteral("Denied by Licode: the turn was interrupted.");
+
+QString str(const QJsonObject &o, const char *key)
+{
+    return o.value(QLatin1StringView(key)).toString();
+}
+
+QString describeSuggestion(const QJsonObject &s)
+{
+    const QString type = str(s, "type");
+    const QString destination = str(s, "destination");
+    if (type == QLatin1String("addRules")) {
+        QStringList rules;
+        for (const QJsonValue &v : s.value(QStringLiteral("rules")).toArray()) {
+            const QJsonObject r = v.toObject();
+            const QString content = str(r, "ruleContent");
+            rules << (content.isEmpty() ? str(r, "toolName") : QStringLiteral("%1(%2)").arg(str(r, "toolName"), content));
+        }
+        return Redactor::redact(QStringLiteral("%1 rule %2 in Claude's %3")
+                                    .arg(str(s, "behavior").isEmpty() ? QStringLiteral("a") : str(s, "behavior"),
+                                         rules.join(QStringLiteral(", ")), destination));
+    }
+    if (type == QLatin1String("setMode"))
+        return QStringLiteral("switch to %1 (%2)").arg(str(s, "mode"), destination);
+    return Redactor::redact(QStringLiteral("%1 (%2)").arg(type, destination));
+}
+} // namespace
+
+ClaudeSession::ClaudeSession(ClaudeRunOptions options, QObject *parent)
+    : QObject(parent)
+    , m_options(std::move(options))
+{
+    m_options.includePartialMessages = true;
+    m_mode = m_options.mode;
+    m_model = m_options.model;
+    m_requestedModel = m_options.model;
+    m_effort = m_options.effort;
+    m_handshakeTimer.setSingleShot(true);
+    m_interruptTimer.setSingleShot(true);
+    m_killTimer.setSingleShot(true);
+    connect(&m_handshakeTimer, &QTimer::timeout, this, [this] {
+        if (m_state == State::Starting)
+            fail(ExitBackendUnavailable, QStringLiteral("backend_unavailable"),
+                 QStringLiteral("Claude Code did not answer the startup handshake in time"));
+    });
+    connect(&m_interruptTimer, &QTimer::timeout, this, [this] {
+        if (m_state == State::Interrupting)
+            fail(ExitFailure, QStringLiteral("interrupt_timeout"),
+                 QStringLiteral("Claude Code did not end the interrupted turn; Licode stopped it"));
+    });
+    connect(&m_killTimer, &QTimer::timeout, this, [this] {
+        if (m_process.state() != QProcess::NotRunning)
+            m_process.kill();
+    });
+    connect(&m_process, &QProcess::readyReadStandardOutput, this, &ClaudeSession::onStdout);
+    connect(&m_process, &QProcess::readyReadStandardError, this, &ClaudeSession::onStderr);
+    connect(&m_process, &QProcess::finished, this, &ClaudeSession::onProcessFinished);
+    connect(&m_process, &QProcess::errorOccurred, this, &ClaudeSession::onProcessError);
+}
+
+ClaudeSession::~ClaudeSession()
+{
+    if (m_process.state() != QProcess::NotRunning) {
+        m_process.disconnect(this);
+        m_process.kill();
+        m_process.waitForFinished(2000);
+    }
+}
+
+void ClaudeSession::start()
+{
+    if (m_state != State::NotStarted)
+        return;
+    m_state = State::Starting;
+    m_process.setProgram(m_options.executable);
+    m_process.setArguments(ClaudeHeadlessRun::claudeArguments(m_options));
+    m_process.setWorkingDirectory(m_options.workingDirectory);
+    m_process.setProcessEnvironment(m_options.environment);
+    m_process.setProcessChannelMode(QProcess::SeparateChannels);
+    m_process.start(QIODevice::ReadWrite);
+    if (m_state == State::Ended)
+        return; // failed to start
+    sendControl(kInitId, {{QStringLiteral("subtype"), QStringLiteral("initialize")}});
+    m_handshakeTimer.start(m_options.handshakeTimeoutMs);
+}
+
+void ClaudeSession::send(const QJsonObject &message)
+{
+    if (m_inputClosed || m_process.state() == QProcess::NotRunning)
+        return;
+    m_process.write(QJsonDocument(message).toJson(QJsonDocument::Compact) + '\n');
+}
+
+void ClaudeSession::sendControl(const QString &id, const QJsonObject &request)
+{
+    send({{QStringLiteral("type"), QStringLiteral("control_request")},
+          {QStringLiteral("request_id"), id},
+          {QStringLiteral("request"), request}});
+}
+
+void ClaudeSession::record(EventType type, QJsonObject data)
+{
+    emit eventRecorded(m_record.append(type, std::move(data)));
+}
+
+bool ClaudeSession::sendPrompt(const QString &text)
+{
+    if (m_state != State::Idle || text.trimmed().isEmpty())
+        return false;
+    m_state = State::Busy;
+    ++m_turns;
+    m_turnDenials = 0;
+    m_deltaSeen = false;
+    m_interruptRequested = false;
+    record(EventType::TurnStarted, {{QStringLiteral("turn"), m_turns}, {QStringLiteral("text"), Redactor::redact(text)}});
+    send({{QStringLiteral("type"), QStringLiteral("user")},
+          {QStringLiteral("message"), QJsonObject{{QStringLiteral("role"), QStringLiteral("user")},
+                                                  {QStringLiteral("content"), text}}}});
+    emit turnStarted();
+    return true;
+}
+
+QStringList ClaudeSession::allowedReportedModes() const
+{
+    QStringList out{claudeHeadlessModeSupport(m_mode).reportedMode};
+    for (const Pending &p : m_pending) {
+        if (p.kind == QLatin1String("mode"))
+            out << claudeHeadlessModeSupport(p.mode).reportedMode;
+    }
+    if (m_planExitTarget) {
+        // Approving a plan may make Claude leave Plan mode on its own; only
+        // Manual or the mode the person chose are acceptable.
+        out << claudeHeadlessModeSupport(PermissionMode::Plan).reportedMode
+            << claudeHeadlessModeSupport(PermissionMode::Manual).reportedMode
+            << claudeHeadlessModeSupport(*m_planExitTarget).reportedMode;
+    }
+    return out;
+}
+
+void ClaudeSession::onStdout()
+{
+    const QByteArray chunk = m_process.readAllStandardOutput();
+    for (const QByteArray &line : m_lines.push(chunk)) {
+        if (m_state == State::Ended)
+            return;
+        handleLine(line);
+    }
+}
+
+void ClaudeSession::onStderr()
+{
+    m_stderrPartial += m_process.readAllStandardError();
+    qsizetype nl;
+    while ((nl = m_stderrPartial.indexOf('\n')) >= 0) {
+        const QString line = Redactor::redact(QString::fromUtf8(m_stderrPartial.left(nl)).trimmed());
+        m_stderrPartial.remove(0, nl + 1);
+        if (line.isEmpty())
+            continue;
+        m_stderrTail << line.left(500);
+        if (m_stderrTail.size() > kStderrTailLines)
+            m_stderrTail.removeFirst();
+    }
+}
+
+void ClaudeSession::handleLine(const QByteArray &line)
+{
+    const ClaudeTranslation t = ClaudeTranslator::translateLine(line);
+
+    if (t.result) {
+        if (m_state == State::Starting) {
+            fail(ExitBackendUnavailable, QStringLiteral("backend_unavailable"),
+                 QStringLiteral("Claude Code ended a turn before Licode sent the prompt"));
+            return;
+        }
+        if (!isTurnActive()) {
+            // No turn is running: nothing this result could belong to.
+            record(EventType::Raw, {{QStringLiteral("runtime"), QStringLiteral("claude")},
+                                    {QStringLiteral("runtime_type"), QStringLiteral("result")},
+                                    {QStringLiteral("unexpected"), true}});
+            return;
+        }
+        QString problem;
+        if (!isValidClaudeResult(*t.result, &problem) && !m_interruptRequested) {
+            fail(ExitFailure, QStringLiteral("invalid_result"),
+                 QStringLiteral("Claude Code sent a malformed result (%1); Licode stopped it").arg(problem));
+            return;
+        }
+    }
+
+    for (const auto &[type, data] : t.events) {
+        switch (type) {
+        case EventType::TextDelta: {
+            m_deltaSeen = true;
+            const QString text = m_deltaRedactor.push(data.value(QStringLiteral("text")).toString());
+            if (!text.isEmpty())
+                record(type, {{QStringLiteral("text"), text}});
+            continue;
+        }
+        case EventType::Text: {
+            // A complete block ends the deltas that streamed it.
+            const QString rest = m_deltaRedactor.finish();
+            if (!rest.isEmpty())
+                record(EventType::TextDelta, {{QStringLiteral("text"), rest}});
+            QJsonObject d = data;
+            d.insert(QStringLiteral("streamed"), m_deltaSeen);
+            m_deltaSeen = false;
+            record(type, d);
+            continue;
+        }
+        case EventType::TurnCompleted: {
+            const QString rest = m_deltaRedactor.finish();
+            if (!rest.isEmpty())
+                record(EventType::TextDelta, {{QStringLiteral("text"), rest}});
+            break;
+        }
+        case EventType::SessionStarted:
+            m_model = data.value(QStringLiteral("model")).toString();
+            m_runtimeVersion = data.value(QStringLiteral("runtime_version")).toString();
+            break;
+        case EventType::ApprovalCancelled: {
+            const QString id = data.value(QStringLiteral("request_id")).toString();
+            if (!m_open.contains(id))
+                continue; // Licode already closed it (interrupt) or never saw it
+            m_open.remove(id);
+            m_rawInputs.remove(id);
+            m_closed.insert(id);
+            record(type, {{QStringLiteral("request_id"), id}, {QStringLiteral("cancelled_by"), QStringLiteral("claude")}});
+            emit approvalClosed(id, QStringLiteral("cancelled_by_runtime"));
+            continue;
+        }
+        case EventType::ApprovalDenied:
+            ++m_turnDenials;
+            break;
+        default:
+            break;
+        }
+        record(type, data);
+    }
+
+    if (t.reportedMode) {
+        handleReportedMode(*t.reportedMode);
+        if (m_state == State::Ended)
+            return;
+    }
+    if (t.controlResponse)
+        handleControlResponse(*t.controlResponse);
+    if (t.approvalRequest)
+        handleApprovalRequest(*t.approvalRequest);
+    if (t.otherControlRequest) {
+        send({{QStringLiteral("type"), QStringLiteral("control_response")},
+              {QStringLiteral("response"),
+               QJsonObject{{QStringLiteral("subtype"), QStringLiteral("error")},
+                           {QStringLiteral("request_id"), t.otherControlRequest->value(QStringLiteral("request_id"))},
+                           {QStringLiteral("error"), QStringLiteral("Not supported by Licode")}}}});
+    }
+    if (t.result && isTurnActive())
+        finishTurn(*t.result);
+}
+
+void ClaudeSession::handleReportedMode(const QString &reported)
+{
+    if (reported.isEmpty())
+        return;
+    if (!allowedReportedModes().contains(reported)) {
+        fail(ExitModeUnsupported, QStringLiteral("mode_not_preserved"),
+             QStringLiteral("Claude Code reported permission mode \"%1\" instead of \"%2\"; Licode stopped it")
+                 .arg(reported, claudeHeadlessModeSupport(m_mode).reportedMode));
+        return;
+    }
+    if (m_planExitTarget) {
+        const auto mode = permissionModeFromClaude(reported);
+        if (mode && *mode != m_mode) {
+            m_mode = *mode;
+            record(EventType::ModeChanged, {{QStringLiteral("mode"), permissionModeName(m_mode)},
+                                            {QStringLiteral("changed_by"), QStringLiteral("claude")}});
+            emit modeChanged(m_mode);
+        }
+    }
+}
+
+void ClaudeSession::handleInitialize(const QJsonObject &resp)
+{
+    if (str(resp, "subtype") != QLatin1String("success")) {
+        const QString error = Redactor::redact(str(resp, "error"));
+        fail(ExitBackendUnavailable, QStringLiteral("backend_unavailable"),
+             QStringLiteral("Claude Code rejected the startup handshake: %1")
+                 .arg(error.isEmpty() ? QStringLiteral("no reason given") : error.left(300)));
+        return;
+    }
+    m_handshakeTimer.stop();
+    // Only the fields Licode uses are read; the response also carries
+    // account details, which are never kept.
+    const QJsonObject r = resp.value(QStringLiteral("response")).toObject();
+    const QJsonValue models = r.value(QStringLiteral("models"));
+    if (models.isArray()) {
+        m_modelsReported = true;
+        for (const QJsonValue &v : models.toArray()) {
+            const QJsonObject m = v.toObject();
+            const QString value = str(m, "value");
+            if (value.isEmpty())
+                continue;
+            ClaudeModelInfo info;
+            info.value = value;
+            info.resolvedModel = str(m, "resolvedModel");
+            info.displayName = str(m, "displayName");
+            info.description = str(m, "description");
+            if (m.contains(QStringLiteral("supportsEffort")) || m.contains(QStringLiteral("supportedEffortLevels"))) {
+                m_effortCapabilitiesReported = true;
+                info.supportsEffort = m.value(QStringLiteral("supportsEffort")).toBool();
+                for (const QJsonValue &lvl : m.value(QStringLiteral("supportedEffortLevels")).toArray()) {
+                    if (const auto parsed = parseReasoningEffort(lvl.toString())) {
+                        if (!info.supportedEfforts.contains(*parsed))
+                            info.supportedEfforts << *parsed;
+                    }
+                }
+            }
+            m_models.append(std::move(info));
+        }
+    }
+    const QString current = str(r, "current_permission_mode");
+    if (!current.isEmpty() && !allowedReportedModes().contains(current)) {
+        fail(ExitModeUnsupported, QStringLiteral("mode_not_preserved"),
+             QStringLiteral("Claude Code started in permission mode \"%1\" instead of \"%2\"")
+                 .arg(current, claudeHeadlessModeSupport(m_mode).reportedMode));
+        return;
+    }
+    m_state = State::Idle;
+    emit ready();
+}
+
+void ClaudeSession::handleControlResponse(const QJsonObject &message)
+{
+    const QJsonObject resp = message.value(QStringLiteral("response")).toObject();
+    const QString id = str(resp, "request_id");
+    if (id == kInitId) {
+        if (m_state == State::Starting)
+            handleInitialize(resp);
+        return;
+    }
+    if (!m_pending.contains(id))
+        return; // interrupt acknowledgements and the like
+    const Pending p = m_pending.take(id);
+    if (str(resp, "subtype") != QLatin1String("success")) {
+        const QString error = Redactor::redact(str(resp, "error")).left(300);
+        emit controlFailed(QStringLiteral("Claude Code refused the %1 change: %2")
+                               .arg(p.kind, error.isEmpty() ? QStringLiteral("no reason given") : error));
+        return;
+    }
+    const QJsonObject body = resp.value(QStringLiteral("response")).toObject();
+    if (p.kind == QLatin1String("model")) {
+        const QString reported = str(body, "model");
+        m_requestedModel = p.value;
+        m_model = reported.isEmpty() ? p.value : reported;
+        record(EventType::ModelChanged, {{QStringLiteral("model"), m_model}, {QStringLiteral("requested"), p.value}});
+        emit modelChanged(m_model);
+    } else if (p.kind == QLatin1String("effort")) {
+        m_effort = p.effort;
+        record(EventType::EffortChanged,
+               {{QStringLiteral("effort"), m_effort ? QJsonValue(reasoningEffortName(*m_effort))
+                                                    : QJsonValue(QStringLiteral("default"))}});
+        emit effortChanged(m_effort);
+    } else {
+        m_mode = p.mode;
+        m_planExitTarget.reset();
+        record(EventType::ModeChanged, {{QStringLiteral("mode"), permissionModeName(m_mode)},
+                                        {QStringLiteral("changed_by"), QStringLiteral("user")}});
+        emit modeChanged(m_mode);
+    }
+}
+
+void ClaudeSession::handleApprovalRequest(const QJsonObject &message)
+{
+    const QString id = str(message, "request_id");
+    const QJsonObject req = message.value(QStringLiteral("request")).toObject();
+    if (m_state != State::Busy) {
+        // No turn a person is following (interrupted or not started): deny.
+        send({{QStringLiteral("type"), QStringLiteral("control_response")},
+              {QStringLiteral("response"),
+               QJsonObject{{QStringLiteral("subtype"), QStringLiteral("success")},
+                           {QStringLiteral("request_id"), id},
+                           {QStringLiteral("response"), QJsonObject{{QStringLiteral("behavior"), QStringLiteral("deny")},
+                                                                    {QStringLiteral("message"), kStaleDenyMessage}}}}}});
+        record(EventType::ApprovalDenied, {{QStringLiteral("tool"), str(req, "tool_name")},
+                                           {QStringLiteral("tool_use_id"), str(req, "tool_use_id")},
+                                           {QStringLiteral("decided_by"), QStringLiteral("licode")},
+                                           {QStringLiteral("reason"), QStringLiteral("no active turn")}});
+        return;
+    }
+    ClaudeApproval a;
+    a.requestId = id;
+    a.toolUseId = str(req, "tool_use_id");
+    a.tool = str(req, "tool_name");
+    a.description = Redactor::redact(str(req, "description"));
+    a.decisionReason = Redactor::redact(str(req, "decision_reason"));
+    a.input = Redactor::redact(req.value(QStringLiteral("input"))).toObject();
+    a.requiresUserInteraction = req.value(QStringLiteral("requires_user_interaction")).toBool();
+    for (const QJsonValue &v : req.value(QStringLiteral("permission_suggestions")).toArray()) {
+        const QJsonObject s = v.toObject();
+        if (str(s, "type") == QLatin1String("setMode") && str(s, "destination") == QLatin1String("session")) {
+            const auto mode = permissionModeFromClaude(str(s, "mode"));
+            if (mode && *mode != m_mode && claudeInteractiveModeSupport(*mode).supported) {
+                if (!a.modeSuggestions.contains(*mode))
+                    a.modeSuggestions << *mode;
+                continue;
+            }
+        }
+        a.otherSuggestions << describeSuggestion(s);
+    }
+    m_open.insert(id, a);
+    m_rawInputs.insert(id, req.value(QStringLiteral("input")).toObject());
+    emit approvalRequested(a);
+}
+
+void ClaudeSession::answer(const QString &requestId, ApprovalChoice choice, PermissionMode mode)
+{
+    if (!m_open.contains(requestId) || m_state != State::Busy)
+        return; // closed already: a late answer is never sent
+    const ClaudeApproval a = m_open.take(requestId);
+    const QJsonObject rawInput = m_rawInputs.take(requestId);
+    m_closed.insert(requestId);
+
+    QJsonObject body;
+    if (choice == ApprovalChoice::Deny) {
+        body = {{QStringLiteral("behavior"), QStringLiteral("deny")}, {QStringLiteral("message"), kUserDenyMessage}};
+        ++m_turnDenials;
+        record(EventType::ApprovalDenied, {{QStringLiteral("request_id"), requestId},
+                                           {QStringLiteral("tool"), a.tool},
+                                           {QStringLiteral("tool_use_id"), a.toolUseId},
+                                           {QStringLiteral("input"), a.input},
+                                           {QStringLiteral("decided_by"), QStringLiteral("user")}});
+    } else {
+        body = {{QStringLiteral("behavior"), QStringLiteral("allow")}, {QStringLiteral("updatedInput"), rawInput}};
+        QJsonObject d{{QStringLiteral("request_id"), requestId},
+                      {QStringLiteral("tool"), a.tool},
+                      {QStringLiteral("tool_use_id"), a.toolUseId},
+                      {QStringLiteral("decided_by"), QStringLiteral("user")}};
+        if (choice == ApprovalChoice::AllowAndSwitchMode) {
+            d.insert(QStringLiteral("then_mode"), permissionModeName(mode));
+            // The switch is sent when the turn ends (set_permission_mode is
+            // verified between turns only). Until then Claude keeps asking.
+            if (a.tool == QLatin1String("ExitPlanMode"))
+                m_planExitTarget = mode;
+            m_modeAfterTurn = mode;
+        }
+        record(EventType::ApprovalAllowed, d);
+    }
+    send({{QStringLiteral("type"), QStringLiteral("control_response")},
+          {QStringLiteral("response"), QJsonObject{{QStringLiteral("subtype"), QStringLiteral("success")},
+                                                   {QStringLiteral("request_id"), requestId},
+                                                   {QStringLiteral("response"), body}}}});
+    emit approvalClosed(requestId, choice == ApprovalChoice::Deny ? QStringLiteral("denied") : QStringLiteral("allowed"));
+}
+
+void ClaudeSession::closeApprovals(const QString &reason)
+{
+    const QStringList ids = m_open.keys();
+    for (const QString &id : ids) {
+        m_open.remove(id);
+        m_rawInputs.remove(id);
+        m_closed.insert(id);
+        record(EventType::ApprovalCancelled, {{QStringLiteral("request_id"), id}, {QStringLiteral("cancelled_by"), reason}});
+        emit approvalClosed(id, reason);
+    }
+}
+
+void ClaudeSession::interrupt()
+{
+    switch (m_state) {
+    case State::Busy:
+        m_interruptRequested = true;
+        m_state = State::Interrupting;
+        // Licode cancels the turn's open requests itself; Claude's
+        // control_cancel_request for them is then ignored.
+        closeApprovals(QStringLiteral("interrupted"));
+        sendControl(QStringLiteral("licode-interrupt-%1").arg(m_nextId++),
+                    {{QStringLiteral("subtype"), QStringLiteral("interrupt")}});
+        m_interruptTimer.start(m_options.interruptGraceMs);
+        break;
+    case State::Interrupting:
+        fail(ExitFailure, QStringLiteral("interrupted"), QStringLiteral("Licode stopped Claude Code"));
+        break;
+    case State::Starting:
+        fail(ExitInterrupted, QStringLiteral("interrupted"), QStringLiteral("Interrupted during startup"));
+        break;
+    default:
+        break;
+    }
+}
+
+bool ClaudeSession::requestModel(const QString &value, QString *error)
+{
+    auto refuse = [error](const QString &why) {
+        if (error)
+            *error = why;
+        return false;
+    };
+    if (m_state != State::Idle)
+        return refuse(QStringLiteral("the model can change only between turns"));
+    if (!m_modelsReported || m_models.isEmpty())
+        return refuse(QStringLiteral("Claude Code did not report which models it offers, so Licode cannot change the model"));
+    bool known = false;
+    for (const ClaudeModelInfo &m : m_models)
+        known |= m.value == value;
+    if (!known)
+        return refuse(QStringLiteral("\"%1\" is not one of the models Claude Code offers").arg(value));
+    const QString id = QStringLiteral("licode-model-%1").arg(m_nextId++);
+    m_pending.insert(id, {QStringLiteral("model"), value, PermissionMode::Manual, std::nullopt});
+    sendControl(id, {{QStringLiteral("subtype"), QStringLiteral("set_model")}, {QStringLiteral("model"), value}});
+    return true;
+}
+
+std::optional<ClaudeModelInfo> ClaudeSession::activeModelInfo() const
+{
+    auto findBy = [this](const QString &name) -> std::optional<ClaudeModelInfo> {
+        if (name.isEmpty())
+            return std::nullopt;
+        for (const ClaudeModelInfo &m : m_models) {
+            if (m.value == name || (!m.resolvedModel.isEmpty() && m.resolvedModel == name))
+                return m;
+        }
+        return std::nullopt;
+    };
+    if (const auto info = findBy(m_requestedModel))
+        return info;
+    if (const auto info = findBy(m_model))
+        return info;
+    return findBy(QStringLiteral("default"));
+}
+
+QList<ReasoningEffort> ClaudeSession::supportedEfforts() const
+{
+    if (m_effortCapabilitiesReported) {
+        if (const auto info = activeModelInfo()) {
+            if (!info->supportsEffort)
+                return {};
+            if (!info->supportedEfforts.isEmpty())
+                return info->supportedEfforts;
+        }
+    }
+    return {ReasoningEffort::Low, ReasoningEffort::Medium, ReasoningEffort::High,
+            ReasoningEffort::XHigh, ReasoningEffort::Max};
+}
+
+bool ClaudeSession::requestEffort(std::optional<ReasoningEffort> effort, QString *error)
+{
+    auto refuse = [error](const QString &why) {
+        if (error)
+            *error = why;
+        return false;
+    };
+    if (m_state != State::Idle)
+        return refuse(QStringLiteral("reasoning effort can change only between turns"));
+    if (effort) {
+        const QList<ReasoningEffort> allowed = supportedEfforts();
+        if (allowed.isEmpty())
+            return refuse(QStringLiteral("the active model does not support reasoning effort"));
+        if (!allowed.contains(*effort)) {
+            QStringList names;
+            for (ReasoningEffort e : allowed)
+                names << reasoningEffortName(e);
+            return refuse(QStringLiteral("\"%1\" is not supported by the active model (supported: %2)")
+                              .arg(reasoningEffortName(*effort), names.join(QStringLiteral(", "))));
+        }
+    }
+    if (effort == m_effort)
+        return refuse(QStringLiteral("reasoning effort is already %1")
+                          .arg(m_effort ? reasoningEffortName(*m_effort) : QStringLiteral("default")));
+    const QString id = QStringLiteral("licode-effort-%1").arg(m_nextId++);
+    m_pending.insert(id, {QStringLiteral("effort"), {}, PermissionMode::Manual, effort});
+    const QJsonValue val = effort ? QJsonValue(reasoningEffortName(*effort)) : QJsonValue(QJsonValue::Null);
+    sendControl(id, {{QStringLiteral("subtype"), QStringLiteral("apply_flag_settings")},
+                     {QStringLiteral("settings"), QJsonObject{{QStringLiteral("effortLevel"), val}}}});
+    return true;
+}
+
+bool ClaudeSession::requestMode(PermissionMode mode, QString *error)
+{
+    auto refuse = [error](const QString &why) {
+        if (error)
+            *error = why;
+        return false;
+    };
+    if (m_state != State::Idle)
+        return refuse(QStringLiteral("the permission mode can change only between turns"));
+    const ClaudeModeSupport s = claudeInteractiveModeSupport(mode);
+    if (!s.supported)
+        return refuse(s.reason);
+    if (mode == m_mode && !m_planExitTarget)
+        return refuse(QStringLiteral("already in %1").arg(permissionModeName(mode)));
+    const QString id = QStringLiteral("licode-mode-%1").arg(m_nextId++);
+    m_pending.insert(id, {QStringLiteral("mode"), {}, mode, std::nullopt});
+    // set_permission_mode takes Claude's own names ("default", not "manual").
+    sendControl(id, {{QStringLiteral("subtype"), QStringLiteral("set_permission_mode")},
+                     {QStringLiteral("mode"), s.reportedMode}});
+    return true;
+}
+
+void ClaudeSession::finishTurn(const QJsonObject &result)
+{
+    m_interruptTimer.stop();
+    ClaudeOutcomeInput in;
+    in.result = result;
+    in.interruptRequested = m_interruptRequested;
+    const ClaudeOutcome outcome = classifyClaudeOutcome(in);
+    ClaudeTurnOutcome o;
+    o.status = outcome.status;
+    o.errorKind = outcome.errorKind;
+    o.errorMessage = outcome.errorMessage;
+    if (o.status == QLatin1String("error") && o.errorMessage.isEmpty())
+        o.errorMessage = QStringLiteral("Claude Code reported an error");
+    if (o.status == QLatin1String("error") && isValidClaudeResult(result)) {
+        // The runtime's own error text, when it gives one.
+        const QJsonValue text = result.value(QStringLiteral("result"));
+        if (text.isString() && !text.toString().isEmpty())
+            o.errorMessage = Redactor::redact(text.toString()).left(500);
+    }
+    for (auto it = m_record.events().crbegin(); it != m_record.events().crend(); ++it) {
+        if (it->type == EventType::Usage) {
+            o.usage = it->data;
+            break;
+        }
+    }
+    o.denials = qMax<int>(m_turnDenials, result.value(QStringLiteral("permission_denials")).toArray().size());
+    closeApprovals(QStringLiteral("turn_ended"));
+    m_state = State::Idle;
+    m_interruptRequested = false;
+    emit turnFinished(o);
+
+    if (m_state == State::Idle && m_modeAfterTurn) {
+        const PermissionMode target = *m_modeAfterTurn;
+        m_modeAfterTurn.reset();
+        if (target != m_mode || m_planExitTarget) {
+            QString error;
+            if (!requestMode(target, &error))
+                emit controlFailed(error);
+        }
+    }
+}
+
+void ClaudeSession::stop()
+{
+    if (m_state == State::Ended || m_state == State::NotStarted) {
+        if (m_state == State::NotStarted)
+            endSession(0, {});
+        return;
+    }
+    m_endCode = 0;
+    m_endMessage.clear();
+    closeApprovals(QStringLiteral("runtime_exited"));
+    stopProcess();
+}
+
+void ClaudeSession::stopProcess()
+{
+    m_handshakeTimer.stop();
+    m_interruptTimer.stop();
+    if (m_process.state() == QProcess::NotRunning) {
+        endSession(m_endCode, m_endMessage);
+        return;
+    }
+    if (!m_inputClosed) {
+        m_inputClosed = true;
+        m_process.closeWriteChannel();
+    }
+    m_process.terminate();
+    m_killTimer.start(2000);
+}
+
+void ClaudeSession::fail(int exitCode, const QString &kind, const QString &message)
+{
+    if (m_state == State::Ended)
+        return;
+    m_endCode = exitCode;
+    m_endMessage = Redactor::redact(message);
+    record(EventType::Error, {{QStringLiteral("kind"), kind}, {QStringLiteral("message"), m_endMessage}});
+    closeApprovals(QStringLiteral("runtime_exited"));
+    stopProcess();
+}
+
+void ClaudeSession::onProcessError(QProcess::ProcessError error)
+{
+    if (error != QProcess::FailedToStart)
+        return;
+    m_endCode = ExitBackendUnavailable;
+    m_endMessage = QStringLiteral("Claude Code could not be started: %1").arg(m_process.errorString());
+    endSession(m_endCode, m_endMessage);
+}
+
+void ClaudeSession::onProcessFinished(int exitCode, QProcess::ExitStatus status)
+{
+    onStdout();
+    const QByteArray rest = m_lines.takeRemainder();
+    if (!rest.isEmpty() && m_state != State::Ended)
+        handleLine(rest);
+    onStderr();
+    record(EventType::RuntimeExited, {{QStringLiteral("exit_code"), exitCode},
+                                      {QStringLiteral("crashed"), status == QProcess::CrashExit}});
+    if (m_endMessage.isEmpty() && m_endCode != 0) {
+        if (m_state == State::Starting) {
+            m_endCode = ExitBackendUnavailable;
+            m_endMessage = QStringLiteral("Claude Code exited during startup (status %1)").arg(exitCode);
+        } else if (isTurnActive()) {
+            m_endCode = m_interruptRequested ? ExitInterrupted : ExitFailure;
+            m_endMessage = QStringLiteral("Claude Code exited without ending the turn (status %1)").arg(exitCode);
+        } else {
+            m_endCode = ExitFailure;
+            m_endMessage = QStringLiteral("Claude Code exited (status %1)").arg(exitCode);
+        }
+    }
+    endSession(m_endCode, m_endMessage);
+}
+
+void ClaudeSession::endSession(int exitCode, const QString &message)
+{
+    if (m_endedEmitted)
+        return;
+    m_endedEmitted = true;
+    m_handshakeTimer.stop();
+    m_interruptTimer.stop();
+    m_killTimer.stop();
+    closeApprovals(QStringLiteral("runtime_exited"));
+    m_state = State::Ended;
+    emit ended(exitCode, message);
+}
+
+} // namespace licode

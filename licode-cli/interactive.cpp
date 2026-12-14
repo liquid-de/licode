@@ -1,0 +1,1424 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Licode contributors
+
+#include "interactive.h"
+
+#include "claude/claudesession.h"
+#include "claude/claudeversion.h"
+#include "diff/workspacesnapshot.h"
+#include "diffrender.h"
+#include "launch.h"
+#include "output.h"
+#include "redactor.h"
+#include "terminal/commandcompleter.h"
+#include "terminal/inputdecoder.h"
+#include "terminal/lineeditor.h"
+#include "terminal/screen.h"
+#include "terminal/termio.h"
+#include "terminal/textwidth.h"
+
+#include <QDir>
+#include <QElapsedTimer>
+#include <QEventLoop>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QRegularExpression>
+#include <QSocketNotifier>
+#include <QTimer>
+
+#include <cerrno>
+#include <csignal>
+#include <memory>
+#include <unistd.h>
+
+namespace licode::cli {
+
+using namespace licode::term;
+
+namespace {
+
+QString sgr(const char *s)
+{
+    return QString::fromLatin1(s);
+}
+
+QString modeTitle(PermissionMode m)
+{
+    switch (m) {
+    case PermissionMode::Manual: return QStringLiteral("Manual");
+    case PermissionMode::AcceptEdits: return QStringLiteral("Accept edits");
+    case PermissionMode::Auto: return QStringLiteral("Auto");
+    case PermissionMode::Plan: return QStringLiteral("Plan");
+    case PermissionMode::Bypass: return QStringLiteral("Bypass permissions");
+    }
+    return {};
+}
+
+QString effortDescription(ReasoningEffort e)
+{
+    switch (e) {
+    case ReasoningEffort::Low: return QStringLiteral("quick, minimal reasoning");
+    case ReasoningEffort::Medium: return QStringLiteral("balanced reasoning");
+    case ReasoningEffort::High: return QStringLiteral("deeper reasoning");
+    case ReasoningEffort::XHigh: return QStringLiteral("extra high reasoning");
+    case ReasoningEffort::Max: return QStringLiteral("maximum reasoning");
+    }
+    return {};
+}
+
+struct Choice {
+    QChar key;
+    QString label;
+    ApprovalChoice choice;
+    PermissionMode mode = PermissionMode::Manual;
+};
+
+class InteractiveApp : public QObject
+{
+public:
+    InteractiveApp(const Request &req, ClaudeLaunch launch)
+        : m_req(req)
+        , m_launch(std::move(launch))
+        , m_screen([](const QByteArray &b) { termio::write(b); }, termio::columns())
+    {
+        m_mode = req.mode;
+        m_effort = req.effort;
+        m_root = m_launch.project.gitRoot.isEmpty() ? m_launch.project.launchDir : m_launch.project.gitRoot;
+        m_limits.maxFileBytes = m_launch.config.diffMaxFileBytes > 0 ? m_launch.config.diffMaxFileBytes : m_limits.maxFileBytes;
+        m_limits.maxTotalBytes = m_launch.config.diffMaxTotalBytes > 0 ? m_launch.config.diffMaxTotalBytes : m_limits.maxTotalBytes;
+        m_escTimer.setSingleShot(true);
+        connect(&m_escTimer, &QTimer::timeout, this, [this] { handleKeys(m_decoder.flush()); });
+        setupCompleter();
+    }
+
+    int run()
+    {
+        if (!termio::enter()) {
+            diagnostic(QStringLiteral("cannot switch the terminal to raw mode"));
+            return ExitFailure;
+        }
+        const int sigFd = termio::installSignalHandlers();
+        QSocketNotifier input(STDIN_FILENO, QSocketNotifier::Read);
+        connect(&input, &QSocketNotifier::activated, this, [this] { onInput(); });
+        std::unique_ptr<QSocketNotifier> signalNotifier;
+        if (sigFd >= 0) {
+            signalNotifier = std::make_unique<QSocketNotifier>(sigFd, QSocketNotifier::Read);
+            connect(signalNotifier.get(), &QSocketNotifier::activated, this, [this, sigFd] {
+                char buf[32];
+                ssize_t n;
+                while ((n = ::read(sigFd, buf, sizeof buf)) > 0) {
+                    for (ssize_t i = 0; i < n; ++i)
+                        onSignal(int(static_cast<unsigned char>(buf[i])));
+                }
+            });
+        }
+
+        printHeader();
+        if (!m_launch.sources.isEmpty()) {
+            m_trustPrompt = true;
+            printSources();
+            render();
+        } else {
+            begin();
+        }
+        if (!m_quitting)
+            m_loop.exec();
+        shutdown();
+        return m_exitCode;
+    }
+
+private:
+    // ---------------------------------------------------------- lifecycle
+
+    void begin()
+    {
+        m_trustPrompt = false;
+        m_state = QStringLiteral("capturing the diff baseline…");
+        render();
+        // The baseline is taken before Claude starts, so the first turn's
+        // edits are all in the Session view.
+        m_baseline = WorkspaceSnapshot::capture(m_root, !m_launch.project.gitRoot.isEmpty(),
+                                                m_launch.environment.environment, m_limits);
+        for (const QString &note : m_baseline.captureNotes())
+            m_screen.printText(QStringLiteral("Diff baseline: ") + note, style::dim);
+        if (!m_baseline.isGit() && !m_launch.project.gitRoot.isEmpty())
+            m_screen.printText(QStringLiteral("Working tree diff unavailable: ") + m_baseline.workingTreeUnavailableReason(),
+                               style::dim);
+        startSession();
+    }
+
+    void startSession()
+    {
+        ClaudeRunOptions opts;
+        opts.executable = m_launch.executable;
+        opts.workingDirectory = m_launch.project.launchDir;
+        opts.mode = m_mode;
+        opts.model = m_chosenModel.isEmpty() ? m_req.model : m_chosenModel;
+        opts.effort = m_effort;
+        opts.environment = m_launch.environment.environment;
+        m_session = std::make_unique<ClaudeSession>(opts);
+        ClaudeSession *s = m_session.get();
+        connect(s, &ClaudeSession::eventRecorded, this, [this](const Event &e) { onEvent(e); });
+        connect(s, &ClaudeSession::ready, this, [this] { onReady(); });
+        connect(s, &ClaudeSession::turnFinished, this, [this](const ClaudeTurnOutcome &o) { onTurnFinished(o); });
+        connect(s, &ClaudeSession::approvalRequested, this, [this](const ClaudeApproval &a) { onApproval(a); });
+        connect(s, &ClaudeSession::approvalClosed, this, [this](const QString &id, const QString &reason) {
+            onApprovalClosed(id, reason);
+        });
+        connect(s, &ClaudeSession::modelChanged, this, [this](const QString &model) {
+            note(QStringLiteral("Model: %1").arg(model));
+            m_completer.update(m_editor.text(), m_editor.cursor());
+            render();
+        });
+        connect(s, &ClaudeSession::modeChanged, this, [this](PermissionMode mode) {
+            m_mode = mode;
+            note(QStringLiteral("Permission mode: %1").arg(modeTitle(mode)));
+            m_completer.update(m_editor.text(), m_editor.cursor());
+            render();
+        });
+        connect(s, &ClaudeSession::effortChanged, this, [this](std::optional<ReasoningEffort> effort) {
+            m_effort = effort;
+            note(QStringLiteral("Reasoning effort: %1")
+                     .arg(effort ? reasoningEffortName(*effort) : QStringLiteral("default")));
+            m_completer.update(m_editor.text(), m_editor.cursor());
+            render();
+        });
+        connect(s, &ClaudeSession::controlFailed, this, [this](const QString &message) {
+            error(message);
+            render();
+        });
+        connect(s, &ClaudeSession::ended, this, [this](int code, const QString &message) { onEnded(code, message); });
+        m_state = QStringLiteral("starting Claude Code…");
+        render();
+        s->start();
+    }
+
+    void quit(int code)
+    {
+        m_exitCode = code;
+        m_quitting = true;
+        m_loop.quit();
+    }
+
+    void shutdown()
+    {
+        if (m_session && m_session->state() != ClaudeSession::State::Ended) {
+            m_session->disconnect(this);
+            QEventLoop wait;
+            connect(m_session.get(), &ClaudeSession::ended, &wait, &QEventLoop::quit);
+            QTimer::singleShot(3000, &wait, &QEventLoop::quit);
+            m_session->stop();
+            if (m_session->state() != ClaudeSession::State::Ended)
+                wait.exec();
+        }
+        m_session.reset();
+        flushPartial();
+        m_screen.clearLive();
+        termio::restore();
+        if (!m_finalMessage.isEmpty())
+            diagnostic(m_finalMessage);
+    }
+
+    // --------------------------------------------------------------- input
+
+    void onInput()
+    {
+        char buf[4096];
+        const ssize_t n = ::read(STDIN_FILENO, buf, sizeof buf);
+        if (n == 0) {
+            quit(m_exitCode); // the terminal closed
+            return;
+        }
+        if (n < 0)
+            return;
+        handleKeys(m_decoder.feed(QByteArray(buf, int(n))));
+        if (m_decoder.hasPending())
+            m_escTimer.start(40);
+    }
+
+    void onSignal(int sig)
+    {
+        switch (sig) {
+        case SIGWINCH:
+            m_screen.setWidth(termio::columns());
+            render();
+            break;
+        case SIGINT:
+            ctrlC();
+            render();
+            break;
+        case SIGTERM:
+        case SIGHUP:
+            quit(128 + sig);
+            break;
+        case SIGTSTP:
+            suspend();
+            break;
+        case SIGCONT:
+            if (!termio::isRaw())
+                termio::reenter();
+            m_screen.setWidth(termio::columns());
+            render();
+            break;
+        default:
+            break;
+        }
+    }
+
+    void suspend()
+    {
+        m_screen.clearLive();
+        termio::suspend();
+        m_screen.setWidth(termio::columns());
+        render();
+    }
+
+    void handleKeys(const QList<Key> &keys)
+    {
+        for (const Key &k : keys) {
+            if (m_quitting)
+                return;
+            handleKey(k);
+        }
+        if (!m_quitting)
+            render();
+    }
+
+    void handleKey(const Key &k)
+    {
+        if (m_trustPrompt) {
+            if (k.type == Key::Enter || (k.type == Key::Text && (k.text == QLatin1String("o") || k.text == QLatin1String("O")))) {
+                note(QStringLiteral("Opened restricted: project configuration stays inactive."));
+                begin();
+            } else if ((k.type == Key::Text && (k.text == QLatin1String("q") || k.text == QLatin1String("c")))
+                       || k.type == Key::Escape || (k.type == Key::Control && (k.ctrl == 'c' || k.ctrl == 'd'))) {
+                note(QStringLiteral("Cancelled: Claude Code was not started."));
+                quit(ExitSuccess);
+            }
+            return;
+        }
+        // An approval takes its keys at once; the draft stays as typed.
+        if (!m_approvals.isEmpty() && k.type == Key::Text && k.text.size() == 1) {
+            for (const Choice &c : choicesFor(m_approvals.constFirst())) {
+                if (k.text.at(0).toLower() == c.key) {
+                    answerApproval(c);
+                    return;
+                }
+            }
+        }
+        switch (k.type) {
+        case Key::Text:
+        case Key::Paste:
+            m_editor.insert(k.text);
+            m_completer.update(m_editor.text(), m_editor.cursor());
+            break;
+        case Key::Enter:
+            if (m_editor.cursor() == m_editor.text().size() && m_editor.text().endsWith(QLatin1Char('\\'))) {
+                m_editor.backspace();
+                m_editor.insert(QStringLiteral("\n"));
+                m_completer.update(m_editor.text(), m_editor.cursor());
+            } else {
+                const auto act = m_completer.onEnter(m_editor.text(), m_editor.cursor());
+                if (act.handled && act.replaceText)
+                    m_editor.setText(act.newText);
+                m_completer.dismiss(m_editor.text());
+                submit();
+            }
+            break;
+        case Key::NewLine:
+            m_editor.insert(QStringLiteral("\n"));
+            m_completer.update(m_editor.text(), m_editor.cursor());
+            break;
+        case Key::Backspace:
+            m_editor.backspace();
+            m_completer.update(m_editor.text(), m_editor.cursor());
+            break;
+        case Key::Delete:
+            m_editor.deleteForward();
+            m_completer.update(m_editor.text(), m_editor.cursor());
+            break;
+        case Key::Left:
+            m_editor.left();
+            m_completer.update(m_editor.text(), m_editor.cursor());
+            break;
+        case Key::Right:
+            m_editor.right();
+            m_completer.update(m_editor.text(), m_editor.cursor());
+            break;
+        case Key::WordLeft:
+            m_editor.wordLeft();
+            m_completer.update(m_editor.text(), m_editor.cursor());
+            break;
+        case Key::WordRight:
+            m_editor.wordRight();
+            m_completer.update(m_editor.text(), m_editor.cursor());
+            break;
+        case Key::Home:
+            m_editor.lineStart();
+            m_completer.update(m_editor.text(), m_editor.cursor());
+            break;
+        case Key::End:
+            m_editor.lineEnd();
+            m_completer.update(m_editor.text(), m_editor.cursor());
+            break;
+        case Key::KillWordBack:
+            m_editor.killWordBack();
+            m_completer.update(m_editor.text(), m_editor.cursor());
+            break;
+        case Key::Up:
+            if (m_completer.isOpen()) {
+                m_completer.selectPrevious();
+            } else if (!m_editor.lineUp()) {
+                m_editor.historyPrevious();
+                m_completer.dismiss(m_editor.text());
+            } else {
+                m_completer.update(m_editor.text(), m_editor.cursor());
+            }
+            break;
+        case Key::Down:
+            if (m_completer.isOpen()) {
+                m_completer.selectNext();
+            } else if (!m_editor.lineDown()) {
+                m_editor.historyNext();
+                m_completer.dismiss(m_editor.text());
+            } else {
+                m_completer.update(m_editor.text(), m_editor.cursor());
+            }
+            break;
+        case Key::Tab: {
+            const auto act = m_completer.onTab(m_editor.text(), m_editor.cursor());
+            if (act.replaceText) {
+                m_editor.setText(act.newText);
+                m_completer.update(m_editor.text(), m_editor.cursor());
+            }
+            break;
+        }
+        case Key::BackTab:
+            if (m_completer.isOpen())
+                m_completer.selectPrevious();
+            else
+                m_completer.update(m_editor.text(), m_editor.cursor());
+            break;
+        case Key::Escape:
+            if (m_completer.isOpen())
+                m_completer.dismiss(m_editor.text());
+            break;
+        case Key::Control:
+            switch (k.ctrl) {
+            case 'a':
+                m_editor.lineStart();
+                m_completer.update(m_editor.text(), m_editor.cursor());
+                break;
+            case 'e':
+                m_editor.lineEnd();
+                m_completer.update(m_editor.text(), m_editor.cursor());
+                break;
+            case 'b':
+                m_editor.left();
+                m_completer.update(m_editor.text(), m_editor.cursor());
+                break;
+            case 'f':
+                m_editor.right();
+                m_completer.update(m_editor.text(), m_editor.cursor());
+                break;
+            case 'k':
+                m_editor.killToLineEnd();
+                m_completer.update(m_editor.text(), m_editor.cursor());
+                break;
+            case 'u':
+                m_editor.killToLineStart();
+                m_completer.update(m_editor.text(), m_editor.cursor());
+                break;
+            case 'p':
+                if (m_completer.isOpen()) {
+                    m_completer.selectPrevious();
+                } else {
+                    m_editor.historyPrevious();
+                    m_completer.dismiss(m_editor.text());
+                }
+                break;
+            case 'n':
+                if (m_completer.isOpen()) {
+                    m_completer.selectNext();
+                } else {
+                    m_editor.historyNext();
+                    m_completer.dismiss(m_editor.text());
+                }
+                break;
+            case 'l': m_screen.clearScreen(); break;
+            case 'c': ctrlC(); break;
+            case 'd':
+                if (m_editor.isEmpty()) {
+                    if (m_session && m_session->isTurnActive())
+                        note(QStringLiteral("A turn is running: Ctrl+C interrupts it, /exit leaves."));
+                    else
+                        quit(ExitSuccess);
+                } else {
+                    m_editor.deleteForward();
+                    m_completer.update(m_editor.text(), m_editor.cursor());
+                }
+                break;
+            case 'z': suspend(); break;
+            default: break;
+            }
+            break;
+        default:
+            break;
+        }
+    }
+
+    void setupCompleter()
+    {
+        m_completer.setCommands({
+            {QStringLiteral("/help"), QStringLiteral("list commands and keys"), false, {}},
+            {QStringLiteral("/model"), QStringLiteral("list or switch model"), true,
+             [this](const QString &args) { return completeModelArgs(args); }},
+            {QStringLiteral("/effort"), QStringLiteral("show or change reasoning effort"), true,
+             [this](const QString &args) { return completeEffortArgs(args); }},
+            {QStringLiteral("/permissions"), QStringLiteral("show or change permission mode"), true,
+             [this](const QString &args) { return completePermissionsArgs(args); }},
+            {QStringLiteral("/plan"), QStringLiteral("switch to Plan mode"), false, {}},
+            {QStringLiteral("/diff"), QStringLiteral("show Session or Working tree diff"), true,
+             [this](const QString &args) { return completeDiffArgs(args); }},
+            {QStringLiteral("/clear"), QStringLiteral("start a new conversation"), false, {}},
+            {QStringLiteral("/exit"), QStringLiteral("leave Licode"), false, {}},
+            {QStringLiteral("/quit"), QStringLiteral("alias for /exit"), false, {}},
+        });
+    }
+
+    QList<ReasoningEffort> activeSupportedEfforts() const
+    {
+        if (m_session)
+            return m_session->supportedEfforts();
+        return {ReasoningEffort::Low, ReasoningEffort::Medium, ReasoningEffort::High,
+                ReasoningEffort::XHigh, ReasoningEffort::Max};
+    }
+
+    QList<CompletionItem> completeEffortArgs(const QString &args) const
+    {
+        if (args.contains(QLatin1Char(' ')))
+            return {};
+        const QList<ReasoningEffort> allowed = activeSupportedEfforts();
+        QList<CompletionItem> candidates;
+        candidates << CompletionItem{{},
+                                     QStringLiteral("default"),
+                                     !m_effort ? QStringLiteral("current · let the model decide")
+                                               : QStringLiteral("let the model decide"),
+                                     false,
+                                     false};
+        for (const QString &name : reasoningEffortNames()) {
+            const ReasoningEffort e = *parseReasoningEffort(name);
+            const bool supported = allowed.contains(e);
+            const bool current = m_effort && *m_effort == e;
+            QString desc;
+            if (!supported)
+                desc = QStringLiteral("unavailable for active model");
+            else if (current)
+                desc = QStringLiteral("current · ") + effortDescription(e);
+            else
+                desc = effortDescription(e);
+            candidates << CompletionItem{{}, name, desc, false, !supported};
+        }
+        return CommandCompleter::filterPrefix(QStringLiteral("/effort "), args, candidates);
+    }
+
+    QList<CompletionItem> completeModelArgs(const QString &args) const
+    {
+        if (args.contains(QLatin1Char(' ')) || !m_session || !m_session->modelsReported())
+            return {};
+        const QString current = currentModel();
+        QList<CompletionItem> candidates;
+        for (const ClaudeModelInfo &m : m_session->models()) {
+            QString desc = m.displayName;
+            if (!m.description.isEmpty())
+                desc += (desc.isEmpty() ? QString() : QStringLiteral(" · ")) + m.description;
+            if (m.value == current)
+                desc += (desc.isEmpty() ? QString() : QStringLiteral(" ")) + QStringLiteral("(current)");
+            candidates << CompletionItem{{}, m.value, desc, false, false};
+        }
+        return CommandCompleter::filterPrefix(QStringLiteral("/model "), args, candidates);
+    }
+
+    QList<CompletionItem> completePermissionsArgs(const QString &args) const
+    {
+        if (args.contains(QLatin1Char(' ')))
+            return {};
+        QList<CompletionItem> candidates;
+        for (const QString &name : permissionModeNames()) {
+            const PermissionMode m = *parsePermissionMode(name);
+            const QString why = modeAvailability(m);
+            const QString desc = why.isEmpty()
+                ? (m == m_mode ? QStringLiteral("current") : QStringLiteral("available"))
+                : QStringLiteral("unavailable: ") + why;
+            candidates << CompletionItem{{}, name, desc, false, !why.isEmpty()};
+        }
+        return CommandCompleter::filterPrefix(QStringLiteral("/permissions "), args, candidates);
+    }
+
+    QList<CompletionItem> completeDiffArgs(const QString &args) const
+    {
+        auto appendCachedFiles = [](QList<CompletionItem> &out, const QList<std::pair<QString, QString>> &files) {
+            for (const auto &[path, status] : files)
+                out << CompletionItem{{}, path, status, false, false};
+        };
+        if (args.startsWith(QLatin1String("tree ")) || args.startsWith(QLatin1String("session "))) {
+            const bool isTree = args.startsWith(QLatin1String("tree "));
+            const QString sub = isTree ? QStringLiteral("tree") : QStringLiteral("session");
+            const QString rest = args.mid(sub.size() + 1);
+            if (rest.contains(QLatin1Char(' ')))
+                return {};
+            QList<CompletionItem> candidates{
+                {{}, QStringLiteral("all"), QStringLiteral("show full diff for every changed file"), false, false},
+            };
+            appendCachedFiles(candidates, isTree ? m_lastTreeFiles : m_lastSessionFiles);
+            return CommandCompleter::filterPrefix(QStringLiteral("/diff ") + sub + QLatin1Char(' '), rest, candidates);
+        }
+        if (args.contains(QLatin1Char(' ')))
+            return {};
+        const bool gitOk = m_baseline.isGit();
+        const QString treeDesc = gitOk
+            ? QStringLiteral("Working tree diff against Git")
+            : QStringLiteral("unavailable: ") + m_baseline.workingTreeUnavailableReason();
+        QList<CompletionItem> candidates{
+            {{}, QStringLiteral("all"), QStringLiteral("show full diff for every changed file"), false, false},
+            {{}, QStringLiteral("tree"), treeDesc, true, !gitOk},
+            {{}, QStringLiteral("session"), QStringLiteral("Session diff since Licode started"), true, false},
+        };
+        appendCachedFiles(candidates, m_lastSessionFiles);
+        return CommandCompleter::filterPrefix(QStringLiteral("/diff "), args, candidates);
+    }
+
+    void ctrlC()
+    {
+        if (m_session && m_session->isTurnActive()) {
+            if (m_session->state() == ClaudeSession::State::Interrupting) {
+                note(QStringLiteral("Stopping Claude Code…"));
+            } else {
+                flushPartial();
+                printRows({sgr(style::yellow) + QStringLiteral("⏹ Interrupting…")});
+            }
+            if (!m_queue.isEmpty()) {
+                // Queued prompts go back into the editor, not to Claude.
+                if (m_editor.isEmpty()) {
+                    m_editor.setText(m_queue.join(QLatin1Char('\n')));
+                    m_completer.dismiss(m_editor.text());
+                }
+                m_queue.clear();
+            }
+            m_session->interrupt();
+            return;
+        }
+        if (m_session && m_session->state() == ClaudeSession::State::Starting) {
+            m_session->interrupt();
+            return;
+        }
+        if (!m_editor.isEmpty()) {
+            m_editor.clear();
+            m_completer.update(m_editor.text(), m_editor.cursor());
+            return;
+        }
+        if (m_lastCtrlC.isValid() && m_lastCtrlC.elapsed() < 2000) {
+            quit(ExitSuccess);
+            return;
+        }
+        m_lastCtrlC.start();
+        note(QStringLiteral("Press Ctrl+C again to exit (or Ctrl+D, /exit)."));
+    }
+
+    void submit()
+    {
+        const QString text = m_editor.take();
+        m_completer.update(m_editor.text(), m_editor.cursor());
+        if (text.trimmed().isEmpty())
+            return;
+        if (text.startsWith(QLatin1Char('/')) && !text.startsWith(QLatin1String("//"))) {
+            printRows({sgr(style::dim) + QStringLiteral("› ") + sgr(style::reset)
+                       + m_completer.styleInputRow(sanitizeForTerminal(text.trimmed()))});
+            runCommand(text.trimmed());
+            return;
+        }
+        const QString prompt = text.startsWith(QLatin1String("//")) ? text.mid(1) : text;
+        if (!m_session || m_session->state() == ClaudeSession::State::Ended) {
+            m_editor.setText(text);
+            error(QStringLiteral("Claude Code is not running. /clear starts a new conversation."));
+            return;
+        }
+        if (m_session->state() != ClaudeSession::State::Idle) {
+            m_queue << prompt;
+            printUserPrompt(prompt, true);
+            return;
+        }
+        printUserPrompt(prompt, false);
+        m_session->sendPrompt(prompt);
+    }
+
+    // ------------------------------------------------------------ commands
+
+    void runCommand(const QString &line)
+    {
+        const QStringList words = line.split(QLatin1Char(' '), Qt::SkipEmptyParts);
+        const QString cmd = words.first();
+        const QStringList args = words.mid(1);
+        if (cmd == QLatin1String("/help")) {
+            showHelp();
+        } else if (cmd == QLatin1String("/exit") || cmd == QLatin1String("/quit")) {
+            quit(ExitSuccess);
+        } else if (cmd == QLatin1String("/model")) {
+            commandModel(args);
+        } else if (cmd == QLatin1String("/effort")) {
+            commandEffort(args);
+        } else if (cmd == QLatin1String("/permissions")) {
+            commandPermissions(args);
+        } else if (cmd == QLatin1String("/plan")) {
+            commandPermissions({QStringLiteral("plan")});
+        } else if (cmd == QLatin1String("/diff")) {
+            commandDiff(args);
+        } else if (cmd == QLatin1String("/clear")) {
+            commandClear();
+        } else {
+            error(QStringLiteral("Unknown command %1. /help lists the commands; start a message with // to send it "
+                                 "with a leading /.").arg(cmd));
+        }
+    }
+
+    void showHelp()
+    {
+        const QStringList lines{
+            QStringLiteral("Commands"),
+            QStringLiteral("  /model [NAME]              list the models Claude Code offers, or switch between turns"),
+            QStringLiteral("  /effort [LEVEL|default]    show or change reasoning effort between turns"),
+            QStringLiteral("  /permissions [MODE]        show or change the permission mode between turns"),
+            QStringLiteral("  /plan                      switch to Plan mode"),
+            QStringLiteral("  /diff [tree] [N|PATH|all]  Session diff since start; tree: the Git working tree"),
+            QStringLiteral("  /clear                     start a new conversation (the diff baseline stays)"),
+            QStringLiteral("  /exit                      leave (also Ctrl+D on an empty prompt)"),
+            QStringLiteral("Keys"),
+            QStringLiteral("  Enter sends · Alt+Enter, Ctrl+J or a trailing \\ adds a line · Up/Down: history"),
+            QStringLiteral("  Tab completes slash commands and arguments · Up/Down selects · Esc closes suggestions"),
+            QStringLiteral("  Ctrl+C interrupts a turn (twice: stop Claude), clears the prompt, or exits when pressed twice"),
+            QStringLiteral("  On an approval: y / n / a answer at once and keep what you typed"),
+            QStringLiteral("Messages typed during a turn are sent when it ends."),
+        };
+        QStringList rows;
+        for (const QString &l : lines) {
+            if (l.startsWith(QLatin1String("  /")))
+                rows << QStringLiteral("  ") + m_completer.styleInputRow(l.mid(2));
+            else if (l.startsWith(QLatin1Char(' ')))
+                rows << l;
+            else
+                rows << sgr(style::bold) + l;
+        }
+        printRows(rows);
+    }
+
+    void commandEffort(const QStringList &args)
+    {
+        if (args.isEmpty()) {
+            const QList<ReasoningEffort> allowed = activeSupportedEfforts();
+            QStringList rows;
+            rows << sgr(style::bold) + QStringLiteral("Reasoning effort: ") + sgr(style::reset)
+                        + (m_effort ? reasoningEffortName(*m_effort) : QStringLiteral("default (model default)"));
+            const QString defaultStatus = !m_effort
+                ? QString(sgr(style::green) + QStringLiteral("current") + sgr(style::reset) + sgr(style::dim)
+                          + QStringLiteral(" · let the model decide"))
+                : QString(sgr(style::dim) + QStringLiteral("let the model decide"));
+            rows << QStringLiteral("  %1  %2").arg(QStringLiteral("default"), -10).arg(defaultStatus);
+            for (const QString &name : reasoningEffortNames()) {
+                const ReasoningEffort e = *parseReasoningEffort(name);
+                const bool supported = allowed.contains(e);
+                const bool current = m_effort && *m_effort == e;
+                QString status;
+                if (!supported)
+                    status = sgr(style::dim) + QStringLiteral("unavailable for active model");
+                else if (current)
+                    status = sgr(style::green) + QStringLiteral("current") + sgr(style::reset) + sgr(style::dim)
+                        + QStringLiteral(" · ") + effortDescription(e);
+                else
+                    status = sgr(style::dim) + effortDescription(e);
+                rows << QStringLiteral("  %1  %2").arg(name, -10).arg(status);
+            }
+            rows << sgr(style::dim) + QStringLiteral("Change it between turns: /effort LEVEL (or /effort default)");
+            printRows(rows);
+            return;
+        }
+        std::optional<ReasoningEffort> target;
+        if (args.first() != QLatin1String("default")) {
+            target = parseReasoningEffort(args.first());
+            if (!target) {
+                error(QStringLiteral("/effort: unknown level \"%1\" (expected default, %2)")
+                          .arg(args.first(), reasoningEffortNames().join(QStringLiteral(", "))));
+                return;
+            }
+        }
+        if (!m_session || m_session->state() == ClaudeSession::State::Ended) {
+            m_effort = target;
+            note(QStringLiteral("Reasoning effort for the next conversation: %1")
+                     .arg(m_effort ? reasoningEffortName(*m_effort) : QStringLiteral("default")));
+            return;
+        }
+        QString err;
+        if (!m_session->requestEffort(target, &err))
+            error(QStringLiteral("/effort: ") + err);
+    }
+
+    void commandModel(const QStringList &args)
+    {
+        if (!m_session || m_session->state() == ClaudeSession::State::Starting) {
+            error(QStringLiteral("Claude Code is still starting."));
+            return;
+        }
+        if (args.isEmpty()) {
+            QStringList rows;
+            rows << sgr(style::bold) + QStringLiteral("Model: ") + sgr(style::reset) + currentModel();
+            if (!m_session->modelsReported() || m_session->models().isEmpty()) {
+                rows << sgr(style::dim)
+                            + QStringLiteral("Claude Code did not report which models it offers, so /model cannot change it in "
+                                             "this session. Start licode with --model NAME instead.");
+            } else {
+                for (const ClaudeModelInfo &m : m_session->models()) {
+                    QString desc = m.displayName;
+                    if (!m.description.isEmpty())
+                        desc += QStringLiteral(" · ") + m.description;
+                    rows << QStringLiteral("  %1  %2").arg(m.value, -26).arg(sgr(style::dim) + sanitizeForTerminal(desc));
+                }
+                rows << sgr(style::dim) + QStringLiteral("Change it between turns: /model NAME");
+            }
+            printRows(rows);
+            return;
+        }
+        QString why;
+        if (m_session->requestModel(args.first(), &why))
+            m_chosenModel = args.first();
+        else
+            error(QStringLiteral("/model: ") + why);
+    }
+
+    QString modeAvailability(PermissionMode m) const
+    {
+        if (m == PermissionMode::Bypass && !m_launch.config.allowBypassPermissions)
+            return QStringLiteral("needs \"allowBypassPermissions\": true in settings.json");
+        const ClaudeModeSupport s = claudeInteractiveModeSupport(m);
+        return s.supported ? QString() : s.reason;
+    }
+
+    void commandPermissions(const QStringList &args)
+    {
+        if (args.isEmpty()) {
+            QStringList rows;
+            rows << sgr(style::bold) + QStringLiteral("Permission mode: ") + sgr(style::reset) + modeTitle(m_mode);
+            for (const QString &name : permissionModeNames()) {
+                const PermissionMode m = *parsePermissionMode(name);
+                const QString why = modeAvailability(m);
+                rows << QStringLiteral("  %1  %2").arg(name, -13).arg(
+                    why.isEmpty() ? (m == m_mode ? sgr(style::green) + QStringLiteral("current") : QStringLiteral("available"))
+                                  : sgr(style::dim) + QStringLiteral("unavailable: ") + why);
+            }
+            rows << sgr(style::dim) + QStringLiteral("Change it between turns: /permissions MODE (or /plan)");
+            printRows(rows);
+            return;
+        }
+        const auto mode = parsePermissionMode(args.first());
+        if (!mode) {
+            error(QStringLiteral("/permissions: unknown mode \"%1\" (expected %2)")
+                      .arg(args.first(), permissionModeNames().join(QStringLiteral(", "))));
+            return;
+        }
+        const QString why = modeAvailability(*mode);
+        if (!why.isEmpty()) {
+            error(QStringLiteral("/permissions: %1 is unavailable: %2").arg(permissionModeName(*mode), why));
+            return;
+        }
+        if (!m_session || m_session->state() == ClaudeSession::State::Ended) {
+            // Applied when the next conversation starts.
+            m_mode = *mode;
+            note(QStringLiteral("Permission mode for the next conversation: %1").arg(modeTitle(m_mode)));
+            return;
+        }
+        QString error;
+        if (!m_session->requestMode(*mode, &error))
+            this->error(QStringLiteral("/permissions: ") + error);
+    }
+
+    void commandClear()
+    {
+        if (m_session && m_session->isTurnActive()) {
+            error(QStringLiteral("/clear: a turn is running; interrupt it first (Ctrl+C)."));
+            return;
+        }
+        if (m_session) {
+            m_session->disconnect(this);
+            m_session->stop();
+            m_session.release()->deleteLater();
+        }
+        m_approvals.clear();
+        m_queue.clear();
+        m_toolNames.clear();
+        flushPartial();
+        printRows({sgr(style::bold) + QStringLiteral("New conversation.") + sgr(style::reset) + sgr(style::dim)
+                   + QStringLiteral(" The Session diff still compares with the start of this Licode session.")});
+        startSession();
+    }
+
+    void commandDiff(const QStringList &argsIn)
+    {
+        QStringList args = argsIn;
+        bool tree = false;
+        if (!args.isEmpty() && (args.first() == QLatin1String("tree") || args.first() == QLatin1String("session"))) {
+            tree = args.takeFirst() == QLatin1String("tree");
+        }
+        if (m_trustPrompt) {
+            error(QStringLiteral("/diff: the session has not started."));
+            return;
+        }
+        const DiffView view = tree ? m_baseline.workingTreeView() : m_baseline.sessionView();
+        auto &cache = tree ? m_lastTreeFiles : m_lastSessionFiles;
+        cache.clear();
+        QSet<QString> seenPaths;
+        for (const FileChange &f : view.files) {
+            if (!seenPaths.contains(f.path)) {
+                seenPaths.insert(f.path);
+                cache.append({f.path, f.status});
+            }
+        }
+        const int width = m_screen.contentWidth();
+        if (args.isEmpty()) {
+            printRows(renderDiffOverview(view, width));
+            return;
+        }
+        const QString which = args.join(QLatin1Char(' '));
+        QList<FileChange> files;
+        if (which == QLatin1String("all")) {
+            files = view.files;
+        } else {
+            bool isNumber = false;
+            const int n = which.toInt(&isNumber);
+            if (isNumber && n >= 1 && n <= view.files.size()) {
+                files << view.files.at(n - 1);
+            } else {
+                QString rel = which;
+                if (rel.startsWith(QLatin1String("./")))
+                    rel = rel.mid(2);
+                // Paths are relative to the work tree; accept launch-folder-relative too.
+                const QString fromLaunch = QDir(m_root).relativeFilePath(QDir(m_launch.project.launchDir).absoluteFilePath(rel));
+                for (const FileChange &f : view.files) {
+                    if (f.path == rel || f.path == fromLaunch)
+                        files << f;
+                }
+            }
+        }
+        if (files.isEmpty()) {
+            if (!view.available)
+                printRows(renderDiffOverview(view, width));
+            else
+                error(QStringLiteral("/diff: no changed file \"%1\" in the %2 view (/diff%3 lists them)")
+                          .arg(which, view.name, tree ? QStringLiteral(" tree") : QString()));
+            return;
+        }
+        for (const FileChange &f : files)
+            printRows(renderFileDiff(f, width));
+    }
+
+    // ------------------------------------------------------------- session
+
+    void onReady()
+    {
+        m_everReady = true;
+        if (!m_initialSent && !m_req.prompt.trimmed().isEmpty()) {
+            m_initialSent = true;
+            printUserPrompt(m_req.prompt, false);
+            m_session->sendPrompt(m_req.prompt);
+        }
+        sendQueued();
+        m_completer.update(m_editor.text(), m_editor.cursor());
+        render();
+    }
+
+    void sendQueued()
+    {
+        if (!m_queue.isEmpty() && m_session && m_session->state() == ClaudeSession::State::Idle) {
+            const QString next = m_queue.takeFirst();
+            m_session->sendPrompt(next);
+        }
+    }
+
+    void onEvent(const Event &e)
+    {
+        switch (e.type) {
+        case EventType::TextDelta:
+            appendStream(e.data.value(QStringLiteral("text")).toString());
+            break;
+        case EventType::Text:
+            if (e.data.value(QStringLiteral("streamed")).toBool()) {
+                flushPartial();
+            } else {
+                flushPartial();
+                printText(e.data.value(QStringLiteral("text")).toString());
+            }
+            break;
+        case EventType::ToolCall: {
+            flushPartial();
+            const QString tool = e.data.value(QStringLiteral("tool")).toString();
+            m_toolNames.insert(e.data.value(QStringLiteral("tool_use_id")).toString(), tool);
+            printRows({sgr(style::cyan) + QStringLiteral("● ") + sgr(style::bold) + sanitizeForTerminal(tool)
+                       + sgr(style::reset) + QStringLiteral(" ")
+                       + sanitizeForTerminal(toolSummary(tool, e.data.value(QStringLiteral("input")).toObject()))});
+            break;
+        }
+        case EventType::ToolResult:
+            printToolResult(e.data);
+            break;
+        case EventType::ApprovalDenied:
+            if (e.data.value(QStringLiteral("decided_by")).toString() == QLatin1String("claude")) {
+                const QString reason = e.data.value(QStringLiteral("reason")).toString();
+                printRows({sgr(style::yellow) + QStringLiteral("  ⎿ denied by Claude Code")
+                           + (reason.isEmpty() ? QString() : QStringLiteral(": ") + sanitizeForTerminal(reason))});
+            }
+            break;
+        default:
+            break;
+        }
+        render();
+    }
+
+    void onTurnFinished(const ClaudeTurnOutcome &o)
+    {
+        flushPartial();
+        if (o.status == QLatin1String("interrupted")) {
+            printRows({sgr(style::yellow) + QStringLiteral("⏹ Interrupted.")});
+        } else if (o.status != QLatin1String("success")) {
+            error(o.errorMessage.isEmpty() ? QStringLiteral("The turn ended with an error.") : o.errorMessage);
+        }
+        printRows({QString()});
+        sendQueued();
+        m_completer.update(m_editor.text(), m_editor.cursor());
+        render();
+    }
+
+    void onEnded(int code, const QString &message)
+    {
+        flushPartial();
+        m_approvals.clear();
+        if (!m_everReady) {
+            // Claude never became ready: leave with the headless exit code.
+            m_finalMessage = message.isEmpty() ? QStringLiteral("Claude Code stopped during startup") : message;
+            const QStringList tail = m_session ? m_session->stderrTail() : QStringList();
+            for (const QString &l : tail)
+                m_finalMessage += QStringLiteral("\n  claude: ") + l;
+            quit(code == 0 ? int(ExitBackendUnavailable) : code);
+            return;
+        }
+        error(QStringLiteral("Claude Code stopped: %1").arg(message.isEmpty() ? QStringLiteral("no reason given") : message));
+        note(QStringLiteral("/clear starts a new conversation; /diff still works; /exit leaves."));
+        render();
+    }
+
+    // ----------------------------------------------------------- approvals
+
+    QList<Choice> choicesFor(const ClaudeApproval &a) const
+    {
+        QList<Choice> out;
+        if (a.tool == QLatin1String("ExitPlanMode")) {
+            out << Choice{QLatin1Char('y'), QStringLiteral("approve, continue in Manual"), ApprovalChoice::AllowAndSwitchMode,
+                          PermissionMode::Manual};
+            if (claudeInteractiveModeSupport(PermissionMode::AcceptEdits).supported)
+                out << Choice{QLatin1Char('a'), QStringLiteral("approve, continue in Accept edits"),
+                              ApprovalChoice::AllowAndSwitchMode, PermissionMode::AcceptEdits};
+            out << Choice{QLatin1Char('n'), QStringLiteral("keep planning"), ApprovalChoice::Deny};
+            return out;
+        }
+        if (a.tool == QLatin1String("AskUserQuestion")) {
+            // Answering through the approval is not verified: decline, and
+            // the person answers in their next message.
+            out << Choice{QLatin1Char('n'), QStringLiteral("decline (answer in your next message)"), ApprovalChoice::Deny};
+            return out;
+        }
+        out << Choice{QLatin1Char('y'), QStringLiteral("allow"), ApprovalChoice::Allow};
+        out << Choice{QLatin1Char('n'), QStringLiteral("deny"), ApprovalChoice::Deny};
+        if (!a.modeSuggestions.isEmpty()) {
+            const PermissionMode m = a.modeSuggestions.first();
+            out << Choice{QLatin1Char('a'), QStringLiteral("allow, then %1 after this turn").arg(modeTitle(m)),
+                          ApprovalChoice::AllowAndSwitchMode, m};
+        }
+        return out;
+    }
+
+    void onApproval(const ClaudeApproval &a)
+    {
+        flushPartial();
+        QStringList rows;
+        rows << sgr(style::yellow) + sgr(style::bold) + QStringLiteral("? ") + QStringLiteral("Claude Code asks to use ")
+                    + sanitizeForTerminal(a.tool) + sgr(style::reset)
+                    + (a.description.isEmpty() ? QString() : sgr(style::dim) + QStringLiteral(" · ") + sanitizeForTerminal(a.description));
+        for (const QString &line : approvalDetails(a))
+            rows << line;
+        if (!a.decisionReason.isEmpty())
+            rows << sgr(style::dim) + QStringLiteral("    reason: ") + sanitizeForTerminal(a.decisionReason);
+        for (const QString &s : a.otherSuggestions)
+            rows << sgr(style::dim) + QStringLiteral("    not offered (Licode does not change Claude's settings): ")
+                        + sanitizeForTerminal(s);
+        printWrappedRows(rows);
+        m_approvals << a;
+        render();
+    }
+
+    void answerApproval(const Choice &c)
+    {
+        const ClaudeApproval a = m_approvals.takeFirst();
+        QString what = c.label;
+        printRows({(c.choice == ApprovalChoice::Deny ? sgr(style::red) + QStringLiteral("  ✗ ") : sgr(style::green) + QStringLiteral("  ✓ "))
+                   + what});
+        m_session->answer(a.requestId, c.choice, c.mode);
+    }
+
+    void onApprovalClosed(const QString &id, const QString &reason)
+    {
+        for (qsizetype i = 0; i < m_approvals.size(); ++i) {
+            if (m_approvals.at(i).requestId == id) {
+                m_approvals.removeAt(i);
+                if (reason != QLatin1String("turn_ended") && reason != QLatin1String("runtime_exited"))
+                    printRows({sgr(style::dim) + QStringLiteral("  approval request cancelled")
+                               + (reason == QLatin1String("cancelled_by_runtime") ? QStringLiteral(" by Claude Code") : QString())});
+                else
+                    printRows({sgr(style::dim) + QStringLiteral("  approval request closed")});
+                break;
+            }
+        }
+        render();
+    }
+
+    QString rel(const QString &path) const
+    {
+        if (path.isEmpty())
+            return path;
+        const QString base = m_launch.project.launchDir;
+        if (path.startsWith(base + QLatin1Char('/')))
+            return path.mid(base.size() + 1);
+        return tildePath(path);
+    }
+
+    QString toolSummary(const QString &tool, const QJsonObject &in) const
+    {
+        auto s = [&in](const char *k) { return in.value(QLatin1StringView(k)).toString(); };
+        QString out;
+        if (tool == QLatin1String("Bash"))
+            out = s("command").section(QLatin1Char('\n'), 0, 0);
+        else if (in.contains(QStringLiteral("file_path")))
+            out = rel(s("file_path"));
+        else if (in.contains(QStringLiteral("notebook_path")))
+            out = rel(s("notebook_path"));
+        else if (in.contains(QStringLiteral("pattern")))
+            out = s("pattern") + (in.contains(QStringLiteral("path")) ? QStringLiteral(" in ") + rel(s("path")) : QString());
+        else if (in.contains(QStringLiteral("url")))
+            out = s("url");
+        else if (in.contains(QStringLiteral("query")))
+            out = s("query");
+        else if (in.contains(QStringLiteral("description")))
+            out = s("description");
+        return elide(sanitizeForTerminal(out), qMax(20, m_screen.contentWidth() - displayWidth(tool) - 3));
+    }
+
+    QStringList approvalDetails(const ClaudeApproval &a) const
+    {
+        QStringList rows;
+        const QJsonObject &in = a.input;
+        auto s = [&in](const char *k) { return in.value(QLatin1StringView(k)).toString(); };
+        auto block = [&rows](const QString &text, const char *color, const QString &mark, int maxLines) {
+            // A final newline ends the last line; it does not start another.
+            const QString body = text.endsWith(QLatin1Char('\n')) ? text.chopped(1) : text;
+            const QStringList lines = sanitizeForTerminal(body).split(QLatin1Char('\n'));
+            for (int i = 0; i < lines.size() && i < maxLines; ++i)
+                rows << sgr(color) + QStringLiteral("    ") + mark + lines.at(i);
+            if (lines.size() > maxLines)
+                rows << sgr(style::dim) + QStringLiteral("    … %1 more lines").arg(lines.size() - maxLines);
+        };
+        if (a.tool == QLatin1String("Bash")) {
+            block(s("command"), style::bold, QStringLiteral("$ "), 20);
+        } else if (a.tool == QLatin1String("Edit")) {
+            rows << QStringLiteral("    ") + sanitizeForTerminal(rel(s("file_path")))
+                        + (in.value(QStringLiteral("replace_all")).toBool() ? sgr(style::dim) + QStringLiteral(" (every occurrence)")
+                                                                            : QString());
+            block(s("old_string"), style::red, QStringLiteral("- "), 12);
+            block(s("new_string"), style::green, QStringLiteral("+ "), 12);
+        } else if (a.tool == QLatin1String("Write")) {
+            const QString content = s("content");
+            rows << QStringLiteral("    ") + sanitizeForTerminal(rel(s("file_path")))
+                        + sgr(style::dim) + QStringLiteral(" (%1 lines)")
+                                 .arg(content.count(QLatin1Char('\n')) + (content.isEmpty() || content.endsWith(QLatin1Char('\n')) ? 0 : 1));
+            block(content, style::green, QStringLiteral("+ "), 12);
+        } else if (a.tool == QLatin1String("ExitPlanMode")) {
+            block(s("plan"), style::reset, QString(), 200);
+        } else if (a.tool == QLatin1String("AskUserQuestion")) {
+            for (const QJsonValue &q : in.value(QStringLiteral("questions")).toArray()) {
+                const QJsonObject qo = q.toObject();
+                rows << QStringLiteral("    ") + sanitizeForTerminal(qo.value(QStringLiteral("question")).toString());
+                for (const QJsonValue &o : qo.value(QStringLiteral("options")).toArray())
+                    rows << sgr(style::dim) + QStringLiteral("      - ")
+                                + sanitizeForTerminal(o.toObject().value(QStringLiteral("label")).toString());
+            }
+        } else {
+            const QString summary = toolSummary(a.tool, in);
+            if (!summary.isEmpty())
+                rows << QStringLiteral("    ") + summary;
+            else
+                block(QString::fromUtf8(QJsonDocument(in).toJson(QJsonDocument::Compact)).left(600), style::dim, QString(), 6);
+        }
+        return rows;
+    }
+
+    void printToolResult(const QJsonObject &d)
+    {
+        flushPartial();
+        const bool isError = d.value(QStringLiteral("is_error")).toBool();
+        const QString content = d.value(QStringLiteral("content")).toString();
+        QStringList lines = sanitizeForTerminal(content).split(QLatin1Char('\n'));
+        while (!lines.isEmpty() && lines.constLast().trimmed().isEmpty())
+            lines.removeLast();
+        QString first = lines.isEmpty() ? QStringLiteral("(no output)") : lines.first();
+        first = elide(first, qMax(20, m_screen.contentWidth() - 6));
+        QString row = (isError ? sgr(style::red) : sgr(style::dim)) + QStringLiteral("  ⎿ ") + first;
+        if (lines.size() > 1)
+            row += sgr(style::dim) + QStringLiteral("  (+%1 lines)").arg(lines.size() - 1);
+        if (d.value(QStringLiteral("truncated")).toBool())
+            row += sgr(style::dim) + QStringLiteral(" (truncated)");
+        printRows({row});
+    }
+
+    // -------------------------------------------------------------- output
+
+    void printRows(const QStringList &rows)
+    {
+        m_screen.print(rows);
+    }
+
+    // Rows that may be wider than the terminal: wrapped as plain text with
+    // a hanging indent (their styling is dropped).
+    void printWrappedRows(const QStringList &rows)
+    {
+        static const QRegularExpression sgrRe(QStringLiteral("\x1b\\[[0-9;]*m"));
+        QStringList out;
+        for (const QString &r : rows) {
+            if (displayWidth(r) <= m_screen.contentWidth()) {
+                out << r;
+                continue;
+            }
+            QString plain = r;
+            plain.remove(sgrRe);
+            const QStringList wrapped = wrapLine(plain, m_screen.contentWidth() - 4);
+            for (qsizetype i = 0; i < wrapped.size(); ++i)
+                out << (i == 0 ? wrapped.at(i) : QStringLiteral("    ") + wrapped.at(i));
+        }
+        m_screen.print(out);
+    }
+
+    void printText(const QString &text)
+    {
+        m_screen.printText(text);
+    }
+
+    void printUserPrompt(const QString &prompt, bool queued)
+    {
+        flushPartial();
+        m_screen.printText(prompt, style::bold, sgr(style::cyan) + QStringLiteral("› "), QStringLiteral("  "));
+        if (queued)
+            printRows({sgr(style::dim) + QStringLiteral("  (queued: sent when the current turn ends)")});
+    }
+
+    void note(const QString &text)
+    {
+        m_screen.printText(text, style::dim);
+    }
+
+    void error(const QString &text)
+    {
+        m_screen.printText(Redactor::redact(text), style::red, QStringLiteral("✗ "), QStringLiteral("  "));
+    }
+
+    void appendStream(const QString &text)
+    {
+        m_partial += text;
+        const qsizetype nl = m_partial.lastIndexOf(QLatin1Char('\n'));
+        if (nl >= 0) {
+            m_screen.printText(m_partial.left(nl));
+            m_partial.remove(0, nl + 1);
+        }
+    }
+
+    void flushPartial()
+    {
+        if (!m_partial.isEmpty()) {
+            m_screen.printText(m_partial);
+            m_partial.clear();
+        }
+    }
+
+    QString currentModel() const
+    {
+        QString m = m_session ? m_session->model() : QString();
+        if (m.isEmpty())
+            m = m_chosenModel.isEmpty() ? m_req.model : m_chosenModel;
+        return m.isEmpty() ? QStringLiteral("default model") : m;
+    }
+
+    void printHeader()
+    {
+        QStringList rows;
+        rows << sgr(style::bold) + QStringLiteral("Licode ") + QStringLiteral(LICODE_VERSION) + sgr(style::reset)
+                    + sgr(style::dim) + QStringLiteral(" · Claude Code ") + m_launch.version + QStringLiteral(" · ")
+                    + sanitizeForTerminal(tildePath(m_launch.project.launchDir));
+        rows << sgr(style::dim)
+                    + QStringLiteral("Restricted launch: the project's Claude configuration stays inactive. /help lists commands.");
+        printRows(rows);
+    }
+
+    void printSources()
+    {
+        QStringList rows;
+        rows << sgr(style::yellow) + sgr(style::bold) + QStringLiteral("This folder has configuration Claude Code would load:")
+                    + sgr(style::reset);
+        for (const ProjectSource &s : m_launch.sources)
+            rows << QStringLiteral("  ") + sanitizeForTerminal(s.path) + sgr(style::dim) + QStringLiteral("  ") + s.kind
+                        + (s.executable ? QStringLiteral(" (can run commands or change routing)") : QString());
+        rows << sgr(style::dim)
+                    + QStringLiteral("Open restricted keeps all of it inactive. Trust project is not available yet: it waits "
+                                     "for a check of how project instructions can be loaded without their executable entries.");
+        printWrappedRows(rows);
+    }
+
+    // ---------------------------------------------------------- live area
+
+    QString stateText() const
+    {
+        if (m_trustPrompt)
+            return QStringLiteral("not started");
+        if (!m_session)
+            return m_state;
+        switch (m_session->state()) {
+        case ClaudeSession::State::NotStarted:
+        case ClaudeSession::State::Starting: return QStringLiteral("starting…");
+        case ClaudeSession::State::Idle: return m_queue.isEmpty() ? QStringLiteral("ready") : QStringLiteral("sending…");
+        case ClaudeSession::State::Busy:
+            return m_approvals.isEmpty() ? QStringLiteral("working · Ctrl+C interrupts") : QStringLiteral("waiting for you");
+        case ClaudeSession::State::Interrupting: return QStringLiteral("interrupting…");
+        case ClaudeSession::State::Ended: return QStringLiteral("stopped · /clear restarts");
+        }
+        return {};
+    }
+
+    void render()
+    {
+        if (m_quitting)
+            return;
+        const int width = m_screen.contentWidth();
+        Screen::Live live;
+
+        if (!m_partial.isEmpty()) {
+            for (const QString &r : wrapLine(sanitizeForTerminal(m_partial), width))
+                live.rows << r;
+        }
+
+        if (m_trustPrompt) {
+            live.rows << sgr(style::bold) + elide(QStringLiteral("Enter: open restricted · q: cancel"), width);
+            live.cursorRow = int(live.rows.size()) - 1;
+            live.cursorColumn = qMin(width, displayWidth(live.rows.constLast()));
+        } else {
+            if (!m_approvals.isEmpty()) {
+                const ClaudeApproval &a = m_approvals.constFirst();
+                QStringList parts;
+                for (const Choice &c : choicesFor(a))
+                    parts << QStringLiteral("%1 %2").arg(c.key).arg(c.label);
+                const QString head = a.tool == QLatin1String("ExitPlanMode")
+                    ? QStringLiteral("Start implementing this plan?")
+                    : QStringLiteral("Allow %1 %2?").arg(sanitizeForTerminal(a.tool), toolSummary(a.tool, a.input));
+                live.rows << sgr(style::yellow) + sgr(style::bold) + elide(head, width);
+                QString choices;
+                for (const QString &p : parts) {
+                    const QString piece = (choices.isEmpty() ? QString() : QStringLiteral(" · ")) + p;
+                    if (displayWidth(QString(choices + piece)) > width) {
+                        live.rows << sgr(style::yellow) + choices;
+                        choices = p;
+                    } else {
+                        choices += piece;
+                    }
+                }
+                live.rows << sgr(style::yellow) + choices;
+            }
+            const bool waiting = !m_approvals.isEmpty();
+            const LineEditor::Layout layout = m_editor.layout(QStringLiteral("› "), QStringLiteral("  "), width);
+            const int top = int(live.rows.size());
+            for (int i = 0; i < layout.rows.size(); ++i) {
+                QString row = layout.rows.at(i);
+                if (i == 0) // colour the prompt marker and any leading slash command
+                    row = (waiting ? sgr(style::dim) : sgr(style::cyan) + sgr(style::bold)) + row.left(2) + sgr(style::reset)
+                        + m_completer.styleInputRow(row.mid(2));
+                live.rows << row;
+            }
+            live.cursorRow = top + layout.cursorRow;
+            live.cursorColumn = layout.cursorColumn;
+            if (m_completer.isOpen()) {
+                const int maxMenuRows = qBound(3, termio::rows() / 3, 8);
+                live.rows += m_completer.render(width, maxMenuRows);
+            }
+        }
+
+        // The pinned status line: project, runtime, model (and effort if set), mode, state.
+        const QString project = QDir(m_launch.project.launchDir).dirName();
+        const QString modelLabel = m_effort
+            ? QStringLiteral("%1 (%2)").arg(currentModel(), reasoningEffortName(*m_effort))
+            : currentModel();
+        QString status = QStringLiteral(" %1 · claude %2 · %3 · %4 · %5 ")
+                             .arg(project.isEmpty() ? QStringLiteral("/") : project, m_launch.version, modelLabel,
+                                  modeTitle(m_mode), stateText());
+        status = elide(sanitizeForTerminal(status), width);
+        live.rows << sgr(style::inverse) + status + QString(qMax(0, width - displayWidth(status)), QLatin1Char(' '));
+        m_screen.setLive(live);
+    }
+
+    Request m_req;
+    ClaudeLaunch m_launch;
+    Screen m_screen;
+    LineEditor m_editor;
+    CommandCompleter m_completer;
+    InputDecoder m_decoder;
+    QTimer m_escTimer;
+    QEventLoop m_loop;
+    std::unique_ptr<ClaudeSession> m_session;
+    WorkspaceSnapshot m_baseline;
+    DiffLimits m_limits;
+    QString m_root;
+    PermissionMode m_mode = PermissionMode::Manual;
+    std::optional<ReasoningEffort> m_effort;
+    QString m_chosenModel;
+    QList<ClaudeApproval> m_approvals;
+    QStringList m_queue;
+    QHash<QString, QString> m_toolNames;
+    QList<std::pair<QString, QString>> m_lastSessionFiles;
+    QList<std::pair<QString, QString>> m_lastTreeFiles;
+    QString m_partial;
+    QString m_state;
+    QString m_finalMessage;
+    QElapsedTimer m_lastCtrlC;
+    bool m_trustPrompt = false;
+    bool m_quitting = false;
+    bool m_everReady = false;
+    bool m_initialSent = false;
+    int m_exitCode = ExitSuccess;
+};
+
+} // namespace
+
+int runInteractive(const Request &req)
+{
+    if (!::isatty(STDIN_FILENO) || !::isatty(STDOUT_FILENO)) {
+        diagnostic(QStringLiteral("interactive use needs a terminal; use -p \"PROMPT\" for unattended runs"));
+        return ExitInvalidArguments;
+    }
+    ClaudeLaunch launch = prepareClaudeLaunch(req.directory, req.mode, true);
+    if (!launch.ok()) {
+        diagnostic(launch.message);
+        return launch.code;
+    }
+    InteractiveApp app(req, std::move(launch));
+    return app.run();
+}
+
+} // namespace licode::cli
