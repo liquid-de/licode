@@ -119,33 +119,67 @@ QJsonValue Redactor::redact(const QJsonValue &value)
 
 QString StreamRedactor::push(const QString &chunk)
 {
-    static constexpr qsizetype kMaxHold = 64 * 1024;
+    static const QRegularExpression keyEnd(QStringLiteral("-----END [A-Z0-9 ]*PRIVATE KEY-----"));
     m_pending += chunk;
-    qsizetype cut = m_pending.lastIndexOf(QLatin1Char('\n'));
-    if (cut < 0) {
-        if (m_pending.size() < kMaxHold)
-            return {};
-        cut = m_pending.size() - 1;
+    QString out;
+
+    for (;;) {
+        // Withholding the rest of a span that could not be redacted safely.
+        if (m_withhold == Withhold::ToNewline) {
+            const qsizetype nl = m_pending.indexOf(QLatin1Char('\n'));
+            if (nl < 0) {
+                m_pending.clear();
+                return out;
+            }
+            m_pending.remove(0, nl);
+            m_withhold = Withhold::None;
+        } else if (m_withhold == Withhold::ToKeyEnd) {
+            const auto m = keyEnd.match(m_pending);
+            if (!m.hasMatch()) {
+                // Keep only enough to recognise an END line split across chunks.
+                m_pending = m_pending.right(64);
+                return out;
+            }
+            m_pending.remove(0, m.capturedEnd());
+            m_withhold = Withhold::None;
+        }
+
+        qsizetype cut = m_pending.lastIndexOf(QLatin1Char('\n'));
+        // An unterminated private key block is held back whole.
+        const qsizetype begin = m_pending.lastIndexOf(QLatin1String("-----BEGIN "));
+        const bool openKey = begin >= 0 && m_pending.indexOf(QLatin1String("PRIVATE KEY-----"), begin) >= 0
+            && m_pending.indexOf(QLatin1String("-----END "), begin) < 0;
+        if (openKey)
+            cut = begin > 0 ? m_pending.lastIndexOf(QLatin1Char('\n'), begin - 1) : -1;
+
+        if (m_pending.size() - (cut + 1) < kMaxHold) {
+            if (cut >= 0) {
+                out += Redactor::redact(m_pending.left(cut + 1));
+                m_pending.remove(0, cut + 1);
+            }
+            return out;
+        }
+
+        // The held span outgrew the buffer. Releasing it in pieces could
+        // split a secret, so release what came before it, mask it and
+        // withhold the rest of it as it arrives.
+        if (openKey) {
+            out += Redactor::redact(m_pending.left(begin)) + Redactor::kMask;
+            m_pending.remove(0, begin);
+            m_withhold = Withhold::ToKeyEnd;
+        } else {
+            out += Redactor::redact(m_pending.left(cut + 1)) + Redactor::kMask;
+            m_pending.clear();
+            m_withhold = Withhold::ToNewline;
+        }
     }
-    // Hold back an unterminated private key block.
-    const qsizetype begin = m_pending.lastIndexOf(QLatin1String("-----BEGIN "), cut);
-    if (begin >= 0 && m_pending.indexOf(QLatin1String("PRIVATE KEY-----"), begin) >= 0
-        && m_pending.indexOf(QLatin1String("-----END "), begin) < 0 && m_pending.size() < kMaxHold) {
-        if (begin == 0)
-            return {};
-        cut = m_pending.lastIndexOf(QLatin1Char('\n'), begin - 1);
-        if (cut < 0)
-            return {};
-    }
-    const QString ready = m_pending.left(cut + 1);
-    m_pending.remove(0, cut + 1);
-    return Redactor::redact(ready);
 }
 
 QString StreamRedactor::finish()
 {
-    const QString rest = Redactor::redact(m_pending);
+    const QString rest = m_withhold == Withhold::None ? Redactor::redact(m_pending) : QString();
     m_pending.clear();
+    m_withhold = Withhold::None;
     return rest;
 }
 

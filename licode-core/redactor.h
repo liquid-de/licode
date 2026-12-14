@@ -28,15 +28,21 @@ public:
 
 // Redacts text that arrives in chunks, so a secret split across chunks is
 // still caught. Text is released a line at a time; an unterminated private
-// key block is held until it ends. Call finish() at the end of the stream.
+// key block is held until it ends. A line or key block longer than kMaxHold
+// cannot be checked whole, so it is replaced by [REDACTED] and the rest of
+// it is withheld, never released in pieces. Call finish() at the end.
 class StreamRedactor
 {
 public:
+    static constexpr qsizetype kMaxHold = 64 * 1024;
+
     QString push(const QString &chunk);
     QString finish();
 
 private:
+    enum class Withhold { None, ToNewline, ToKeyEnd };
     QString m_pending;
+    Withhold m_withhold = Withhold::None;
 };
 
 } // namespace licode

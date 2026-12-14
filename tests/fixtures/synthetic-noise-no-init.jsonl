@@ -1,0 +1,5 @@
+{"fixture": "synthetic-noise-no-init", "runtime": "claude", "version": "2.1.346", "synthetic": true, "note": "output but no initialize response"}
+{"seq": 1, "dir": "in", "msg": {"type": "control_request", "request_id": "init-1", "request": {"subtype": "initialize"}}}
+{"seq": 2, "dir": "out", "msg": {"type": "system", "subtype": "init", "session_id": "00000000-0000-4000-8000-000000000001", "model": "claude-haiku-5-5", "permissionMode": "default", "claude_code_version": "2.1.346", "cwd": "$PROJECT", "tools": ["Read", "Edit", "Bash"]}}
+{"seq": 3, "dir": "out", "msg": {"type": "control_response", "response": {"subtype": "error", "request_id": "other-id", "error": "unrelated"}}}
+{"exit": 0}

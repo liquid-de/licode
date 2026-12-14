@@ -15,6 +15,7 @@ import json
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
+REPO = HERE.parents[1]
 SESSION = "00000000-0000-4000-8000-000000000001"
 
 
@@ -89,4 +90,44 @@ write("synthetic-secrets", "fake secrets in every place Licode prints", handshak
     ("in", {"type": "control_response"}),
     ("out", result(result="Done. The key was sk-ant-api03-SYNTHETICSECRET000000000000 and token=ghp_SYNTHETICabcdefghijklmnop1234",
                    permission_denials=[{"tool_name": "Bash", "tool_use_id": "toolu_s2", "tool_input": bash_input}])),
+], 0)
+
+# Claude reports its own denial (recorded with --permission-prompts none),
+# replayed behind the initialize handshake Licode now requires.
+recorded = REPO / "protocol/claude/2.1.346/e05-unattended-manual.jsonl"
+body = []
+for line in recorded.read_text().splitlines()[1:]:
+    rec = json.loads(line)
+    if rec.get("dir") == "out":
+        body.append(("out", rec["msg"]))
+write("synthetic-claude-denial", "e05-unattended-manual output behind the initialize handshake", handshake() + body, 0)
+
+# Claude rejects initialize.
+write("synthetic-init-error", "initialize answered with an error", [
+    ("in", {"type": "control_request", "request_id": "init-1", "request": {"subtype": "initialize"}}),
+    ("out", {"type": "control_response", "response": {"subtype": "error", "request_id": "init-1",
+                                                      "error": "initialize failed (synthetic)"}}),
+    ("in", {"type": "user"}),
+], 1)
+
+# A result before the initialize response and before any prompt.
+write("synthetic-result-before-prompt", "a result before the handshake completes", [
+    ("in", {"type": "control_request", "request_id": "init-1", "request": {"subtype": "initialize"}}),
+    ("out", init()),
+    ("out", result(result="unexpected")),
+], 0)
+
+# Output before the initialize response that must not release the prompt;
+# the response never comes.
+write("synthetic-noise-no-init", "output but no initialize response", [
+    ("in", {"type": "control_request", "request_id": "init-1", "request": {"subtype": "initialize"}}),
+    ("out", init()),
+    ("out", {"type": "control_response", "response": {"subtype": "error", "request_id": "other-id",
+                                                      "error": "unrelated"}}),
+], 0)
+
+# A result without the fields every recorded result has.
+write("synthetic-malformed-result", "a result with no subtype, is_error or permission_denials", handshake() + [
+    ("out", init()),
+    ("out", {"type": "result", "result": "looks fine"}),
 ], 0)

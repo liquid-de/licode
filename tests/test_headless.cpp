@@ -109,6 +109,8 @@ private Q_SLOTS:
         };
         QCOMPARE(valueOf("--setting-sources"), QStringLiteral("user"));
         QVERIFY(argv.contains(QStringLiteral("--no-session-persistence")));
+        QVERIFY(argv.contains(QStringLiteral("--strict-mcp-config")));
+        QVERIFY(!argv.contains(QStringLiteral("--include-partial-messages"))); // json output: no deltas needed
         QCOMPARE(valueOf("--permission-mode"), QStringLiteral("manual"));
         QCOMPARE(valueOf("--permission-prompts"), QStringLiteral("host"));
         QCOMPARE(valueOf("--permission-prompt-tool"), QStringLiteral("stdio"));
@@ -155,7 +157,7 @@ private Q_SLOTS:
         // Recorded with --permission-prompts none: Claude denies and reports it.
         Sandbox sb;
         sb.setClaudePath(fakeClaude());
-        const Run r = runLicode(json("x"), withFixture(sb, recorded("e05-unattended-manual.jsonl")), sb.project);
+        const Run r = runLicode(json("x"), withFixture(sb, synthetic("synthetic-claude-denial.jsonl")), sb.project);
         QCOMPARE(r.exitCode, 0);
         const QJsonArray denials = r.json().value(QStringLiteral("denials")).toArray();
         QCOMPARE(denials.size(), 1);
@@ -195,12 +197,120 @@ private Q_SLOTS:
                 lastSeq = l.value(QStringLiteral("seq")).toInteger();
             }
         }
+        QVERIFY(runArgv(sb).contains(QStringLiteral("--include-partial-messages")));
         for (const char *t : {"session_started", "tool_call", "tool_result", "approval_requested", "approval_denied",
                               "usage", "turn_completed", "runtime_exited"})
             QVERIFY2(types.contains(QLatin1StringView(t)), t);
         QVERIFY(!types.contains(QStringLiteral("raw")));
         // Every stdout line is JSON.
         QCOMPARE(qsizetype(r.out.count('\n')), lines.size());
+    }
+
+    // Probes and the run get the allowlisted environment, nothing from the
+    // launching shell that could change provider, credentials or behavior.
+    void environmentIsFiltered()
+    {
+        Sandbox sb;
+        sb.setClaudePath(fakeClaude());
+        QProcessEnvironment env = withFixture(sb, recorded("e05-manual-deny.jsonl"));
+        env.insert(QStringLiteral("ANTHROPIC_API_KEY"), QStringLiteral("sk-ant-api03-SYNTHETICENVKEY0000"));
+        env.insert(QStringLiteral("ANTHROPIC_BASE_URL"), QStringLiteral("http://127.0.0.1:9"));
+        env.insert(QStringLiteral("CLAUDE_CODE_USE_BEDROCK"), QStringLiteral("1"));
+        env.insert(QStringLiteral("NODE_OPTIONS"), QStringLiteral("--require ./evil.js"));
+        env.insert(QStringLiteral("HTTPS_PROXY"), QStringLiteral("http://127.0.0.1:9"));
+        const QString projectBin = sb.project + QStringLiteral("/bin");
+        QDir().mkpath(projectBin);
+        env.insert(QStringLiteral("PATH"), projectBin + QStringLiteral(":/usr/bin"));
+        const Run r = runLicode(json("x"), env, sb.project);
+        QCOMPARE(r.exitCode, 0);
+        int launches = 0;
+        for (const QJsonObject &l : sb.fakeLog()) {
+            if (!l.contains(QStringLiteral("env")))
+                continue;
+            ++launches; // --version probe and the run
+            const QJsonObject e = l.value(QStringLiteral("env")).toObject();
+            for (const QString &k : e.keys()) {
+                QVERIFY2(!k.startsWith(QLatin1String("ANTHROPIC")) && !k.startsWith(QLatin1String("CLAUDE"))
+                             && !k.startsWith(QLatin1String("NODE_")) && !k.startsWith(QLatin1String("FAKE_"))
+                             && k != QLatin1String("HTTPS_PROXY"),
+                         qPrintable(k));
+            }
+            QCOMPARE(e.value(QStringLiteral("PATH")).toString(), QStringLiteral("/usr/bin"));
+            QCOMPARE(e.value(QStringLiteral("HOME")).toString(), sb.home);
+        }
+        QCOMPARE(launches, 2);
+    }
+
+    void doctorNamesDroppedVariables()
+    {
+        Sandbox sb;
+        sb.setClaudePath(fakeClaude());
+        QProcessEnvironment env = sb.env();
+        env.insert(QStringLiteral("ANTHROPIC_API_KEY"), QStringLiteral("sk-ant-api03-SYNTHETICENVKEY0000"));
+        const Run r = runLicode({QStringLiteral("doctor"), QStringLiteral("--json")}, env, sb.project);
+        QCOMPARE(r.exitCode, 0);
+        QVERIFY(r.out.contains("not passed to Claude Code: ANTHROPIC_API_KEY"));
+        QVERIFY(!r.out.contains("SYNTHETICENVKEY"));
+        for (const QJsonObject &l : sb.fakeLog())
+            QVERIFY(!l.value(QStringLiteral("env")).toObject().contains(QStringLiteral("ANTHROPIC_API_KEY")));
+    }
+
+    void initializeRejected()
+    {
+        Sandbox sb;
+        sb.setClaudePath(fakeClaude());
+        const Run r = runLicode(json("x"), withFixture(sb, synthetic("synthetic-init-error.jsonl")), sb.project);
+        QCOMPARE(r.exitCode, 5);
+        QVERIFY(r.json().value(QStringLiteral("error")).toObject().value(QStringLiteral("message")).toString().contains(
+            QStringLiteral("rejected the startup handshake")));
+        for (const QJsonObject &m : sentToClaude(sb))
+            QVERIFY(m.value(QStringLiteral("type")).toString() != QLatin1String("user")); // the prompt never left
+    }
+
+    void resultBeforePrompt()
+    {
+        Sandbox sb;
+        sb.setClaudePath(fakeClaude());
+        const Run r = runLicode(json("x"), withFixture(sb, synthetic("synthetic-result-before-prompt.jsonl")), sb.project);
+        QCOMPARE(r.exitCode, 5);
+        QVERIFY(!r.json().value(QStringLiteral("denials_complete")).toBool());
+    }
+
+    void malformedResult()
+    {
+        Sandbox sb;
+        sb.setClaudePath(fakeClaude());
+        const Run r = runLicode(json("x"), withFixture(sb, synthetic("synthetic-malformed-result.jsonl")), sb.project);
+        QCOMPARE(r.exitCode, 1);
+        QCOMPARE(r.json().value(QStringLiteral("error")).toObject().value(QStringLiteral("kind")).toString(),
+                 QStringLiteral("invalid_result"));
+        QVERIFY(!r.json().value(QStringLiteral("denials_complete")).toBool());
+    }
+
+    // Output before the initialize response (an init message, an unrelated
+    // control response) does not release the prompt or stop the deadline.
+    void noiseIsNotReadiness()
+    {
+        QTemporaryDir tmp;
+        ClaudeRunOptions o;
+        o.executable = fakeClaude();
+        o.workingDirectory = tmp.path();
+        o.prompt = QStringLiteral("x");
+        o.handshakeTimeoutMs = 500;
+        o.environment = QProcessEnvironment::systemEnvironment();
+        o.environment.insert(QStringLiteral("FAKE_CLAUDE_FIXTURE"), synthetic("synthetic-noise-no-init.jsonl"));
+        o.environment.insert(QStringLiteral("FAKE_CLAUDE_LOG"), tmp.filePath(QStringLiteral("log")));
+        ClaudeHeadlessRun run(o);
+        QEventLoop loop;
+        connect(&run, &ClaudeHeadlessRun::finished, &loop, &QEventLoop::quit);
+        run.start();
+        QTimer::singleShot(10000, &loop, &QEventLoop::quit);
+        loop.exec();
+        QVERIFY(run.isFinished());
+        QCOMPARE(int(run.outcome().code), 5);
+        QFile log(tmp.filePath(QStringLiteral("log")));
+        QVERIFY(log.open(QIODevice::ReadOnly));
+        QVERIFY(!log.readAll().contains("\\\"type\\\":\\\"user\\\""));
     }
 
     void authFailure()

@@ -7,6 +7,7 @@
 #include "events.h"
 #include "permissionmode.h"
 #include "redactor.h"
+#include "runtimeenvironment.h"
 #include "claude/claudetranslator.h"
 
 #include <QJsonArray>
@@ -27,7 +28,10 @@ struct ClaudeRunOptions {
     int handshakeTimeoutMs = 30000;
     int interruptGraceMs = 10000;  // wait for the interrupted turn's result
     int exitGraceMs = 5000;        // wait for exit after the result
-    QProcessEnvironment environment = QProcessEnvironment::systemEnvironment();
+    bool includePartialMessages = false; // text deltas (stream-json output)
+    // Use runtimeEnvironment() with the project's roots; never the raw
+    // environment of the launching shell.
+    QProcessEnvironment environment = defaultRuntimeEnvironment();
 };
 
 // One headless Claude Code turn (`licode -p`).
@@ -60,7 +64,8 @@ public:
     // Structured result details, all redacted.
     QString resultText() const;
     QJsonArray denials() const { return m_denials; }
-    bool denialsComplete() const { return m_result.has_value(); }
+    // True only when a well-formed result listed Claude's denials.
+    bool denialsComplete() const { return m_result.has_value() && isValidClaudeResult(*m_result); }
     bool planDelivered() const;
     QJsonObject usage() const;         // {"tokens":{...},"cost_usd":..,"cost_source":..}
     QJsonObject runtimeInfo() const;   // runtime, version, session id, model, reported mode
@@ -77,6 +82,7 @@ private:
     void onProcessFinished(int exitCode, QProcess::ExitStatus status);
     void onProcessError(QProcess::ProcessError error);
     void handleLine(const QByteArray &line);
+    void failHandshake(const QString &detail);
     void record(EventType type, QJsonObject data);
     void send(const QJsonObject &message);
     void sendUserMessage();
@@ -96,7 +102,8 @@ private:
     QTimer m_graceTimer;
     QTimer m_killTimer;
 
-    bool m_sawMessage = false;
+    bool m_initialized = false;   // Claude accepted licode-init
+    bool m_handshakeFailed = false;
     bool m_userSent = false;
     bool m_inputClosed = false;
     bool m_interruptRequested = false;

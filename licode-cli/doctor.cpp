@@ -12,6 +12,7 @@
 #include "output.h"
 #include "privatefiles.h"
 #include "project.h"
+#include "runtimeenvironment.h"
 
 #include <QDir>
 #include <QFileInfo>
@@ -68,6 +69,17 @@ int runDoctor(const Request &req)
     const DiscoveryResult found = discoverExecutable(DiscoveryOptions::defaults(
         QStringLiteral("claude"), project.roots(), cfg.claudeOverrideSet && !providersBroken, cfg.claudePathOverride));
 
+    // The same environment `licode -p` gives Claude Code.
+    const RuntimeEnvironment env = runtimeEnvironment(QProcessEnvironment::systemEnvironment(), project.roots());
+    if (!env.droppedRuntimeVariables.isEmpty()) {
+        const QStringList &names = env.droppedRuntimeVariables;
+        QString list = names.mid(0, 6).join(QStringLiteral(", "));
+        if (names.size() > 6)
+            list += QStringLiteral(" and %1 more").arg(names.size() - 6);
+        add("info", "claude", QStringLiteral("not passed to Claude Code: %1 (Licode starts runtimes with a clean "
+                                             "environment; sign in with Claude Code itself)").arg(list));
+    }
+
     QJsonObject claude;
     QJsonArray considered;
     for (const DiscoveryCandidate &c : found.considered) {
@@ -94,7 +106,7 @@ int runDoctor(const Request &req)
         claude.insert(QStringLiteral("resolved_path"), found.resolvedPath);
         claude.insert(QStringLiteral("source"), found.source);
 
-        const ClaudeVersionProbe ver = probeClaudeVersion(found.path);
+        const ClaudeVersionProbe ver = probeClaudeVersion(found.path, 15000, env.environment);
         bool tested = false;
         if (!ver.version) {
             add("error", "claude", QStringLiteral("version unknown: %1").arg(ver.error));
@@ -112,7 +124,7 @@ int runDoctor(const Request &req)
                              claudeTestedVersions().join(QStringLiteral(", "))));
         }
 
-        const ClaudeAuthProbe auth = probeClaudeAuth(found.path);
+        const ClaudeAuthProbe auth = probeClaudeAuth(found.path, 15000, env.environment);
         QJsonObject authJson;
         if (auth.loggedIn.has_value()) {
             authJson.insert(QStringLiteral("logged_in"), *auth.loggedIn);

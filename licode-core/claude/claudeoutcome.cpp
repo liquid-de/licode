@@ -9,6 +9,20 @@
 
 namespace licode {
 
+bool isValidClaudeResult(const QJsonObject &r, QString *problem)
+{
+    QString why;
+    if (!r.value(QStringLiteral("subtype")).isString())
+        why = QStringLiteral("no subtype");
+    else if (!r.value(QStringLiteral("is_error")).isBool())
+        why = QStringLiteral("no boolean is_error");
+    else if (!r.value(QStringLiteral("permission_denials")).isArray())
+        why = QStringLiteral("no permission_denials list");
+    if (problem)
+        *problem = why;
+    return why.isEmpty();
+}
+
 ClaudeOutcome classifyClaudeOutcome(const ClaudeOutcomeInput &in)
 {
     ClaudeOutcome out;
@@ -26,6 +40,9 @@ ClaudeOutcome classifyClaudeOutcome(const ClaudeOutcomeInput &in)
     if (in.handshakeTimedOut)
         return fail(ExitBackendUnavailable, QStringLiteral("backend_unavailable"),
                     QStringLiteral("Claude Code did not answer the startup handshake in time"));
+    if (in.handshakeFailed)
+        return fail(ExitBackendUnavailable, QStringLiteral("backend_unavailable"),
+                    in.detail.isEmpty() ? QStringLiteral("Claude Code failed the startup handshake") : in.detail);
     if (in.modeNotPreserved)
         return fail(ExitModeUnsupported, QStringLiteral("mode_not_preserved"), in.detail);
 
@@ -42,6 +59,18 @@ ClaudeOutcome classifyClaudeOutcome(const ClaudeOutcomeInput &in)
     }
 
     const QJsonObject &r = *in.result;
+    QString problem;
+    if (!isValidClaudeResult(r, &problem)) {
+        if (in.interruptRequested) {
+            out.code = ExitInterrupted;
+            out.status = QStringLiteral("interrupted");
+            out.errorKind = QStringLiteral("interrupted");
+            out.errorMessage = QStringLiteral("Interrupted; Claude Code's result was malformed");
+            return out;
+        }
+        return fail(ExitFailure, QStringLiteral("invalid_result"),
+                    QStringLiteral("Claude Code sent a malformed result (%1)").arg(problem));
+    }
     if (!r.value(QStringLiteral("is_error")).toBool()) {
         out.code = ExitSuccess;
         out.status = QStringLiteral("success");

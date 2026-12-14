@@ -1,0 +1,5 @@
+{"fixture": "synthetic-init-error", "runtime": "claude", "version": "2.1.346", "synthetic": true, "note": "initialize answered with an error"}
+{"seq": 1, "dir": "in", "msg": {"type": "control_request", "request_id": "init-1", "request": {"subtype": "initialize"}}}
+{"seq": 2, "dir": "out", "msg": {"type": "control_response", "response": {"subtype": "error", "request_id": "init-1", "error": "initialize failed (synthetic)"}}}
+{"seq": 3, "dir": "in", "msg": {"type": "user"}}
+{"exit": 1}

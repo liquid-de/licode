@@ -131,7 +131,21 @@ inside the project (including through symlinks).
 Session content stays in memory: a headless run writes no files of its own,
 and Claude is started with `--no-session-persistence`.
 
+### Environment
+
+Claude Code gets a clean environment, for `licode -p` and for the checks
+`licode doctor` runs: `HOME`, `USER`, `LOGNAME`, `SHELL`, `TERM`, `TZ`,
+`LANG`, `LANGUAGE`, `LC_*`, the `XDG_*` folders, `DBUS_SESSION_BUS_ADDRESS`
+and `PATH` without empty, relative or project entries. Nothing else from your
+shell is passed on: no `ANTHROPIC_*`, `CLAUDE_*`, cloud-provider, proxy or
+`NODE_*` variables, so a project's shell setup (direnv, for example) cannot
+redirect or reconfigure Claude. Sign in with Claude Code itself (`claude auth
+login`); `licode doctor` lists the names of variables it did not pass on.
+
 ## Limitations in 0.1a
+
+- Signing in through environment variables (`ANTHROPIC_API_KEY`, Bedrock,
+  Vertex) and proxy variables are not supported yet: they are not passed on.
 
 - Only Claude Code 2.1.346 is supported.
 - `auto` and `bypass` modes are refused, and project trust is unavailable.

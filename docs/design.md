@@ -18,7 +18,7 @@ Codex behavior was observed against a local mock model, so it covers protocol an
 
 | Area | Decision | Basis |
 |---|---|---|
-| Claude transport | `claude -p --input-format stream-json --output-format stream-json --verbose`, send `initialize` first, with `--permission-prompts host --permission-prompt-tool stdio`. Headless runs (0.1a) use the same host prompts and deny each `can_use_tool` request at once, so the denial is Licode's own and is recorded with its full input; `--permission-prompts none` stays an option. Always pass `--permission-mode`; `--model` when the user gives one. | Verified (E05; 0.1a live) |
+| Claude transport | `claude -p --input-format stream-json --output-format stream-json --verbose`, send `initialize` first, with `--permission-prompts host --permission-prompt-tool stdio`. Headless runs (0.1a) use the same host prompts and deny each `can_use_tool` request at once, so the denial is Licode's own and is recorded with its full input; `--permission-prompts none` stays an option. Always pass `--permission-mode` and `--strict-mcp-config` (part of every recorded restricted launch); `--model` when the user gives one; `--include-partial-messages` when text deltas are wanted (stream-json). Send the prompt only after the `initialize` response with `subtype: "success"`; an error response, or a `result` before the prompt, fails the handshake (exit `5`). | Verified (E05; 0.1a live) |
 | Open restricted (Claude) | `--setting-sources user`, plus `--strict-mcp-config` when personal MCP servers should be off. | Verified (E04, E02) |
 | Trust project (Claude) | Controlled configuration: launch restricted and re-supply each approved entry through Licode's own `--settings` and `--mcp-config`. The project's own instructions reach Claude through Licode. Blocked until the instruction-delivery check passes; see [Trust](#trust-boundaries). | Proposed; partly verified (E02, E03) |
 | Credential safety (Claude) | Never launch with project settings active while a project `env` or `apiKeyHelper` entry is unapproved. Project config alone can redirect the user's credential. | Verified risk (E02) |
@@ -241,6 +241,10 @@ Delegation tool calls go through the parent's normal approval path: Claude `can_
 ## Open checks
 
 ### 0.1a implementation notes
+
+- **Runtime environment** (`licode-core/runtimeenvironment.h`): probes and runs get the allowlist the Phase 0 evidence was recorded with (`spikes/lib/licode_spike.py`), so the verified isolation applies to the production launch. The one deliberate difference is `PATH`: the user's entries are kept, without empty, relative or project entries, because the runtime's tools need them. No credential or provider variable is preserved, so environment-based sign-in (API key, Bedrock, Vertex) and proxies don't work yet. Before this policy, live runs from a Claude Code host inherited its `ANTHROPIC_BASE_URL` and `CLAUDE_*` variables.
+- **Results** must have `subtype` (string), `is_error` (boolean) and `permission_denials` (array), as every recorded result does; otherwise exit `1` (`invalid_result`) and denial reporting is incomplete.
+- **Text deltas** past the redactor's 64 KiB hold limit (one line, or an unterminated private key block) are replaced by `[REDACTED]` and the rest of the span is withheld, never released in pieces. The final text and result are redacted whole.
 
 - **Project roots** for discovery are the launch folder and its Git root, but never `$HOME` or `/`: otherwise running in the home folder would reject `~/.local/bin`.
 - **Ignored project sources** are listed from the launch folder (`CLAUDE.md`, `CLAUDE.local.md`, `AGENTS.md`, `.claude/settings*.json`, `.claude/{rules,skills,commands,agents}`, `.mcp.json`) and its ancestors below `$HOME`.

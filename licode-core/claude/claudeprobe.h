@@ -5,6 +5,8 @@
 
 #include "claude/claudeversion.h"
 
+#include "runtimeenvironment.h"
+
 #include <QProcessEnvironment>
 #include <QString>
 #include <optional>
@@ -32,8 +34,8 @@ struct ClaudeAuthProbe {
 };
 
 ClaudeVersionProbe probeClaudeVersion(const QString &executable, int timeoutMs = 15000,
-                                      const QProcessEnvironment &env = QProcessEnvironment::systemEnvironment());
+                                      const QProcessEnvironment &env = defaultRuntimeEnvironment());
 ClaudeAuthProbe probeClaudeAuth(const QString &executable, int timeoutMs = 15000,
-                                const QProcessEnvironment &env = QProcessEnvironment::systemEnvironment());
+                                const QProcessEnvironment &env = defaultRuntimeEnvironment());
 
 } // namespace licode

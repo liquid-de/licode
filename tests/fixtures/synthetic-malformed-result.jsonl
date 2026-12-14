@@ -1,0 +1,7 @@
+{"fixture": "synthetic-malformed-result", "runtime": "claude", "version": "2.1.346", "synthetic": true, "note": "a result with no subtype, is_error or permission_denials"}
+{"seq": 1, "dir": "in", "msg": {"type": "control_request", "request_id": "init-1", "request": {"subtype": "initialize"}}}
+{"seq": 2, "dir": "out", "msg": {"type": "control_response", "response": {"subtype": "success", "request_id": "init-1", "response": {}}}}
+{"seq": 3, "dir": "in", "msg": {"type": "user", "message": {"role": "user", "content": "prompt"}}}
+{"seq": 4, "dir": "out", "msg": {"type": "system", "subtype": "init", "session_id": "00000000-0000-4000-8000-000000000001", "model": "claude-haiku-5-5", "permissionMode": "default", "claude_code_version": "2.1.346", "cwd": "$PROJECT", "tools": ["Read", "Edit", "Bash"]}}
+{"seq": 5, "dir": "out", "msg": {"type": "result", "result": "looks fine"}}
+{"exit": 0}

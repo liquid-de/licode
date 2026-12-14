@@ -120,6 +120,17 @@ inline Run runLicode(const QStringList &args, const QProcessEnvironment &env, co
                      const QByteArray &waitFor = {}, std::function<void(QProcess &)> onStarted = {})
 {
     Run r;
+    // Licode strips FAKE_CLAUDE_* from the runtime's environment; hand them
+    // to the fake through $HOME/../fake-claude.json instead.
+    QJsonObject fakeConfig;
+    for (const QString &key : env.keys()) {
+        if (key.startsWith(QLatin1String("FAKE_CLAUDE_")))
+            fakeConfig.insert(key, env.value(key));
+    }
+    QFile cfg(env.value(QStringLiteral("HOME")) + QStringLiteral("/../fake-claude.json"));
+    if (cfg.open(QIODevice::WriteOnly | QIODevice::Truncate))
+        cfg.write(QJsonDocument(fakeConfig).toJson(QJsonDocument::Compact));
+    cfg.close();
     QProcess p;
     p.setProgram(licode());
     p.setArguments(args);

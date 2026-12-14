@@ -16,7 +16,8 @@ struct ClaudeOutcomeInput {
     std::optional<QJsonObject> result; // the runtime's `result` message
     bool interruptRequested = false;   // Licode sent an interrupt (Ctrl+C)
     bool startFailed = false;          // the process could not be started
-    bool handshakeTimedOut = false;    // no message before the handshake deadline
+    bool handshakeTimedOut = false;    // no initialize response before the deadline
+    bool handshakeFailed = false;      // initialize rejected, or the turn ended before it
     bool modeNotPreserved = false;     // the reported mode differs from the requested one
     QString detail;                    // adapter-side detail for the failure above
 };
@@ -39,5 +40,11 @@ struct ClaudeOutcome {
 // Adapter-side failures: start or handshake failure -> 5, mode not
 // preserved -> 6.
 ClaudeOutcome classifyClaudeOutcome(const ClaudeOutcomeInput &input);
+
+// A result message is usable only with the fields every recorded result has
+// (protocol/claude/2.1.346): `subtype` a string, `is_error` a boolean and
+// `permission_denials` an array. Anything else is a protocol failure (exit
+// 1, "invalid_result"), never a success.
+bool isValidClaudeResult(const QJsonObject &result, QString *problem = nullptr);
 
 } // namespace licode

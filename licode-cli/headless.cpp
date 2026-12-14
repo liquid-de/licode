@@ -11,6 +11,7 @@
 #include "exitcode.h"
 #include "output.h"
 #include "project.h"
+#include "runtimeenvironment.h"
 
 #include <QDir>
 #include <QEventLoop>
@@ -165,7 +166,8 @@ int runHeadless(const Request &req)
                       QStringLiteral("Claude Code was not found (run licode doctor for details)"));
 
     // 4. Version: only versions with recorded evidence may run.
-    const ClaudeVersionProbe ver = probeClaudeVersion(found.path);
+    const RuntimeEnvironment env = runtimeEnvironment(QProcessEnvironment::systemEnvironment(), project.roots());
+    const ClaudeVersionProbe ver = probeClaudeVersion(found.path, 15000, env.environment);
     if (!ver.version)
         return refuse(req, info, ExitBackendUnavailable, QStringLiteral("backend_unavailable"),
                       QStringLiteral("could not read the Claude Code version from %1: %2").arg(found.path, ver.error));
@@ -199,6 +201,8 @@ int runHeadless(const Request &req)
     opts.prompt = req.prompt;
     opts.mode = req.mode;
     opts.model = req.model;
+    opts.environment = env.environment;
+    opts.includePartialMessages = req.format == OutputFormat::StreamJson;
     ClaudeHeadlessRun run(opts);
 
     if (req.format == OutputFormat::StreamJson) {

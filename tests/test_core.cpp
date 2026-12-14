@@ -7,6 +7,7 @@
 #include "events.h"
 #include "permissionmode.h"
 #include "redactor.h"
+#include "runtimeenvironment.h"
 #include "testutil.h"
 
 #include <QJsonArray>
@@ -112,6 +113,73 @@ private Q_SLOTS:
         QVERIFY(out.contains(QStringLiteral("before")) && out.contains(QStringLiteral("after")));
     }
 
+    // At the hold limit nothing is released in pieces: the span is masked
+    // and the rest of it withheld.
+    void streamRedactorLongLine()
+    {
+        StreamRedactor s;
+        const qsizetype n = StreamRedactor::kMaxHold;
+        const QString line = QString(n - 10, QLatin1Char('a')) + QStringLiteral(" sk-ant-api03-SECRETSECRETSECRET tail");
+        QString out = s.push(QStringLiteral("first line\n"));
+        out += s.push(line.left(n + 2)); // splits the token at the limit
+        out += s.push(line.mid(n + 2));
+        out += s.push(QStringLiteral("\nnext line\n"));
+        out += s.finish();
+        QVERIFY(out.startsWith(QStringLiteral("first line\n")));
+        QVERIFY(out.contains(Redactor::kMask));
+        QVERIFY2(!out.contains(QStringLiteral("SECRET")) && !out.contains(QStringLiteral("sk-ant")), qPrintable(out.right(200)));
+        QVERIFY(out.endsWith(QStringLiteral("\nnext line\n")));
+    }
+
+    void streamRedactorLongPrivateKey()
+    {
+        StreamRedactor s;
+        QString out = s.push(QStringLiteral("before\n-----BEGIN PRIVATE KEY-----\n"));
+        for (int i = 0; i < 40; ++i)
+            out += s.push(QString(4000, QLatin1Char('Q')) + QLatin1Char('\n'));
+        out += s.push(QStringLiteral("-----END PRIV"));
+        out += s.push(QStringLiteral("ATE KEY-----\nafter\n"));
+        out += s.finish();
+        QVERIFY(!out.contains(QStringLiteral("QQQQ")));
+        QVERIFY(out.startsWith(QStringLiteral("before\n")));
+        QVERIFY(out.contains(Redactor::kMask));
+        QVERIFY2(out.endsWith(QStringLiteral("\nafter\n")), qPrintable(out.right(80)));
+    }
+
+    void runtimeEnvironmentPolicy()
+    {
+        QProcessEnvironment src;
+        src.insert(QStringLiteral("HOME"), QStringLiteral("/home/u"));
+        src.insert(QStringLiteral("LANG"), QStringLiteral("C.UTF-8"));
+        src.insert(QStringLiteral("LC_TIME"), QStringLiteral("C"));
+        src.insert(QStringLiteral("ANTHROPIC_API_KEY"), QStringLiteral("sk-ant-x"));
+        src.insert(QStringLiteral("ANTHROPIC_BASE_URL"), QStringLiteral("http://127.0.0.1:1"));
+        src.insert(QStringLiteral("CLAUDE_CODE_USE_BEDROCK"), QStringLiteral("1"));
+        src.insert(QStringLiteral("NODE_OPTIONS"), QStringLiteral("--require /p/x.js"));
+        src.insert(QStringLiteral("HTTPS_PROXY"), QStringLiteral("http://proxy"));
+        src.insert(QStringLiteral("EDITOR"), QStringLiteral("vi"));
+        src.insert(QStringLiteral("PATH"), QStringLiteral("/p/node_modules/.bin::bin:/usr/bin:/usr/bin:/opt/x/bin"));
+        const RuntimeEnvironment r = runtimeEnvironment(src, {QStringLiteral("/p")});
+        const QProcessEnvironment &e = r.environment;
+        QCOMPARE(e.value(QStringLiteral("HOME")), QStringLiteral("/home/u"));
+        QVERIFY(e.contains(QStringLiteral("LANG")) && e.contains(QStringLiteral("LC_TIME")));
+        QCOMPARE(e.value(QStringLiteral("TERM")), QStringLiteral("dumb"));
+        for (const char *k : {"ANTHROPIC_API_KEY", "ANTHROPIC_BASE_URL", "CLAUDE_CODE_USE_BEDROCK", "NODE_OPTIONS",
+                              "HTTPS_PROXY", "EDITOR"})
+            QVERIFY2(!e.contains(QLatin1StringView(k)), k);
+        QCOMPARE(e.value(QStringLiteral("PATH")), QStringLiteral("/usr/bin:/opt/x/bin"));
+        QCOMPARE(r.droppedRuntimeVariables,
+                 (QStringList{QStringLiteral("ANTHROPIC_API_KEY"), QStringLiteral("ANTHROPIC_BASE_URL"),
+                              QStringLiteral("CLAUDE_CODE_USE_BEDROCK"), QStringLiteral("HTTPS_PROXY"),
+                              QStringLiteral("NODE_OPTIONS")}));
+        QCOMPARE(r.droppedPathEntries.size(), 3);
+        // Nothing usable on PATH: a fixed system PATH.
+        QProcessEnvironment bare;
+        bare.insert(QStringLiteral("PATH"), QStringLiteral("relative"));
+        QCOMPARE(runtimeEnvironment(bare, {}).environment.value(QStringLiteral("PATH")),
+                 QStringLiteral("/usr/local/bin:/usr/bin:/bin"));
+    }
+
     void claudeVersions()
     {
         QCOMPARE(parseClaudeVersion(QStringLiteral("2.1.346 (Claude Code)"))->text(), QStringLiteral("2.1.346"));
@@ -140,27 +208,41 @@ private Q_SLOTS:
         QTest::addColumn<bool>("interrupted");
         QTest::addColumn<int>("code");
         const auto ok = QJsonObject{{QStringLiteral("subtype"), QStringLiteral("success")}, {QStringLiteral("is_error"), false}};
-        QTest::newRow("success") << ok << true << false << 0;
+        auto valid = [](QJsonObject o) {
+            o.insert(QStringLiteral("permission_denials"), QJsonArray{});
+            if (!o.contains(QStringLiteral("subtype")))
+                o.insert(QStringLiteral("subtype"), QStringLiteral("error_during_execution"));
+            return o;
+        };
+        QTest::newRow("success") << valid(ok) << true << false << 0;
         QTest::newRow("recovered-denial")
             << QJsonObject{{QStringLiteral("subtype"), QStringLiteral("success")}, {QStringLiteral("is_error"), false},
                            {QStringLiteral("permission_denials"), QJsonArray{QJsonObject{{QStringLiteral("tool_name"), QStringLiteral("Edit")}}}}}
             << true << false << 0;
         QTest::newRow("success-flag-but-error")
-            << QJsonObject{{QStringLiteral("subtype"), QStringLiteral("success")}, {QStringLiteral("is_error"), true}}
+            << valid(QJsonObject{{QStringLiteral("subtype"), QStringLiteral("success")}, {QStringLiteral("is_error"), true}})
             << true << false << 1;
         QTest::newRow("auth")
-            << QJsonObject{{QStringLiteral("is_error"), true}, {QStringLiteral("api_error"), QStringLiteral("no_credential")}}
+            << valid(QJsonObject{{QStringLiteral("is_error"), true}, {QStringLiteral("api_error"), QStringLiteral("no_credential")}})
             << true << false << 4;
-        const auto aborted = QJsonObject{{QStringLiteral("subtype"), QStringLiteral("error_during_execution")},
-                                         {QStringLiteral("is_error"), true},
-                                         {QStringLiteral("terminal_reason"), QStringLiteral("aborted_streaming")}};
+        const auto aborted = valid(QJsonObject{{QStringLiteral("subtype"), QStringLiteral("error_during_execution")},
+                                               {QStringLiteral("is_error"), true},
+                                               {QStringLiteral("terminal_reason"), QStringLiteral("aborted_streaming")}});
         QTest::newRow("interrupted") << aborted << true << true << 130;
         QTest::newRow("aborted-not-by-us") << aborted << true << false << 1;
-        QTest::newRow("success-despite-interrupt") << ok << true << true << 0;
+        QTest::newRow("success-despite-interrupt") << valid(ok) << true << true << 0;
         QTest::newRow("no-result") << QJsonObject{} << false << false << 1;
         QTest::newRow("no-result-interrupted") << QJsonObject{} << false << true << 130;
+        QTest::newRow("malformed-result-empty") << QJsonObject{{QStringLiteral("type"), QStringLiteral("result")}}
+                                                << true << false << 1;
+        QTest::newRow("malformed-is_error-string")
+            << QJsonObject{{QStringLiteral("subtype"), QStringLiteral("success")}, {QStringLiteral("is_error"), QStringLiteral("false")},
+                           {QStringLiteral("permission_denials"), QJsonArray{}}}
+            << true << false << 1;
+        QTest::newRow("malformed-no-denials") << ok << true << false << 1;
+        QTest::newRow("malformed-interrupted") << QJsonObject{} << true << true << 130;
         QTest::newRow("unknown-api-error")
-            << QJsonObject{{QStringLiteral("is_error"), true}, {QStringLiteral("api_error"), QStringLiteral("overloaded")}}
+            << valid(QJsonObject{{QStringLiteral("is_error"), true}, {QStringLiteral("api_error"), QStringLiteral("overloaded")}})
             << true << false << 1;
     }
 

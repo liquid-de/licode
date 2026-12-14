@@ -25,7 +25,7 @@ ClaudeHeadlessRun::ClaudeHeadlessRun(ClaudeRunOptions options, QObject *parent)
     m_graceTimer.setSingleShot(true);
     m_killTimer.setSingleShot(true);
     connect(&m_handshakeTimer, &QTimer::timeout, this, [this] {
-        if (!m_sawMessage) {
+        if (!m_initialized && !m_handshakeFailed) {
             m_handshakeTimedOut = true;
             stopProcess();
         }
@@ -64,8 +64,12 @@ QStringList ClaudeHeadlessRun::claudeArguments(const ClaudeRunOptions &o)
         // Restricted launch: no project or ancestor settings, hooks, env,
         // MCP servers, skills, rules or instructions (E04, E02, E03).
         QStringLiteral("--setting-sources"), QStringLiteral("user"),
+        QStringLiteral("--strict-mcp-config"),
         QStringLiteral("--no-session-persistence"),
     };
+    // Text deltas, as in the recorded streaming case (e05-interrupt-stream).
+    if (o.includePartialMessages)
+        args << QStringLiteral("--include-partial-messages");
     if (!o.model.isEmpty())
         args << QStringLiteral("--model") << o.model;
     return args;
@@ -132,9 +136,20 @@ void ClaudeHeadlessRun::onStderr()
     }
 }
 
+void ClaudeHeadlessRun::failHandshake(const QString &detail)
+{
+    if (m_handshakeFailed)
+        return;
+    m_handshakeFailed = true;
+    m_handshakeTimer.stop();
+    m_detail = detail;
+    stopProcess();
+}
+
 void ClaudeHeadlessRun::handleLine(const QByteArray &line)
 {
-    m_sawMessage = true;
+    if (m_handshakeFailed)
+        return;
     const ClaudeTranslation t = ClaudeTranslator::translateLine(line);
 
     for (const auto &[type, data] : t.events) {
@@ -169,14 +184,27 @@ void ClaudeHeadlessRun::handleLine(const QByteArray &line)
         return;
     }
 
-    if (t.controlResponse) {
+    // The prompt goes out only after Claude accepted `initialize`, as in
+    // every recorded run; other output before that never counts as ready.
+    if (t.controlResponse && !m_initialized) {
         const QJsonObject resp = t.controlResponse->value(QStringLiteral("response")).toObject();
-        if (resp.value(QStringLiteral("request_id")).toString() == QLatin1String("licode-init"))
-            sendUserMessage();
+        if (resp.value(QStringLiteral("request_id")).toString() == QLatin1String("licode-init")) {
+            if (resp.value(QStringLiteral("subtype")).toString() != QLatin1String("success")) {
+                const QString error = Redactor::redact(resp.value(QStringLiteral("error")).toString());
+                failHandshake(QStringLiteral("Claude Code rejected the startup handshake: %1")
+                                  .arg(error.isEmpty() ? QStringLiteral("no reason given") : error.left(300)));
+                return;
+            }
+            m_initialized = true;
+            m_handshakeTimer.stop();
+            if (!m_interruptRequested)
+                sendUserMessage();
+        }
     }
-    // Claude may skip the initialize response; any message means it is ready.
-    if (!m_userSent && !m_interruptRequested)
-        sendUserMessage();
+    if (t.result && !m_userSent) {
+        failHandshake(QStringLiteral("Claude Code ended a turn before Licode sent the prompt"));
+        return;
+    }
 
     if (t.approvalRequest)
         denyApproval(*t.approvalRequest);
@@ -191,6 +219,10 @@ void ClaudeHeadlessRun::handleLine(const QByteArray &line)
 
     if (t.result) {
         m_result = t.result;
+        if (!isValidClaudeResult(*t.result)) {
+            endInput();
+            return;
+        }
         const QJsonArray reported = t.result->value(QStringLiteral("permission_denials")).toArray();
         for (const QJsonValue &v : reported) {
             const QJsonObject d = v.toObject();
@@ -326,6 +358,7 @@ void ClaudeHeadlessRun::finish()
     in.interruptRequested = m_interruptRequested && !m_modeNotPreserved;
     in.startFailed = m_startFailed;
     in.handshakeTimedOut = m_handshakeTimedOut;
+    in.handshakeFailed = m_handshakeFailed;
     in.modeNotPreserved = m_modeNotPreserved;
     in.detail = m_detail;
     m_outcome = classifyClaudeOutcome(in);
