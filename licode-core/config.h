@@ -31,6 +31,12 @@ struct UserConfig {
 };
 
 QString configDirectory();
+
+// Why Licode must not read its configuration from `directory` (by default
+// configDirectory()): it is relative or resolves inside the project.
+// Empty when it is safe. Check this, and the runtime environment's profile
+// folders, before loadUserConfig().
+QString configDirectoryProblem(const QStringList &projectRoots, const QString &directory = configDirectory());
 UserConfig loadUserConfig(const QString &directory = configDirectory());
 
 } // namespace licode

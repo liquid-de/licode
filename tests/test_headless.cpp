@@ -276,15 +276,103 @@ private Q_SLOTS:
         QVERIFY(!r.json().value(QStringLiteral("denials_complete")).toBool());
     }
 
+    void projectProfileDirectoriesBlockLaunchAndProbes()
+    {
+        Sandbox sb;
+        const QString alias = sb.root.filePath(QStringLiteral("project-alias"));
+        QVERIFY(QFile::link(sb.project, alias));
+        QProcessEnvironment env = sb.env();
+        env.insert(QStringLiteral("HOME"), sb.project);
+        // Keep Licode's own config outside the workspace while testing the runtime's profile.
+        sb.setClaudePath(fakeClaude());
+        env.insert(QStringLiteral("XDG_STATE_HOME"), alias + QStringLiteral("/not-created/state"));
+
+        const Run headless = runLicode(json("x"), env, sb.project);
+        QCOMPARE(headless.exitCode, 7);
+        QVERIFY(headless.err.contains("HOME") && headless.err.contains("XDG_STATE_HOME"));
+
+        const Run doctor = runLicode({QStringLiteral("doctor"), QStringLiteral("--json")}, env, sb.project);
+        QCOMPARE(doctor.exitCode, 1);
+        const auto claude = doctor.json().value(QStringLiteral("backends")).toObject()
+                                .value(QStringLiteral("claude")).toObject();
+        QCOMPARE(claude.value(QStringLiteral("status")).toString(), QStringLiteral("unsafe_runtime_environment"));
+        QVERIFY(sb.fakeLog().isEmpty());
+    }
+
+    // A project's shell pointing Licode's own configuration into the project:
+    // nothing is read from there and nothing starts.
+    void projectConfigDirectoryIsNotRead()
+    {
+        Sandbox sb;
+        const QString xdg = sb.project + QStringLiteral("/.xdg");
+        // A config that picks the fake runtime, and a broken settings file:
+        // read first, it would give exit 1 (config_error) instead of 7.
+        Sandbox decoy;
+        decoy.config = xdg;
+        decoy.setClaudePath(fakeClaude());
+        decoy.setSettings({{QStringLiteral("allowBypassPermissions"), QStringLiteral("yes")}});
+        QProcessEnvironment env = withFixture(sb, recorded("e05-manual-deny.jsonl"));
+        env.insert(QStringLiteral("XDG_CONFIG_HOME"), xdg);
+
+        Run r = runLicode(json("x", "json", {QStringLiteral("--permission-mode"), QStringLiteral("bypass")}), env, sb.project);
+        QCOMPARE(r.exitCode, 7);
+        QCOMPARE(r.json().value(QStringLiteral("error")).toObject().value(QStringLiteral("kind")).toString(),
+                 QStringLiteral("unsafe_runtime_environment"));
+        r = runLicode({QStringLiteral("doctor"), QStringLiteral("--json")}, env, sb.project);
+        QCOMPARE(r.exitCode, 1);
+        const QJsonObject j = r.json();
+        QVERIFY(j.value(QStringLiteral("config_directory")).isNull());
+        QVERIFY(!r.out.contains("allowBypassPermissions"));
+        QVERIFY(!r.out.contains(".xdg/licode"));
+        QVERIFY(sb.fakeLog().isEmpty()); // no probe, no run
+
+        // HOME inside the project with no XDG_CONFIG_HOME: Licode would read
+        // HOME/.config/licode.
+        env.remove(QStringLiteral("XDG_CONFIG_HOME"));
+        env.insert(QStringLiteral("HOME"), sb.project);
+        QCOMPARE(runLicode(json("x"), env, sb.project).exitCode, 7);
+        QVERIFY(sb.fakeLog().isEmpty());
+    }
+
+    void resultBeforePromptStreamJson()
+    {
+        Sandbox sb;
+        sb.setClaudePath(fakeClaude());
+        const Run r = runLicode(json("x", "stream-json"), withFixture(sb, synthetic("synthetic-result-before-prompt.jsonl")),
+                                sb.project);
+        QCOMPARE(r.exitCode, 5);
+        const auto lines = r.jsonLines();
+        for (const auto &line : lines)
+            QVERIFY(line.value(QStringLiteral("type")).toString() != QLatin1String("turn_completed"));
+        QCOMPARE(lines.last().value(QStringLiteral("status")).toString(), QStringLiteral("error"));
+    }
+
+    void malformedResultTextShowsNothing()
+    {
+        Sandbox sb;
+        sb.setClaudePath(fakeClaude());
+        const Run r = runLicode({QStringLiteral("-p"), QStringLiteral("x")},
+                                withFixture(sb, synthetic("synthetic-malformed-result.jsonl")), sb.project);
+        QCOMPARE(r.exitCode, 1);
+        QVERIFY2(r.out.isEmpty(), r.out.constData()); // "looks fine" is untrusted
+        QVERIFY(r.err.contains("malformed result"));
+    }
+
     void malformedResult()
     {
         Sandbox sb;
         sb.setClaudePath(fakeClaude());
-        const Run r = runLicode(json("x"), withFixture(sb, synthetic("synthetic-malformed-result.jsonl")), sb.project);
+        const auto env = withFixture(sb, synthetic("synthetic-malformed-result.jsonl"));
+        const Run r = runLicode(json("x", "stream-json"), env, sb.project);
         QCOMPARE(r.exitCode, 1);
-        QCOMPARE(r.json().value(QStringLiteral("error")).toObject().value(QStringLiteral("kind")).toString(),
+        const auto lines = r.jsonLines();
+        QVERIFY(!lines.isEmpty());
+        for (const auto &line : lines)
+            QVERIFY(line.value(QStringLiteral("type")).toString() != QLatin1String("turn_completed"));
+        const auto result = lines.last();
+        QCOMPARE(result.value(QStringLiteral("error")).toObject().value(QStringLiteral("kind")).toString(),
                  QStringLiteral("invalid_result"));
-        QVERIFY(!r.json().value(QStringLiteral("denials_complete")).toBool());
+        QVERIFY(!result.value(QStringLiteral("denials_complete")).toBool());
     }
 
     // Output before the initialize response (an init message, an unrelated

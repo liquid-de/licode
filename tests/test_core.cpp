@@ -4,7 +4,9 @@
 #include "arguments.h"
 #include "claude/claudeoutcome.h"
 #include "claude/claudeversion.h"
+#include "config.h"
 #include "events.h"
+#include "project.h"
 #include "permissionmode.h"
 #include "redactor.h"
 #include "runtimeenvironment.h"
@@ -144,6 +146,91 @@ private Q_SLOTS:
         QVERIFY(out.startsWith(QStringLiteral("before\n")));
         QVERIFY(out.contains(Redactor::kMask));
         QVERIFY2(out.endsWith(QStringLiteral("\nafter\n")), qPrintable(out.right(80)));
+    }
+
+    void redactsTruncatedPrivateKey()
+    {
+        const QString truncated = QStringLiteral("before\n-----BEGIN PRIVATE KEY-----\nSENSITIVE_BODY");
+        const QString masked = QStringLiteral("before\n") + Redactor::kMask;
+        QCOMPARE(Redactor::redact(truncated), masked);
+        StreamRedactor stream;
+        QString output = stream.push(truncated);
+        output += stream.finish();
+        QCOMPARE(output, masked);
+    }
+
+    // A private key followed by another PEM header (a certificate) before its
+    // own END line stays held: the certificate's END does not close it.
+    void streamRedactorKeyThenOtherPem()
+    {
+        const QString text = QStringLiteral("a\n-----BEGIN PRIVATE KEY-----\nKEYBODY1\n-----BEGIN CERTIFICATE-----\n"
+                                            "CERTBODY\n-----END CERTIFICATE-----\nKEYBODY2\n");
+        StreamRedactor s;
+        QString out = s.push(text);
+        QVERIFY2(!out.contains(QStringLiteral("KEYBODY")), qPrintable(out));
+        out += s.push(QStringLiteral("-----END PRIVATE KEY-----\nafter\n"));
+        out += s.finish();
+        QVERIFY2(!out.contains(QStringLiteral("KEYBODY")), qPrintable(out));
+        QVERIFY(out.startsWith(QStringLiteral("a\n")) && out.endsWith(QStringLiteral("after\n")));
+        // Truncated at the end of the stream: still masked.
+        StreamRedactor t;
+        QString cut = t.push(text);
+        cut += t.finish();
+        QVERIFY2(!cut.contains(QStringLiteral("KEYBODY")), qPrintable(cut));
+    }
+
+    void outsideProjectFollowsLinks()
+    {
+        QTemporaryDir tmp;
+        const QString project = QFileInfo(tmp.path()).canonicalFilePath() + QStringLiteral("/proj");
+        QDir().mkpath(project);
+        const QStringList roots{project};
+        const QString outside = tmp.filePath(QStringLiteral("outside"));
+        QDir().mkpath(outside);
+        QVERIFY(isOutsideProject(outside + QStringLiteral("/not/created/yet"), roots));
+        QVERIFY(!isOutsideProject(project + QStringLiteral("/x"), roots));
+        QVERIFY(!isOutsideProject(QStringLiteral("relative/dir"), roots));
+        QVERIFY(!isOutsideProject(QString(), roots));
+        // An existing link into the project, with a missing tail.
+        QVERIFY(QFile::link(project, tmp.filePath(QStringLiteral("alias"))));
+        QVERIFY(!isOutsideProject(tmp.filePath(QStringLiteral("alias/not-created/state")), roots));
+        // A dangling link whose target, once created, is inside the project.
+        QVERIFY(QFile::link(project + QStringLiteral("/future"), tmp.filePath(QStringLiteral("dangling"))));
+        QVERIFY(!isOutsideProject(tmp.filePath(QStringLiteral("dangling")), roots));
+        QVERIFY(!isOutsideProject(tmp.filePath(QStringLiteral("dangling/deeper")), roots));
+        // A relative link that climbs into the project.
+        QVERIFY(QFile::link(QStringLiteral("../proj/sub"), outside + QStringLiteral("/rel")));
+        QVERIFY(!isOutsideProject(outside + QStringLiteral("/rel"), roots));
+        // `..` after a link is resolved against the link's target.
+        QVERIFY(!isOutsideProject(tmp.filePath(QStringLiteral("alias/../proj/y")), roots));
+        // A link loop is never treated as safe.
+        QVERIFY(QFile::link(tmp.filePath(QStringLiteral("loop2")), tmp.filePath(QStringLiteral("loop1"))));
+        QVERIFY(QFile::link(tmp.filePath(QStringLiteral("loop1")), tmp.filePath(QStringLiteral("loop2"))));
+        QVERIFY(!isOutsideProject(tmp.filePath(QStringLiteral("loop1")), roots));
+    }
+
+    void profileDirectories()
+    {
+        const QStringList roots{QStringLiteral("/p")};
+        QProcessEnvironment src;
+        src.insert(QStringLiteral("HOME"), QStringLiteral("relative/home"));
+        src.insert(QStringLiteral("XDG_CONFIG_HOME"), QStringLiteral("/p/.xdg"));
+        src.insert(QStringLiteral("XDG_STATE_HOME"), QString()); // empty: unset, not an error
+        src.insert(QStringLiteral("XDG_CACHE_HOME"), QStringLiteral("/elsewhere/cache"));
+        RuntimeEnvironment r = runtimeEnvironment(src, roots);
+        QCOMPARE(r.invalidProfileDirectories, (QStringList{QStringLiteral("HOME"), QStringLiteral("XDG_CONFIG_HOME")}));
+        QVERIFY(!r.environment.contains(QStringLiteral("XDG_CONFIG_HOME")));
+        QVERIFY(!r.environment.contains(QStringLiteral("XDG_STATE_HOME")));
+        QCOMPARE(r.environment.value(QStringLiteral("XDG_CACHE_HOME")), QStringLiteral("/elsewhere/cache"));
+        QVERIFY(r.profileDirectoryError().contains(QStringLiteral("XDG_CONFIG_HOME")));
+        // No HOME at all: the account's home from the password database,
+        // never this process's $HOME.
+        QProcessEnvironment none;
+        r = runtimeEnvironment(none, roots);
+        QCOMPARE(r.environment.value(QStringLiteral("HOME")), accountHomeDirectory());
+        QVERIFY(r.invalidProfileDirectories.isEmpty());
+        QVERIFY(!configDirectoryProblem(roots, QStringLiteral("/p/.config/licode")).isEmpty());
+        QVERIFY(configDirectoryProblem(roots, QStringLiteral("/elsewhere/.config/licode")).isEmpty());
     }
 
     void runtimeEnvironmentPolicy()

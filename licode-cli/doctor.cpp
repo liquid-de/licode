@@ -38,39 +38,55 @@ int runDoctor(const Request &req)
         findings.append({QString::fromLatin1(sev), QString::fromLatin1(area), msg});
     };
 
+    // Project and runtime environment first: HOME and the XDG folders decide
+    // where Licode and Claude Code read configuration, so nothing is read
+    // from them, and nothing started, until they are known to be safe.
+    const ProjectLocation project = locateProject(QDir::currentPath());
+    const RuntimeEnvironment env = runtimeEnvironment(QProcessEnvironment::systemEnvironment(), project.roots());
+    QString profileError = env.profileDirectoryError();
+    if (profileError.isEmpty())
+        profileError = configDirectoryProblem(project.roots());
+    const bool profileSafe = profileError.isEmpty();
+
     // Configuration.
-    const UserConfig cfg = loadUserConfig();
-    if (QFileInfo::exists(cfg.directory)) {
-        const QString problem = PrivateFiles::privacyProblem(cfg.directory, true);
-        if (!problem.isEmpty()) {
-            add("error", "config", QStringLiteral("%1 %2").arg(tildePath(cfg.directory), problem));
-            criticalConfig = true;
-        } else {
-            add("ok", "config", QStringLiteral("%1 is private").arg(tildePath(cfg.directory)));
-        }
-    } else {
-        add("info", "config", QStringLiteral("%1 does not exist; defaults apply").arg(tildePath(cfg.directory)));
-    }
-    for (const ConfigProblem &p : cfg.problems) {
-        add("error", "config", QStringLiteral("%1 %2; its settings are ignored").arg(p.file, p.message));
+    UserConfig cfg;
+    if (!profileSafe) {
+        add("error", "config", QStringLiteral("%1; Licode's configuration was not read").arg(profileError));
         criticalConfig = true;
+    } else {
+        cfg = loadUserConfig();
+        if (QFileInfo::exists(cfg.directory)) {
+            const QString problem = PrivateFiles::privacyProblem(cfg.directory, true);
+            if (!problem.isEmpty()) {
+                add("error", "config", QStringLiteral("%1 %2").arg(tildePath(cfg.directory), problem));
+                criticalConfig = true;
+            } else {
+                add("ok", "config", QStringLiteral("%1 is private").arg(tildePath(cfg.directory)));
+            }
+        } else {
+            add("info", "config", QStringLiteral("%1 does not exist; defaults apply").arg(tildePath(cfg.directory)));
+        }
+        for (const ConfigProblem &p : cfg.problems) {
+            add("error", "config", QStringLiteral("%1 %2; its settings are ignored").arg(p.file, p.message));
+            criticalConfig = true;
+        }
+        for (const QString &w : cfg.warnings)
+            add("warning", "config", w);
+        add("info", "config", cfg.allowBypassPermissions ? QStringLiteral("Bypass permissions is allowed in settings.json")
+                                                         : QStringLiteral("Bypass permissions is not allowed (default)"));
     }
-    for (const QString &w : cfg.warnings)
-        add("warning", "config", w);
-    add("info", "config", cfg.allowBypassPermissions ? QStringLiteral("Bypass permissions is allowed in settings.json")
-                                                     : QStringLiteral("Bypass permissions is not allowed (default)"));
 
     // Claude Code.
-    const ProjectLocation project = locateProject(QDir::currentPath());
     // A broken providers.json is already a critical error; its override is not used.
     bool providersBroken = false;
     for (const ConfigProblem &p : cfg.problems)
         providersBroken |= p.file == QLatin1String("providers.json");
-    const DiscoveryResult found = discoverExecutable(DiscoveryOptions::defaults(
-        QStringLiteral("claude"), project.roots(), cfg.claudeOverrideSet && !providersBroken, cfg.claudePathOverride));
+    DiscoveryResult found;
+    if (profileSafe)
+        found = discoverExecutable(DiscoveryOptions::defaults(
+            QStringLiteral("claude"), project.roots(), cfg.claudeOverrideSet && !providersBroken, cfg.claudePathOverride));
 
     // The same environment `licode -p` gives Claude Code.
-    const RuntimeEnvironment env = runtimeEnvironment(QProcessEnvironment::systemEnvironment(), project.roots());
     if (!env.droppedRuntimeVariables.isEmpty()) {
         const QStringList &names = env.droppedRuntimeVariables;
         QString list = names.mid(0, 6).join(QStringLiteral(", "));
@@ -90,7 +106,10 @@ int runDoctor(const Request &req)
     claude.insert(QStringLiteral("considered"), considered);
 
     bool usable = false;
-    if (!found.overrideError.isEmpty()) {
+    if (!profileSafe) {
+        add("error", "claude", QStringLiteral("not started: HOME and the XDG folders must be outside the project"));
+        claude.insert(QStringLiteral("status"), QStringLiteral("unsafe_runtime_environment"));
+    } else if (!found.overrideError.isEmpty()) {
         add("error", "claude", QStringLiteral("providers.json: %1; fix or clear the override").arg(found.overrideError));
         criticalConfig = true;
         claude.insert(QStringLiteral("status"), QStringLiteral("invalid_override"));
@@ -177,7 +196,7 @@ int runDoctor(const Request &req)
                        {QStringLiteral("exit_code"), int(code)},
                        {QStringLiteral("usable_backends"), usableBackends},
                        {QStringLiteral("critical_configuration_error"), criticalConfig},
-                       {QStringLiteral("config_directory"), cfg.directory},
+                       {QStringLiteral("config_directory"), profileSafe ? QJsonValue(cfg.directory) : QJsonValue()},
                        {QStringLiteral("backends"),
                         QJsonObject{{QStringLiteral("claude"), claude},
                                     {QStringLiteral("codex"), QJsonObject{{QStringLiteral("status"),

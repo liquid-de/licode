@@ -111,9 +111,9 @@ All cases ran with `--setting-sources user --strict-mcp-config` in a fresh Git f
 | Unattended Accept edits | Verified | `touch` runs with no prompt. | `unattended-accept-bash` |
 | Unattended Plan | Verified | Plan delivered as text with no `ExitPlanMode` denial, `success`, exit `0`. | `unattended-plan` |
 | Token and cost reporting | Verified | Every `result` has `usage` and `total_cost_usd`, including under the subscription sign-in. | all |
-| Login status without reading credentials | Blocked | Not yet exercised. `claude auth` exists; check it from a neutral directory. | — |
+| Login status without reading credentials | Verified (0.1a) | `claude auth status --json` from `/` gives `loggedIn`, `authMethod` and `apiProvider`. The output also holds account details (email, organization, plan), which Licode never reads or shows. | 0.1a live, not retained |
 | Resume and fork | Partial | Resume verified in E03. Fork not yet exercised. | `e03-resume` |
-| Temporary session | Partial | `--no-session-persistence` was used on every case except `e03-resume`. That no files appear under `~/.claude/projects` is not yet checked. | all |
+| Temporary session | Verified (0.1a) | `--no-session-persistence` writes no transcript under `~/.claude/projects`; Claude still creates an empty `~/.claude/projects/<folder>/memory/` directory. | 0.1a live, not retained |
 
 **Exit-code mapping evidence.** `result.subtype` plus `is_error`, `terminal_reason` and `permission_denials` cover `0` (including recovered denials and delivered plans), interruption (`aborted_streaming`) and auth failure (E04 `--bare`). An explicit terminal permission failure (`3`) has not been seen yet: every denial so far ended in a recovered `success`.
 

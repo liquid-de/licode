@@ -22,9 +22,11 @@ DiscoveryOptions DiscoveryOptions::defaults(const QString &name, const QStringLi
     const QString path = qEnvironmentVariable("PATH");
     if (!path.isNull())
         o.pathEntries = path.split(QLatin1Char(':'));
-    const QString home = QDir::homePath();
-    o.fallbackDirs = {home + QStringLiteral("/.local/bin"), home + QStringLiteral("/.npm-global/bin"),
-                      QStringLiteral("/usr/local/bin"), QStringLiteral("/usr/bin")};
+    // The account's home, not $HOME, which the launching shell can point anywhere.
+    const QString home = accountHomeDirectory();
+    if (!home.isEmpty())
+        o.fallbackDirs = {home + QStringLiteral("/.local/bin"), home + QStringLiteral("/.npm-global/bin")};
+    o.fallbackDirs << QStringLiteral("/usr/local/bin") << QStringLiteral("/usr/bin");
     return o;
 }
 

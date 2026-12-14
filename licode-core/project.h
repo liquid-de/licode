@@ -24,6 +24,10 @@ ProjectLocation locateProject(const QString &dir);
 // True when path, or its symlink-resolved target, is inside one of roots.
 bool isInsideAny(const QString &path, const QStringList &roots);
 
+// The user's home directory from the password database, canonical. Never
+// $HOME: the launching shell (a project's direnv, say) can change that.
+QString accountHomeDirectory();
+
 // A project or ancestor configuration source Claude Code would read on a
 // default launch (docs/capabilities.md, E01). Listed, never executed.
 struct ProjectSource {

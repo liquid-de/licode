@@ -1,6 +1,6 @@
 # Licode design: Phase 0 decisions
 
-**Status** · Draft for review before 0.1a. Written 2026-12-14 from the Phase 0 evidence.  
+**Status** · Reviewed; 0.1a implements the Claude headless subset (see [0.1a implementation notes](#01a-implementation-notes)). Written 2026-12-14 from the Phase 0 evidence.  
 **Answers** · The five questions in [PLAN-PHASE-0.md §5](PLAN-PHASE-0.md#5-turn-evidence-into-decisions)  
 **Evidence** · [capabilities.md](capabilities.md) (Claude Code 2.1.346, Codex 0.177.4), protocol fixtures in [`protocol/`](../protocol/)
 
@@ -19,7 +19,7 @@ Codex behavior was observed against a local mock model, so it covers protocol an
 | Area | Decision | Basis |
 |---|---|---|
 | Claude transport | `claude -p --input-format stream-json --output-format stream-json --verbose`, send `initialize` first, with `--permission-prompts host --permission-prompt-tool stdio`. Headless runs (0.1a) use the same host prompts and deny each `can_use_tool` request at once, so the denial is Licode's own and is recorded with its full input; `--permission-prompts none` stays an option. Always pass `--permission-mode` and `--strict-mcp-config` (part of every recorded restricted launch); `--model` when the user gives one; `--include-partial-messages` when text deltas are wanted (stream-json). Send the prompt only after the `initialize` response with `subtype: "success"`; an error response, or a `result` before the prompt, fails the handshake (exit `5`). | Verified (E05; 0.1a live) |
-| Open restricted (Claude) | `--setting-sources user`, plus `--strict-mcp-config` when personal MCP servers should be off. | Verified (E04, E02) |
+| Open restricted (Claude) | `--setting-sources user --strict-mcp-config`: no project or ancestor sources, and no personal MCP servers either. 0.1a always passes both. | Verified (E04, E02) |
 | Trust project (Claude) | Controlled configuration: launch restricted and re-supply each approved entry through Licode's own `--settings` and `--mcp-config`. The project's own instructions reach Claude through Licode. Blocked until the instruction-delivery check passes; see [Trust](#trust-boundaries). | Proposed; partly verified (E02, E03) |
 | Credential safety (Claude) | Never launch with project settings active while a project `env` or `apiKeyHelper` entry is unapproved. Project config alone can redirect the user's credential. | Verified risk (E02) |
 | Canonical record | One ordered event log per session, built by the adapter's reader. Approvals are keyed by the runtime's request ID. | Proposed, built on verified message shapes |
@@ -68,7 +68,7 @@ The plan sets the event list. The adapter emits these versioned events, each wit
 | Interrupt during a running command | Not separately recorded | The command stops immediately |
 | Next turn after an interrupt | Works | Works |
 
-All rows are Verified. Exit code `130` is used only when the user's Ctrl+C caused the interrupt.
+All rows are Verified. Exit code `130` is used only when Licode interrupted the turn because the user asked: Ctrl+C (SIGINT) or SIGTERM.
 
 ### Private reasoning
 
@@ -80,12 +80,12 @@ The adapters drop reasoning content before it enters the record: Claude `thinkin
 
 | Licode mode | Claude 2.1.346 | Codex 0.177.4 (for 0.2) |
 |---|---|---|
-| Manual | `--permission-mode default`. Verified: edits ask, and a denial is recorded and recovered. | Read-only thread, `approvalPolicy: on-request`. Writes need escalation and ask. Verified with an escalated write. |
+| Manual | `--permission-mode manual`; Claude reports it as `default`. Verified: edits ask, and a denial is recorded and recovered. | Read-only thread, `approvalPolicy: on-request`. Writes need escalation and ask. Verified with an escalated write. |
 | Accept edits | `acceptEdits`. Verified: edits and routine filesystem commands run, other commands ask. | **Open.** A per-turn `sandboxPolicy: workspaceWrite` with `on-request` lets project writes run (Verified), but sandboxed commands also run without asking, which is broader than Licode's definition. Unavailable until a check shows it meets the definition. |
 | Auto | `auto`. Verified for one allowed action. A blocked action is not yet seen. | Unavailable: Codex's reviewer was not exercised. |
 | Plan | `plan`. Verified interactively and headless. | Unavailable: not exercised. |
 | Bypass | `bypassPermissions`. Exists, not exercised. Offered only behind **Allow bypass permissions**. | Unavailable: not exercised. |
-| Unattended denial | `--permission-prompts none`. Verified: immediate denial, mode kept, listed in `permission_denials`. | `approvalPolicy: never`. Verified: an escalation is refused without a request. **Whether the refusal is reported as a denial is open**, so headless Codex output marks denial reporting incomplete. |
+| Unattended denial | 0.1a: host prompts (`--permission-prompts host --permission-prompt-tool stdio`), each request denied by Licode at once. `--permission-prompts none` also Verified: immediate denial, mode kept, listed in `permission_denials`. | `approvalPolicy: never`. Verified: an escalation is refused without a request. **Whether the refusal is reported as a denial is open**, so headless Codex output marks denial reporting incomplete. |
 
 A mode marked unavailable makes the runtime reject it before launch, with exit code `6`. Licode never falls back to a weaker mode.
 
@@ -105,7 +105,7 @@ Project settings also reload mid-session and activate new hooks with no message 
 
 **Decision for Claude:**
 
-- **Open restricted** = `--setting-sources user`. Verified to suppress every project and ancestor source and to keep Licode's flag settings. Personal `CLAUDE.md` retention is open.
+- **Open restricted** = `--setting-sources user --strict-mcp-config`. Verified to suppress every project and ancestor source and to keep Licode's flag settings. Personal `CLAUDE.md` retention is open.
 - **Trust project** = the same restricted launch, plus controlled configuration:
   - each approved hook and `env` value goes into Licode's generated `--settings` file;
   - each approved MCP server goes into `--mcp-config`;
@@ -167,9 +167,9 @@ Project settings also reload mid-session and activate new hooks with no message 
 | `4` | `is_error` with an auth failure ("Not logged in") | Open: no auth failure exercised | Verified for Claude |
 | `5` | Executable missing, handshake failed, version policy | Same | Proposed |
 | `6` | Requested mode unavailable for this runtime or version | Same | Proposed (capability table) |
-| `7` | Trust unmet before launch | Same | Licode-side |
+| `7` | Trust unmet before launch; in 0.1a, `HOME`, an XDG folder or Licode's config folder relative or inside the project | Same | Licode-side |
 | `8` | Provider or network error | `failed` turn. The error text is generic ("high demand") even for an HTTP 500, so classify by error type, never by text. | **Open:** find the classification field |
-| `130` | Licode-initiated interrupt from Ctrl+C | Same | Verified mechanism |
+| `130` | Licode-initiated interrupt from Ctrl+C or SIGTERM | Same | Verified mechanism |
 
 **Rule:** a `subtype: "success"` with `is_error: true` is a failure (seen with `--bare`). Read `is_error`, `terminal_reason` and the error cause, not `subtype` alone.
 
@@ -184,7 +184,7 @@ Phase 0 did not run the terminal and desktop together, so this section proposes 
   - Continuing in the other interface resumes through the runtime session ID. Resume is Verified for Claude (E03) and for Codex in a new process (0.2 workflow).
   - Approvals always belong to the driving interface. The other interface can read the transcript and diffs but can't answer requests.
 - **Diff baseline:** captured in `licode-core` before the first turn, as the plan specifies, and never by the runtime. From 0.3 it is saved with the session, so a resumed session in the other interface keeps the same baseline.
-- **Memory limits:** per-file and total snapshot caps as in the plan. Each event's payload is capped too (Proposed: 1 MiB of tool output kept per event, with the remainder marked truncated), because Codex command output and Claude tool results are unbounded.
+- **Memory limits:** per-file and total snapshot caps as in the plan. Each event's payload is capped too (0.1a keeps 64 KiB of tool output per `ToolResult` event and marks the rest truncated; the 1 MiB figure stays a proposal for the interactive clients), because Codex command output and Claude tool results are unbounded.
 - **Redaction:** the shared redactor runs at the adapter boundary, before an event is stored, indexed, logged or shown in Developer mode. `spikes/lib/licode_spike.py` (`sanitize`) is the prototype for its rules: header and token patterns, account identifiers and home paths.
 - **Temporary sessions:**
   - **Claude:** pass `--no-session-persistence`. Verified live in 0.1a: no transcript is written, but Claude still creates an empty `~/.claude/projects/<folder>/memory/` directory.
@@ -246,17 +246,18 @@ Delegation tool calls go through the parent's normal approval path: Claude `can_
 - **Results** must have `subtype` (string), `is_error` (boolean) and `permission_denials` (array), as every recorded result does; otherwise exit `1` (`invalid_result`) and denial reporting is incomplete.
 - **Text deltas** past the redactor's 64 KiB hold limit (one line, or an unterminated private key block) are replaced by `[REDACTED]` and the rest of the span is withheld, never released in pieces. The final text and result are redacted whole.
 
-- **Project roots** for discovery are the launch folder and its Git root, but never `$HOME` or `/`: otherwise running in the home folder would reject `~/.local/bin`.
-- **Ignored project sources** are listed from the launch folder (`CLAUDE.md`, `CLAUDE.local.md`, `AGENTS.md`, `.claude/settings*.json`, `.claude/{rules,skills,commands,agents}`, `.mcp.json`) and its ancestors below `$HOME`.
+- **Profile folders:** before Licode reads its own configuration or starts anything, `HOME`, every forwarded `XDG_*` folder and Licode's config folder must be absolute and resolve outside the project, following every symbolic link, dangling ones included. Otherwise exit `7` (`unsafe_runtime_environment`); `licode doctor` reads no configuration and runs no probe.
+- **Home directory** comes from the password database, never `$HOME`, wherever it matters for trust: the project-root exclusion, the fallback search folders, the ancestor walk for ignored sources, and the runtime's `HOME` when none is set.
+- **Project roots** for discovery are the launch folder and its Git root, but never the account's home or `/`: otherwise running in the home folder would reject `~/.local/bin`.
+- **Ignored project sources:** the launch folder's `CLAUDE.md`, `CLAUDE.local.md`, `AGENTS.md`, `.claude/settings.json`; and, from the launch folder and every ancestor below the home folder, `CLAUDE.md`, `AGENTS.md`, `.mcp.json`, `.claude/settings.local.json` and `.claude/{rules,skills,commands,agents}`, which Claude still loads from the project when launched in a subfolder (E01).
+- **Events (schema 1)** are a subset of the [event model](#event-model): `session_started`, `text`, `text_delta`, `tool_call`, `tool_result`, `approval_requested`, `approval_denied`, `approval_cancelled`, `usage`, `error`, `turn_completed`, `runtime_exited` and `raw`, each with `schema`, `seq` and `type`. A headless run is one turn of one session, so there is no `TurnStarted`, no `session_id`/`turn_id`/`source` envelope (the runtime session ID is in `session_started` and the result's `runtime`), and `ApprovalResolved` is always a denial (`approval_denied`). The full envelope arrives with the interactive clients.
 - **Exit codes `3` and `8`** are never derived from a runtime result, for lack of evidence; such results exit `1`. `3` is used only for Licode's own `bypass` refusal.
 - **A reported mode change** (`system/init` or a status `permissionMode` that differs from the requested one) stops the runtime at once and exits `6`.
-- **Tests:** `tests/` runs a fake `claude` over the recorded E05 fixtures and four synthetic ones (`tests/fixtures/`, made by `make_synthetic.py`).
+- **Tests:** `tests/` runs a fake `claude` over the recorded E05 fixtures and the synthetic ones in `tests/fixtures/` (made by `make_synthetic.py`, each labelled synthetic). The suite passes with a temporary `HOME`.
 
-### Still open after 0.1a (Claude)
+### Open before the 0.1 release (Claude)
 
-Items 1, 2, 5, 6 and 7 below, plus every Claude version besides 2.1.346 and the headless Auto and Bypass guarantees.
-
-### Before 0.1a ships (Claude)
+Every Claude version besides 2.1.346, the headless Auto and Bypass guarantees, and:
 
 1. **Instruction delivery for Trust project:** do project instruction files, rules and skills reach Claude under `--setting-sources user` through `--append-system-prompt-file`, with nothing executable loading? Check also how skills could be supplied.
 2. **Personal `CLAUDE.md` under `--setting-sources user`.** This needs a user-level canary file that the user agrees to add and remove.

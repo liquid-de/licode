@@ -129,7 +129,21 @@ int runHeadless(const Request &req)
     ResultInfo info;
     info.mode = req.mode;
 
-    // 1. User configuration (never project-supplied).
+    // 1. Project and runtime environment. HOME and the XDG folders decide
+    // where Licode and Claude Code read configuration, so they are checked
+    // before anything is read from them.
+    const QString dir = req.directory.isEmpty() ? QDir::currentPath() : req.directory;
+    const ProjectLocation project = locateProject(dir);
+    const QList<ProjectSource> sources = inspectClaudeSources(project);
+    info.projectConfiguration = projectConfigurationJson(sources);
+    const RuntimeEnvironment env = runtimeEnvironment(QProcessEnvironment::systemEnvironment(), project.roots());
+    QString profileError = env.profileDirectoryError();
+    if (profileError.isEmpty())
+        profileError = configDirectoryProblem(project.roots());
+    if (!profileError.isEmpty())
+        return refuse(req, info, ExitTrustUnmet, QStringLiteral("unsafe_runtime_environment"), profileError);
+
+    // 2. User configuration (never project-supplied).
     const UserConfig cfg = loadUserConfig();
     for (const ConfigProblem &p : cfg.problems) {
         if (p.file == QLatin1String("settings.json"))
@@ -138,18 +152,13 @@ int runHeadless(const Request &req)
                               .arg(tildePath(cfg.directory), p.message));
     }
 
-    // 2. Bypass needs the user's opt-in as well as the explicit flag.
+    // 3. Bypass needs the user's opt-in as well as the explicit flag.
     if (req.mode == PermissionMode::Bypass && !cfg.allowBypassPermissions)
         return refuse(req, info, ExitPermissionFailure, QStringLiteral("bypass_not_allowed"),
                       QStringLiteral("--permission-mode bypass needs \"allowBypassPermissions\": true in %1/settings.json")
                           .arg(tildePath(cfg.directory)));
 
-    // 3. Project and executable discovery.
-    const QString dir = req.directory.isEmpty() ? QDir::currentPath() : req.directory;
-    const ProjectLocation project = locateProject(dir);
-    const QList<ProjectSource> sources = inspectClaudeSources(project);
-    info.projectConfiguration = projectConfigurationJson(sources);
-
+    // 4. Executable discovery.
     for (const ConfigProblem &p : cfg.problems) {
         if (p.file == QLatin1String("providers.json"))
             return refuse(req, info, ExitBackendUnavailable, QStringLiteral("config_error"),
@@ -165,8 +174,7 @@ int runHeadless(const Request &req)
         return refuse(req, info, ExitBackendUnavailable, QStringLiteral("backend_unavailable"),
                       QStringLiteral("Claude Code was not found (run licode doctor for details)"));
 
-    // 4. Version: only versions with recorded evidence may run.
-    const RuntimeEnvironment env = runtimeEnvironment(QProcessEnvironment::systemEnvironment(), project.roots());
+    // 5. Version: only versions with recorded evidence may run.
     const ClaudeVersionProbe ver = probeClaudeVersion(found.path, 15000, env.environment);
     if (!ver.version)
         return refuse(req, info, ExitBackendUnavailable, QStringLiteral("backend_unavailable"),
@@ -179,7 +187,7 @@ int runHeadless(const Request &req)
                           .arg(ver.version->text(), QStringLiteral(LICODE_VERSION),
                                claudeTestedVersions().join(QStringLiteral(", "))));
 
-    // 5. Permission mode.
+    // 6. Permission mode.
     const ClaudeModeSupport support = claudeHeadlessModeSupport(req.mode);
     if (!support.supported)
         return refuse(req, info, ExitModeUnsupported, QStringLiteral("mode_unsupported"),
@@ -194,7 +202,7 @@ int runHeadless(const Request &req)
                                   "available yet): %1").arg(names.join(QStringLiteral(", "))));
     }
 
-    // 6. Run.
+    // 7. Run.
     ClaudeRunOptions opts;
     opts.executable = found.path;
     opts.workingDirectory = project.launchDir;

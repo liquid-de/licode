@@ -151,6 +151,20 @@ void ClaudeHeadlessRun::handleLine(const QByteArray &line)
     if (m_handshakeFailed)
         return;
     const ClaudeTranslation t = ClaudeTranslator::translateLine(line);
+    if (t.result) {
+        // The first result ends the turn; a later one never replaces it.
+        if (m_result)
+            return;
+        if (!m_userSent) {
+            failHandshake(QStringLiteral("Claude Code ended a turn before Licode sent the prompt"));
+            return;
+        }
+        if (!isValidClaudeResult(*t.result)) {
+            m_result = t.result;
+            endInput();
+            return;
+        }
+    }
 
     for (const auto &[type, data] : t.events) {
         if (type == EventType::TextDelta) {
@@ -201,10 +215,6 @@ void ClaudeHeadlessRun::handleLine(const QByteArray &line)
                 sendUserMessage();
         }
     }
-    if (t.result && !m_userSent) {
-        failHandshake(QStringLiteral("Claude Code ended a turn before Licode sent the prompt"));
-        return;
-    }
 
     if (t.approvalRequest)
         denyApproval(*t.approvalRequest);
@@ -219,10 +229,6 @@ void ClaudeHeadlessRun::handleLine(const QByteArray &line)
 
     if (t.result) {
         m_result = t.result;
-        if (!isValidClaudeResult(*t.result)) {
-            endInput();
-            return;
-        }
         const QJsonArray reported = t.result->value(QStringLiteral("permission_denials")).toArray();
         for (const QJsonValue &v : reported) {
             const QJsonObject d = v.toObject();
@@ -370,7 +376,10 @@ void ClaudeHeadlessRun::finish()
 
 QString ClaudeHeadlessRun::resultText() const
 {
-    return m_result ? Redactor::redact(m_result->value(QStringLiteral("result")).toString()) : QString();
+    // A malformed result is a protocol failure: none of its text is shown.
+    if (!m_result || !isValidClaudeResult(*m_result))
+        return {};
+    return Redactor::redact(m_result->value(QStringLiteral("result")).toString());
 }
 
 bool ClaudeHeadlessRun::planDelivered() const
@@ -408,7 +417,7 @@ QJsonObject ClaudeHeadlessRun::runtimeInfo() const
 
 std::optional<int> ClaudeHeadlessRun::numTurns() const
 {
-    if (m_result && m_result->contains(QStringLiteral("num_turns")))
+    if (m_result && isValidClaudeResult(*m_result) && m_result->contains(QStringLiteral("num_turns")))
         return m_result->value(QStringLiteral("num_turns")).toInt();
     return std::nullopt;
 }

@@ -40,7 +40,8 @@ struct Sandbox {
         project = root.filePath(QStringLiteral("project"));
         log = root.filePath(QStringLiteral("fake-claude.log"));
         QDir().mkpath(home);
-        QDir().mkpath(project);
+        // Give the fixture its own Git root even under a parent repository.
+        QDir().mkpath(project + QStringLiteral("/.git"));
     }
 
     QProcessEnvironment env() const

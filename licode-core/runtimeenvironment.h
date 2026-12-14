@@ -10,6 +10,11 @@ namespace licode {
 
 struct RuntimeEnvironment {
     QProcessEnvironment environment;
+    // HOME or XDG_* variables that are relative or resolve inside the
+    // project. Nothing may start (exit 7) while any is set this way:
+    // runtimes and Licode itself read configuration from these folders.
+    QStringList invalidProfileDirectories;
+    QString profileDirectoryError() const;
     // Names (never values) of variables that were not passed on and that
     // would change a runtime's provider, credentials or behavior, e.g.
     // ANTHROPIC_API_KEY or NODE_OPTIONS. Shown by `licode doctor`.
@@ -31,6 +36,11 @@ struct RuntimeEnvironment {
 // user's PATH, so it is kept, without empty or relative entries and
 // without entries inside the project.
 RuntimeEnvironment runtimeEnvironment(const QProcessEnvironment &source, const QStringList &projectRoots);
+
+// True when `path` is absolute and neither it nor what it resolves to,
+// following every symbolic link along it (dangling ones too), lies inside
+// a project root. Used for HOME, XDG folders and Licode's config folder.
+bool isOutsideProject(const QString &path, const QStringList &projectRoots);
 
 // runtimeEnvironment() of this process's environment, with no project
 // roots: the default for callers that do not pass their own.

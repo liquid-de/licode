@@ -22,7 +22,7 @@ const QList<Rule> &rules()
     using RE = QRegularExpression;
     static const QList<Rule> list = {
         // PEM private keys, whole block.
-        {RE(QStringLiteral("-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\\s\\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----")), false},
+        {RE(QStringLiteral("-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\\s\\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|\\z)")), false},
         // Authorization headers and similar "key: scheme value" pairs.
         {RE(QStringLiteral("((?:proxy-)?authorization[\"']?\\s*[:=]\\s*[\"']?(?:bearer|basic|token|digest)?\\s*)[^\\s\"',;]+"),
             RE::CaseInsensitiveOption), true},
@@ -119,6 +119,7 @@ QJsonValue Redactor::redact(const QJsonValue &value)
 
 QString StreamRedactor::push(const QString &chunk)
 {
+    static const QRegularExpression keyStart(QStringLiteral("-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----"));
     static const QRegularExpression keyEnd(QStringLiteral("-----END [A-Z0-9 ]*PRIVATE KEY-----"));
     m_pending += chunk;
     QString out;
@@ -146,9 +147,18 @@ QString StreamRedactor::push(const QString &chunk)
 
         qsizetype cut = m_pending.lastIndexOf(QLatin1Char('\n'));
         // An unterminated private key block is held back whole.
-        const qsizetype begin = m_pending.lastIndexOf(QLatin1String("-----BEGIN "));
-        const bool openKey = begin >= 0 && m_pending.indexOf(QLatin1String("PRIVATE KEY-----"), begin) >= 0
-            && m_pending.indexOf(QLatin1String("-----END "), begin) < 0;
+        qsizetype begin = -1;
+        qsizetype offset = 0;
+        for (auto start = keyStart.match(m_pending, offset); start.hasMatch();
+             start = keyStart.match(m_pending, offset)) {
+            const auto end = keyEnd.match(m_pending, start.capturedEnd());
+            if (!end.hasMatch()) {
+                begin = start.capturedStart();
+                break;
+            }
+            offset = end.capturedEnd();
+        }
+        const bool openKey = begin >= 0;
         if (openKey)
             cut = begin > 0 ? m_pending.lastIndexOf(QLatin1Char('\n'), begin - 1) : -1;
 

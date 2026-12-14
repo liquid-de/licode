@@ -6,14 +6,25 @@
 #include <QDir>
 #include <QFileInfo>
 
+#include <pwd.h>
+#include <unistd.h>
+
 namespace licode {
+
+QString accountHomeDirectory()
+{
+    const passwd *account = ::getpwuid(::geteuid());
+    if (!account || !account->pw_dir || !*account->pw_dir)
+        return {};
+    return QDir(QString::fromLocal8Bit(account->pw_dir)).canonicalPath();
+}
 
 QStringList ProjectLocation::roots() const
 {
     // The home directory and the filesystem root are never treated as a
     // project for exclusion: ~/.local/bin would otherwise be excluded when a
     // command runs from ~, or when ~ holds a dotfiles repository.
-    const QString home = QDir(QDir::homePath()).canonicalPath();
+    const QString home = accountHomeDirectory();
     QStringList out;
     for (const QString &r : {launchDir, gitRoot}) {
         if (!r.isEmpty() && r != home && r != QLatin1String("/") && !out.contains(r))
@@ -70,23 +81,27 @@ QList<ProjectSource> inspectClaudeSources(const ProjectLocation &project)
         bool executable;
         bool ancestorToo; // Claude reads it from parent folders as well
     };
-    // From docs/capabilities.md (Claude 2.1.346, E01): CLAUDE.md, AGENTS.md
-    // and .mcp.json are read upwards; settings come from the launch folder.
+    // From docs/capabilities.md (Claude 2.1.346, E01, "Launch from a
+    // subdirectory"): shared settings come from the launch folder only;
+    // CLAUDE.md, AGENTS.md, .mcp.json, local settings, rules, skills,
+    // commands and subagents still load from the project above it. Every
+    // folder up to the home directory is listed for those: an extra entry
+    // in a list of inactive sources is harmless, a missing one is not.
     static const Probe probes[] = {
         {"CLAUDE.md", "instructions", false, true},
         {"CLAUDE.local.md", "instructions", false, false},
         {"AGENTS.md", "instructions", false, true},
         {".claude/settings.json", "settings", true, false},
-        {".claude/settings.local.json", "settings", true, false},
-        {".claude/rules", "rules", false, false},
-        {".claude/skills", "skills", true, false},
-        {".claude/commands", "commands", false, false},
-        {".claude/agents", "subagents", false, false},
+        {".claude/settings.local.json", "settings", true, true},
+        {".claude/rules", "rules", false, true},
+        {".claude/skills", "skills", true, true},
+        {".claude/commands", "commands", false, true},
+        {".claude/agents", "subagents", false, true},
         {".mcp.json", "mcp", true, true},
     };
 
     QList<ProjectSource> out;
-    const QString home = QDir(QDir::homePath()).canonicalPath();
+    const QString home = accountHomeDirectory();
     const QDir launch(project.launchDir);
     QDir d(project.launchDir);
     bool first = true;

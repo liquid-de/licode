@@ -184,10 +184,34 @@ private Q_SLOTS:
         QVERIFY(isInsideAny(repo + QStringLiteral("/tools/claude"), loc.roots()));
     }
 
+    // From a subfolder, the project's local settings, rules, skills,
+    // commands and subagents still load (capabilities.md, E01).
+    void sourcesFromSubfolder()
+    {
+        QTemporaryDir tmp;
+        const QString repo = tmp.filePath(QStringLiteral("repo"));
+        for (const char *d : {"/.git", "/.claude/rules", "/.claude/skills", "/.claude/commands", "/.claude/agents", "/nested/.claude"})
+            QDir().mkpath(repo + QLatin1StringView(d));
+        for (const char *f : {"/.claude/settings.local.json", "/.claude/settings.json", "/.mcp.json", "/nested/.claude/settings.json"}) {
+            QFile file(repo + QLatin1StringView(f));
+            QVERIFY(file.open(QIODevice::WriteOnly));
+        }
+        QStringList paths;
+        for (const ProjectSource &s : inspectClaudeSources(locateProject(repo + QStringLiteral("/nested"))))
+            paths << s.path;
+        for (const char *expected : {".claude/settings.json", "../.claude/settings.local.json", "../.claude/rules",
+                                     "../.claude/skills", "../.claude/commands", "../.claude/agents", "../.mcp.json"})
+            QVERIFY2(paths.contains(QLatin1StringView(expected)), expected);
+        // The project's shared settings do not apply from a subfolder.
+        QVERIFY(!paths.contains(QStringLiteral("../.claude/settings.json")));
+    }
+
     void homeIsNeverAProjectRoot()
     {
         ProjectLocation loc;
-        loc.launchDir = QDir(QDir::homePath()).canonicalPath();
+        // The account's home, whatever $HOME says (CI often sets a temporary one).
+        loc.launchDir = accountHomeDirectory();
+        QVERIFY(!loc.launchDir.isEmpty());
         loc.gitRoot = QStringLiteral("/");
         QVERIFY(loc.roots().isEmpty());
     }

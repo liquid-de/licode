@@ -6,6 +6,10 @@
 #include "project.h"
 
 #include <QDir>
+#include <QFile>
+#include <deque>
+#include <filesystem>
+#include <optional>
 #include <QRegularExpression>
 
 namespace licode {
@@ -26,6 +30,49 @@ const QStringList &runtimeEnvironmentAllowlist()
 
 namespace {
 
+bool isProfileDirectory(const QString &name)
+{
+    return name == QLatin1String("HOME") || name.startsWith(QLatin1String("XDG_"));
+}
+
+// Resolves every symbolic link along `input`, including dangling links
+// and links to paths that do not exist yet (XDG folders often don't), the
+// way the kernel would once the missing parts are created.
+std::optional<std::filesystem::path> resolveAllLinks(const std::filesystem::path &input)
+{
+    namespace fs = std::filesystem;
+    const fs::path relative = input.relative_path(); // iterators must come from one object
+    std::deque<fs::path> parts(relative.begin(), relative.end());
+    fs::path result = "/";
+    int links = 0;
+    while (!parts.empty()) {
+        const fs::path part = parts.front();
+        parts.pop_front();
+        if (part.empty() || part == ".")
+            continue;
+        if (part == "..") {
+            result = result.parent_path();
+            continue;
+        }
+        const fs::path next = result / part;
+        std::error_code error;
+        if (fs::is_symlink(fs::symlink_status(next, error))) {
+            if (++links > 40)
+                return std::nullopt; // a loop
+            const fs::path target = fs::read_symlink(next, error);
+            if (error)
+                return std::nullopt;
+            if (target.is_absolute())
+                result = "/";
+            const fs::path targetParts = target.relative_path();
+            parts.insert(parts.begin(), targetParts.begin(), targetParts.end());
+            continue;
+        }
+        result = next;
+    }
+    return result;
+}
+
 // Variables worth telling the user about when they are dropped: they would
 // select a provider, carry a credential or change how the runtime runs.
 bool affectsRuntime(const QString &name)
@@ -39,6 +86,14 @@ bool affectsRuntime(const QString &name)
 
 } // namespace
 
+bool isOutsideProject(const QString &path, const QStringList &projectRoots)
+{
+    if (path.isEmpty() || !QDir::isAbsolutePath(path) || isInsideAny(path, projectRoots))
+        return false;
+    const auto resolved = resolveAllLinks(QFile::encodeName(path).constData());
+    return resolved && !isInsideAny(QFile::decodeName(resolved->c_str()), projectRoots);
+}
+
 RuntimeEnvironment runtimeEnvironment(const QProcessEnvironment &source, const QStringList &projectRoots)
 {
     RuntimeEnvironment out;
@@ -47,11 +102,26 @@ RuntimeEnvironment runtimeEnvironment(const QProcessEnvironment &source, const Q
     for (const QString &key : keys) {
         if (key == QLatin1String("PATH"))
             continue;
-        if (allow.contains(key) || key.startsWith(QLatin1String("LC_")))
-            out.environment.insert(key, source.value(key));
-        else if (affectsRuntime(key))
+        if (allow.contains(key) || key.startsWith(QLatin1String("LC_"))) {
+            const QString value = source.value(key);
+            if (isProfileDirectory(key) && value.isEmpty())
+                continue;
+            if (isProfileDirectory(key) && !isOutsideProject(value, projectRoots))
+                out.invalidProfileDirectories << key;
+            else
+                out.environment.insert(key, value);
+        } else if (affectsRuntime(key)) {
             out.droppedRuntimeVariables << key;
+        }
     }
+    if (source.value(QStringLiteral("HOME")).isEmpty()) {
+        const QString home = accountHomeDirectory();
+        if (isOutsideProject(home, projectRoots))
+            out.environment.insert(QStringLiteral("HOME"), home);
+        else
+            out.invalidProfileDirectories << QStringLiteral("HOME");
+    }
+    out.invalidProfileDirectories.sort();
     out.droppedRuntimeVariables.sort();
     if (!out.environment.contains(QStringLiteral("TERM")))
         out.environment.insert(QStringLiteral("TERM"), QStringLiteral("dumb"));
@@ -69,6 +139,14 @@ RuntimeEnvironment runtimeEnvironment(const QProcessEnvironment &source, const Q
         path = {QStringLiteral("/usr/local/bin"), QStringLiteral("/usr/bin"), QStringLiteral("/bin")};
     out.environment.insert(QStringLiteral("PATH"), path.join(QLatin1Char(':')));
     return out;
+}
+
+QString RuntimeEnvironment::profileDirectoryError() const
+{
+    if (invalidProfileDirectories.isEmpty())
+        return {};
+    return QStringLiteral("these environment variables must point to absolute directories outside the project: %1")
+        .arg(invalidProfileDirectories.join(QStringLiteral(", ")));
 }
 
 QProcessEnvironment defaultRuntimeEnvironment()

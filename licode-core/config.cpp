@@ -4,6 +4,7 @@
 #include "config.h"
 
 #include "privatefiles.h"
+#include "runtimeenvironment.h"
 
 #include <QDir>
 #include <QJsonObject>
@@ -14,6 +15,14 @@ namespace licode {
 QString configDirectory()
 {
     return QStandardPaths::writableLocation(QStandardPaths::GenericConfigLocation) + QStringLiteral("/licode");
+}
+
+QString configDirectoryProblem(const QStringList &projectRoots, const QString &directory)
+{
+    if (isOutsideProject(directory, projectRoots))
+        return {};
+    return QStringLiteral("Licode's configuration folder %1 is not an absolute folder outside the project; "
+                          "check HOME and XDG_CONFIG_HOME").arg(directory);
 }
 
 UserConfig loadUserConfig(const QString &directory)

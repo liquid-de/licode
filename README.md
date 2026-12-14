@@ -65,9 +65,10 @@ from the one you asked for, Licode stops the run (exit `6`).
 
 ### Project configuration
 
-Licode launches Claude with `--setting-sources user`, so the project's
-`CLAUDE.md`, `.claude/` settings, hooks, skills, commands, agents and
-`.mcp.json` stay inactive. Licode lists them (`licode doctor`, stderr in
+Licode launches Claude with `--setting-sources user` and
+`--strict-mcp-config`, so the project's `CLAUDE.md`, `.claude/` settings,
+hooks, skills, commands, agents and `.mcp.json` stay inactive, and so do
+the MCP servers in your own Claude Code settings. Licode lists them (`licode doctor`, stderr in
 text mode, `project_configuration` in JSON). Trusting a project arrives with
 a later milestone, once controlled loading of project instructions is verified.
 
@@ -98,6 +99,7 @@ by `[REDACTED]` everywhere Licode prints.
 | `4` | Not signed in |
 | `5` | Runtime unavailable: not found, unusable override, untested version, failed start or handshake |
 | `6` | Permission mode not supported, or not preserved by the runtime |
+| `7` | Unsafe environment: `HOME` or an XDG folder is relative or inside the project |
 | `130` | Interrupted (Ctrl+C or SIGTERM; a second signal stops the runtime at once) |
 
 `licode doctor` exits `0` when at least one runtime is usable, `1` when none
@@ -140,7 +142,12 @@ and `PATH` without empty, relative or project entries. Nothing else from your
 shell is passed on: no `ANTHROPIC_*`, `CLAUDE_*`, cloud-provider, proxy or
 `NODE_*` variables, so a project's shell setup (direnv, for example) cannot
 redirect or reconfigure Claude. Sign in with Claude Code itself (`claude auth
-login`); `licode doctor` lists the names of variables it did not pass on.
+login`); `licode doctor` lists the names of variables it did not pass on. Both
+commands refuse to read Licode's configuration or start Claude if `HOME`, a
+forwarded XDG directory or Licode's own configuration folder is relative or
+resolves inside the project, including through a symbolic link (also one
+that points at a folder not created yet). A headless run exits with code `7`
+in this case.
 
 ## Limitations in 0.1a
 
