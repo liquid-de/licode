@@ -1,0 +1,1466 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Licode contributors
+
+// The Licode desktop interface. It only displays what licode app-server
+// sends and sends the person's requests back; every check (trust, modes,
+// approvals, redaction) happens in the server. Runtime text is untrusted
+// and always inserted as text.
+
+import type {
+  Approval,
+  ApprovalOption,
+  BridgeResult,
+  DiffFile,
+  DiffView,
+  LicodeBridge,
+  Notification,
+  ProjectSource,
+  RpcError,
+  RuntimeCheck,
+  SessionEvent,
+  SessionSnapshot,
+  TrustInfo,
+  UsageReport,
+  UserConfig,
+} from '../shared/protocol';
+import { $, append, Child, clear, h, visibleText } from './dom';
+import { renderMarkdown } from './markdown';
+import { icon } from './icons';
+import { TitleBar } from './titlebar';
+
+declare global {
+  interface Window {
+    licode: LicodeBridge;
+  }
+}
+
+const bridge = window.licode;
+const MAX_DEBUG_EVENTS = 5000;
+
+interface SessionUI {
+  snap: SessionSnapshot;
+  transcript: HTMLElement;
+  events: SessionEvent[]; // Developer mode view, memory only
+  approvals: Approval[];
+  stream: { el: HTMLElement; text: string } | null;
+  tools: Map<string, HTMLElement>;
+  draft: string;
+  usage: UsageReport | null;
+  // The first prompt's first line: the session's name in the sidebar.
+  title: string;
+  changes: { added: number; removed: number; files: number } | null;
+}
+
+const sessions = new Map<string, SessionUI>();
+let current: string | null = null;
+let developerMode = false;
+let serverDown = false;
+let debugListener: ((e: SessionEvent) => void) | null = null;
+
+// ------------------------------------------------------------------ helpers
+
+async function call<T = any>(method: string, params: Record<string, unknown> = {}): Promise<BridgeResult<T>> {
+  try {
+    return await bridge.request<T>(method, params);
+  } catch (e) {
+    return { ok: false, error: { code: -32603, message: String(e) } };
+  }
+}
+
+function openLink(url: string): void {
+  void bridge.openExternal(url);
+}
+
+function relativeTo(base: string, p: string): string {
+  if (p.startsWith(base + '/')) return p.slice(base.length + 1);
+  return p;
+}
+
+function plural(n: number, one: string, many = one + 's'): string {
+  return `${n} ${n === 1 ? one : many}`;
+}
+
+function formatTokens(n: number): string {
+  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1)}M`;
+  if (n >= 1000) return `${(n / 1000).toFixed(1)}k`;
+  return String(n);
+}
+
+function stateLabel(s: SessionSnapshot, ui: SessionUI): string {
+  if (ui.approvals.length) return 'Waiting for you';
+  switch (s.state) {
+    case 'starting':
+      return 'Starting…';
+    case 'idle':
+      return 'Ready';
+    case 'busy':
+      return 'Working…';
+    case 'interrupting':
+      return 'Interrupting…';
+    case 'ended':
+      return 'Stopped';
+  }
+}
+
+function errorText(e: RpcError): string {
+  return e.data?.message ?? e.message;
+}
+
+function isNearBottom(el: HTMLElement): boolean {
+  return el.scrollHeight - el.scrollTop - el.clientHeight < 80;
+}
+
+// ------------------------------------------------------------------ dialogs
+
+const dialogEl = $('#dialog') as HTMLDialogElement;
+
+// Shows a modal dialog; resolves with the value passed to close().
+function showDialog<T>(
+  title: string,
+  build: (body: HTMLElement, close: (v: T) => void) => Child[] | void,
+  fallback: T,
+  wide = false,
+): Promise<T> {
+  return new Promise<T>((resolve) => {
+    if (dialogEl.open) dialogEl.close();
+    clear(dialogEl);
+    dialogEl.className = wide ? 'wide' : '';
+    let value = fallback;
+    let done = false;
+    const close = (v: T) => {
+      value = v;
+      dialogEl.close();
+    };
+    const titleId = 'dialog-title';
+    dialogEl.setAttribute('aria-labelledby', titleId);
+    const body = h('div', { class: 'dialog-body' });
+    const header = h(
+      'header',
+      { class: 'dialog-header' },
+      h('h2', { id: titleId }, title),
+      h('button', { class: 'icon', title: 'Close', 'aria-label': 'Close', onclick: () => close(fallback) }, '✕'),
+    );
+    append(dialogEl, header, body);
+    const extra = build(body, close);
+    if (extra) append(body, ...extra);
+    dialogEl.addEventListener(
+      'close',
+      () => {
+        if (done) return;
+        done = true;
+        resolve(value);
+      },
+      { once: true },
+    );
+    dialogEl.showModal();
+  });
+}
+
+function buttonRow(...buttons: HTMLElement[]): HTMLElement {
+  return h('div', { class: 'button-row' }, ...buttons);
+}
+
+async function showLaunchError(error: RpcError): Promise<void> {
+  const code = error.data?.exit_code;
+  const kind = error.data?.kind;
+  const wantSettings = await showDialog<boolean>(
+    'Cannot start the session',
+    (_body, close) => [
+      h('p', null, visibleText(errorText(error))),
+      code !== undefined ? h('p', { class: 'muted' }, `Exit code ${code}${kind ? ` · ${kind}` : ''} — the same check as licode -p.`) : null,
+      buttonRow(
+        h('button', { onclick: () => close(true) }, 'Provider settings…'),
+        h('button', { class: 'primary', onclick: () => close(false) }, 'Close'),
+      ),
+    ],
+    false,
+  );
+  if (wantSettings) await openSettings();
+}
+
+function sourceList(sources: ProjectSource[]): HTMLElement {
+  return h(
+    'ul',
+    { class: 'source-list' },
+    ...sources.map((s) =>
+      h(
+        'li',
+        null,
+        h('code', null, visibleText(s.path)),
+        h('span', { class: 'muted' }, ` ${s.kind}`),
+        s.executable ? h('span', { class: 'badge warn' }, 'can run commands or change routing') : null,
+      ),
+    ),
+  );
+}
+
+// The trust prompt: what Claude Code would load from this folder.
+function trustPrompt(directory: string, sources: ProjectSource[], trust: TrustInfo): Promise<'open_restricted' | null> {
+  return showDialog<'open_restricted' | null>(
+    'This folder has configuration Claude Code would load',
+    (_body, close) => {
+      const openBtn = h('button', { class: 'primary', onclick: () => close('open_restricted') }, 'Open restricted');
+      queueMicrotask(() => openBtn.focus());
+      return [
+        h('p', null, h('code', null, visibleText(directory))),
+        sourceList(sources),
+        h(
+          'p',
+          null,
+          'Open restricted keeps all of it inactive: Claude Code starts without the project’s instructions, settings, hooks, MCP servers or helpers.',
+        ),
+        trust.trust_project_available ? null : h('p', { class: 'muted' }, trust.trust_project_unavailable_reason),
+        buttonRow(
+          h('button', { onclick: () => close(null) }, 'Cancel'),
+          h(
+            'button',
+            {
+              disabled: !trust.trust_project_available,
+              title: trust.trust_project_available ? '' : trust.trust_project_unavailable_reason,
+            },
+            'Trust project',
+          ),
+          openBtn,
+        ),
+      ];
+    },
+    null,
+  );
+}
+
+// ------------------------------------------------------------------ sessions
+
+async function openProject(directory?: string | null): Promise<void> {
+  if (serverDown) return;
+  const dir = directory ?? (await bridge.chooseDirectory());
+  if (!dir) return;
+  const inspect = await call('project/inspect', { directory: dir });
+  if (!inspect.ok) {
+    await showLaunchError(inspect.error);
+    return;
+  }
+  const info = inspect.result;
+  if (!info.ok) {
+    await showLaunchError({ code: -32001, message: info.message, data: info });
+    return;
+  }
+  const params: Record<string, unknown> = { directory: dir };
+  if (info.trust.required) {
+    const decision = await trustPrompt(info.project.launch_dir, info.sources, info.trust);
+    if (!decision) return;
+    params.trust = decision;
+  }
+  await startSession(params);
+}
+
+async function newChat(): Promise<void> {
+  if (serverDown) return;
+  await startSession({ scratch: true });
+}
+
+async function startSession(params: Record<string, unknown>): Promise<void> {
+  setBusyCursor(true);
+  const r = await call<{ session: SessionSnapshot }>('session/start', params);
+  setBusyCursor(false);
+  if (!r.ok) {
+    if (r.error.data?.kind === 'trust_required' && r.error.data.sources && r.error.data.trust) {
+      // The folder changed since it was inspected: ask again.
+      const decision = await trustPrompt(String(params.directory), r.error.data.sources, r.error.data.trust);
+      if (decision) await startSession({ ...params, trust: decision });
+      return;
+    }
+    await showLaunchError(r.error);
+    return;
+  }
+  const snap = r.result.session;
+  if (!sessions.has(snap.session_id)) {
+    sessions.set(snap.session_id, {
+      snap,
+      transcript: h('div', { class: 'transcript', role: 'log', 'aria-live': 'polite', 'aria-label': 'Transcript' }),
+      events: [],
+      approvals: [],
+      stream: null,
+      tools: new Map(),
+      draft: '',
+      usage: null,
+      title: '',
+      changes: null,
+    });
+    const ui = sessions.get(snap.session_id)!;
+    for (const note of snap.capture_notes) notice(ui, 'info', `Diff baseline: ${note}`);
+    void refreshChanges(ui);
+  }
+  selectSession(snap.session_id);
+}
+
+function setBusyCursor(on: boolean): void {
+  document.body.classList.toggle('waiting', on);
+}
+
+function selectSession(id: string | null): void {
+  if (current && sessions.has(current)) {
+    const draft = document.querySelector<HTMLTextAreaElement>('#composer-input');
+    if (draft) sessions.get(current)!.draft = draft.value;
+  }
+  current = id;
+  renderSidebar();
+  renderMain();
+}
+
+async function closeSession(id: string): Promise<void> {
+  const ui = sessions.get(id);
+  if (!ui) return;
+  if (ui.snap.state === 'busy' || ui.approvals.length) {
+    const ok = await showDialog<boolean>(
+      'Close this session?',
+      (_b, close) => [
+        h('p', null, 'A turn is running. Closing stops Claude Code and discards this conversation.'),
+        buttonRow(h('button', { onclick: () => close(false) }, 'Cancel'), h('button', { class: 'danger', onclick: () => close(true) }, 'Close session')),
+      ],
+      false,
+    );
+    if (!ok) return;
+  }
+  await call('session/close', { session_id: id });
+  sessions.delete(id);
+  if (current === id) current = sessions.keys().next().value ?? null;
+  renderSidebar();
+  renderMain();
+}
+
+// ------------------------------------------------------------------ sidebar
+
+const collapsedGroups = new Set<string>();
+
+function sessionTitle(ui: SessionUI): string {
+  return ui.title || (ui.snap.scratch ? ui.snap.label : 'New session');
+}
+
+function folderName(dir: string): string {
+  const parts = dir.split('/').filter(Boolean);
+  return parts[parts.length - 1] ?? dir;
+}
+
+// Sessions grouped by project folder, chats last, as a tree.
+function renderSidebar(): void {
+  const list = $('#session-groups');
+  clear(list);
+  const groups = new Map<string, { label: string; dir: string | null; items: [string, SessionUI][] }>();
+  for (const [id, ui] of sessions) {
+    const s = ui.snap;
+    const key = s.scratch ? '\u0000chats' : s.project.launch_dir;
+    if (!groups.has(key)) groups.set(key, { label: s.scratch ? 'Chats' : folderName(s.project.launch_dir), dir: s.scratch ? null : s.project.launch_dir, items: [] });
+    groups.get(key)!.items.push([id, ui]);
+  }
+  const ordered = [...groups.entries()].sort(([a], [b]) => (a.startsWith('\u0000') ? 1 : 0) - (b.startsWith('\u0000') ? 1 : 0));
+  for (const [key, g] of ordered) {
+    const collapsed = collapsedGroups.has(key);
+    const header = h(
+      'div',
+      { class: 'group-header' },
+      h(
+        'button',
+        {
+          class: 'group-toggle',
+          'aria-expanded': String(!collapsed),
+          title: g.dir ?? 'Chats in private, empty folders',
+          onclick: () => {
+            if (collapsed) collapsedGroups.delete(key);
+            else collapsedGroups.add(key);
+            renderSidebar();
+          },
+        },
+        h('span', { class: 'group-name' }, visibleText(g.label)),
+        icon('chevron'),
+      ),
+      h(
+        'button',
+        {
+          class: 'tool-button small-icon',
+          title: g.dir ? `New session in ${g.dir}` : 'New chat',
+          'aria-label': g.dir ? `New session in ${g.label}` : 'New chat',
+          onclick: () => void (g.dir ? openProject(g.dir) : newChat()),
+        },
+        icon('plus'),
+      ),
+    );
+    const items = h('div', { class: 'group-items', role: 'group', hidden: collapsed });
+    for (const [id, ui] of g.items) {
+      const s = ui.snap;
+      const waiting = ui.approvals.length > 0;
+      items.appendChild(
+        h(
+          'div',
+          { class: `session-item${id === current ? ' active' : ''}`, role: 'listitem' },
+          h(
+            'button',
+            {
+              class: 'session-open',
+              'aria-current': id === current ? 'page' : undefined,
+              title: `${sessionTitle(ui)} · ${stateLabel(s, ui)}`,
+              onclick: () => selectSession(id),
+            },
+            h('span', { class: 'session-name' }, visibleText(sessionTitle(ui))),
+            h('span', { class: `dot state-${waiting ? 'waiting' : s.state}`, 'aria-label': stateLabel(s, ui) }),
+          ),
+          h('button', { class: 'tool-button small-icon session-close', title: 'Close session', 'aria-label': 'Close session', onclick: () => void closeSession(id) }, icon('close')),
+        ),
+      );
+    }
+    list.appendChild(h('div', { class: 'session-group', role: 'listitem' }, header, items));
+  }
+}
+
+// ------------------------------------------------------------------ main view
+
+function renderMain(): void {
+  const welcome = $('#welcome');
+  const view = $('#session-view');
+  const ui = current ? sessions.get(current) : undefined;
+  // Names the window in the task manager.
+  document.title = ui ? `${visibleText(sessionTitle(ui))} — Licode` : 'Licode';
+  renderCaption(ui);
+  welcome.hidden = !!ui;
+  view.hidden = !ui;
+  document.body.classList.toggle('no-session', !ui);
+  clear(view);
+  renderDetails(ui);
+  if (!ui) return;
+  view.append(ui.transcript, h('div', { id: 'approval-area' }), h('div', { id: 'composer' }));
+  renderApproval(ui);
+  renderComposer(ui);
+  ui.transcript.scrollTop = ui.transcript.scrollHeight;
+}
+
+// The title bar's caption: the session's title and a menu of its actions.
+function renderCaption(ui: SessionUI | undefined): void {
+  const caption = $('#titlebar .caption');
+  const menuBox = $('#titlebar .caption-menu');
+  caption.textContent = ui ? visibleText(sessionTitle(ui)) : 'Licode';
+  caption.title = ui ? (ui.snap.scratch ? 'Private chat folder' : ui.snap.project.launch_dir) : '';
+  clear(menuBox);
+  if (!ui) return;
+  const button = h('button', { class: 'tool-button', title: 'Session actions', 'aria-label': 'Session actions', 'aria-haspopup': 'menu' }, icon('more'));
+  button.addEventListener('click', () => showMenu(button, sessionActions(ui)));
+  menuBox.appendChild(button);
+}
+
+interface MenuItem {
+  label: string;
+  icon?: string;
+  disabled?: boolean;
+  danger?: boolean;
+  run: () => void;
+}
+
+function sessionActions(ui: SessionUI): MenuItem[] {
+  const s = ui.snap;
+  const items: MenuItem[] = [
+    { label: 'Changes…', icon: 'diff', run: () => void openDiff(ui, 'session') },
+    { label: 'Usage limits…', icon: 'gauge', disabled: s.state === 'ended', run: () => void openUsage(ui) },
+  ];
+  if (developerMode) items.push({ label: 'Events…', icon: 'events', run: () => openDebug(ui) });
+  items.push(
+    { label: 'New conversation', icon: 'refresh', disabled: s.state === 'busy' || s.state === 'interrupting', run: () => void clearConversation(ui) },
+    { label: 'Close session', icon: 'close', danger: true, run: () => void closeSession(s.session_id) },
+  );
+  return items;
+}
+
+const menuEl = $('#menu');
+let menuCleanup: (() => void) | null = null;
+
+function hideMenu(): void {
+  menuEl.hidden = true;
+  clear(menuEl);
+  menuCleanup?.();
+  menuCleanup = null;
+}
+
+function showMenu(anchor: HTMLElement, items: MenuItem[]): void {
+  hideMenu();
+  for (const item of items) {
+    const b = h('button', { role: 'menuitem', class: item.danger ? 'menu-item danger-text' : 'menu-item', disabled: item.disabled }, item.icon ? icon(item.icon) : null, item.label);
+    b.addEventListener('click', () => {
+      hideMenu();
+      item.run();
+    });
+    menuEl.appendChild(b);
+  }
+  const r = anchor.getBoundingClientRect();
+  menuEl.style.left = `${Math.min(r.left, window.innerWidth - 230)}px`;
+  menuEl.style.top = `${r.bottom + 4}px`;
+  menuEl.hidden = false;
+  (menuEl.querySelector('button:not(:disabled)') as HTMLElement | null)?.focus();
+  const onDown = (e: MouseEvent) => {
+    if (!menuEl.contains(e.target as Node)) hideMenu();
+  };
+  const onKey = (e: KeyboardEvent) => {
+    const buttons = [...menuEl.querySelectorAll<HTMLButtonElement>('button:not(:disabled)')];
+    const i = buttons.indexOf(document.activeElement as HTMLButtonElement);
+    if (e.key === 'Escape') {
+      hideMenu();
+      anchor.focus();
+    } else if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+      e.preventDefault();
+      const next = buttons[(i + (e.key === 'ArrowDown' ? 1 : buttons.length - 1)) % buttons.length];
+      next?.focus();
+    }
+  };
+  setTimeout(() => document.addEventListener('mousedown', onDown), 0);
+  document.addEventListener('keydown', onKey);
+  window.addEventListener('blur', hideMenu);
+  menuCleanup = () => {
+    document.removeEventListener('mousedown', onDown);
+    document.removeEventListener('keydown', onKey);
+    window.removeEventListener('blur', hideMenu);
+  };
+}
+
+function select(label: string, options: { value: string; label: string; disabled?: boolean; title?: string }[], value: string,
+                disabled: boolean, onChange: (v: string) => void, title = ''): HTMLElement {
+  const sel = h('select', { disabled, title: title || label, 'aria-label': label, class: 'pill-select' });
+  for (const o of options) {
+    const opt = h('option', { value: o.value, disabled: o.disabled, title: o.title }, o.label);
+    sel.appendChild(opt);
+  }
+  sel.value = value;
+  sel.addEventListener('change', () => onChange(sel.value));
+  return sel;
+}
+
+// Mode, model and effort: in the composer, as Claude Code applies them
+// between turns.
+function renderControls(ui: SessionUI): void {
+  const box = document.getElementById('session-controls');
+  if (!box || ui.snap.session_id !== current) return;
+  clear(box);
+  const s = ui.snap;
+  const between = s.state === 'idle';
+  const ended = s.state === 'ended';
+  const id = s.session_id;
+
+  box.append(
+    select(
+      'Permission mode',
+      s.modes.map((m) => ({
+        value: m.mode,
+        label: m.available ? m.title : `${m.title} (unavailable)`,
+        disabled: !m.available,
+        title: m.reason,
+      })),
+      s.mode,
+      !(between || ended),
+      async (v) => {
+        const r = await call('session/setMode', { session_id: id, mode: v });
+        if (!r.ok) {
+          notice(ui, 'error', `Permission mode: ${errorText(r.error)}`);
+          renderControls(ui);
+        } else if (r.result.applies === 'next_conversation') {
+          notice(ui, 'info', `Permission mode for the next conversation: ${v}`);
+        }
+      },
+      between || ended ? 'Permission mode: changes apply between turns' : 'Permission mode: change between turns',
+    ),
+  );
+
+  const models = s.models_reported && s.models.length
+    ? s.models.map((m) => ({ value: m.value, label: m.display_name || m.value, title: m.description }))
+    : [];
+  const currentModel = s.models.find((m) => m.value === s.model || m.resolved_model === s.model);
+  if (!currentModel) models.unshift({ value: s.model, label: s.model || 'Default', title: '' });
+  box.append(h('span', { class: 'spacer' }));
+  box.append(
+    select(
+      'Model',
+      models,
+      currentModel ? currentModel.value : s.model,
+      !between || !s.models_reported || s.models.length === 0,
+      async (v) => {
+        const r = await call('session/setModel', { session_id: id, model: v });
+        if (!r.ok) {
+          notice(ui, 'error', `Model: ${errorText(r.error)}`);
+          renderControls(ui);
+        }
+      },
+      s.models_reported ? 'Model' : 'Claude Code did not report which models it offers, so the model cannot change in this session.',
+    ),
+  );
+
+  const efforts = [{ value: '', label: 'Default effort' }, ...s.supported_efforts.map((e) => ({ value: e, label: e[0]!.toUpperCase() + e.slice(1) }))];
+  box.append(
+    select('Reasoning effort', efforts, s.effort ?? '', !between || s.supported_efforts.length === 0, async (v) => {
+      const r = await call('session/setEffort', { session_id: id, effort: v === '' ? null : v });
+      if (!r.ok) {
+        notice(ui, 'error', `Reasoning effort: ${errorText(r.error)}`);
+        renderControls(ui);
+      }
+    }),
+  );
+}
+
+// ------------------------------------------------------------------ details panel
+
+function detailRow(iconName: string, main: Child, extra?: Child, action?: Child): HTMLElement {
+  return h('div', { class: 'detail-row' }, icon(iconName), h('div', { class: 'detail-text' }, h('div', { class: 'detail-main' }, main), extra ? h('div', { class: 'detail-extra' }, extra) : null), action ?? null);
+}
+
+function renderDetails(ui: SessionUI | undefined): void {
+  const box = $('#details');
+  clear(box);
+  if (!ui) return;
+  const s = ui.snap;
+  const restricted = s.sources.length ? `${plural(s.sources.length, 'project item')} kept inactive` : 'No project configuration to load';
+  append(
+    box,
+    h('h2', { class: 'details-heading' }, 'Session'),
+    detailRow('folder', visibleText(s.scratch ? 'Private chat folder' : folderName(s.project.launch_dir)), visibleText(s.scratch ? 'Removed when the chat closes' : s.project.launch_dir)),
+    detailRow('runtime', `Claude Code ${s.runtime.version}`, `${s.model || 'default model'}${s.effort ? ` · ${s.effort} effort` : ''}`),
+    detailRow('shield', 'Restricted launch', restricted),
+    detailRow('state', h('span', null, h('span', { class: `dot inline state-${ui.approvals.length ? 'waiting' : s.state}` }), stateLabel(s, ui)), plural(s.turn_count, 'turn')),
+    h('h2', { class: 'details-heading' }, 'Changes'),
+    detailRow(
+      'diff',
+      ui.changes
+        ? ui.changes.files === 0
+          ? 'No changes yet'
+          : h('span', null, h('span', { class: 'plus' }, `+${ui.changes.added}`), ' ', h('span', { class: 'minus' }, `−${ui.changes.removed}`), ' ', h('span', { class: 'muted' }, `in ${plural(ui.changes.files, 'file')}`))
+        : 'Session diff',
+      'Since this session started',
+      h('button', { class: 'small', onclick: () => void openDiff(ui, 'session') }, 'View'),
+    ),
+    s.working_tree_available
+      ? detailRow('folder', 'Working tree', 'All current Git changes', h('button', { class: 'small', onclick: () => void openDiff(ui, 'working_tree') }, 'View'))
+      : null,
+    h('h2', { class: 'details-heading' }, 'Account'),
+    detailRow('gauge', 'Usage limits', 'From Claude Code', h('button', { class: 'small', disabled: s.state === 'ended', onclick: () => void openUsage(ui) }, 'View')),
+    developerMode ? h('h2', { class: 'details-heading' }, 'Developer') : null,
+    developerMode ? detailRow('events', 'Runtime events', `${ui.events.length} in memory`, h('button', { class: 'small', onclick: () => openDebug(ui) }, 'View')) : null,
+    h(
+      'div',
+      { class: 'details-actions' },
+      h('button', { disabled: s.state === 'busy' || s.state === 'interrupting', title: 'The Session diff keeps its start', onclick: () => void clearConversation(ui) }, 'New conversation'),
+      h('button', { class: 'danger-outline', onclick: () => void closeSession(s.session_id) }, 'Close session'),
+    ),
+  );
+}
+
+// Counts for the details panel, from the Session diff.
+async function refreshChanges(ui: SessionUI): Promise<void> {
+  const r = await call<DiffView>('diff/get', { session_id: ui.snap.session_id, view: 'session' });
+  if (!r.ok || !r.result.available) return;
+  ui.changes = { added: r.result.added ?? 0, removed: r.result.removed ?? 0, files: r.result.files.length };
+  if (ui.snap.session_id === current) renderDetails(ui);
+}
+
+async function clearConversation(ui: SessionUI): Promise<void> {
+  const r = await call('session/clear', { session_id: ui.snap.session_id });
+  if (!r.ok) notice(ui, 'error', errorText(r.error));
+}
+
+function renderComposer(ui: SessionUI): void {
+  const box = document.getElementById('composer');
+  if (!box || ui.snap.session_id !== current) return;
+  const existing = document.getElementById('composer-input') as HTMLTextAreaElement | null;
+  const draft = existing ? existing.value : ui.draft;
+  const hadFocus = existing !== null && document.activeElement === existing;
+  clear(box);
+  const s = ui.snap;
+  const busy = s.state === 'busy' || s.state === 'interrupting';
+  const input = h('textarea', {
+    id: 'composer-input',
+    'aria-label': 'Message to Claude Code',
+    disabled: s.state === 'ended',
+  }) as HTMLTextAreaElement;
+  input.rows = 1;
+  input.placeholder = s.state === 'ended' ? 'Claude Code has stopped. Start a new conversation to continue.' : 'Ask Claude Code…';
+  input.value = draft;
+  // Grows with its text, up to a third of the window.
+  const fit = () => {
+    input.style.height = 'auto';
+    input.style.height = `${Math.min(input.scrollHeight, window.innerHeight / 3)}px`;
+  };
+  input.addEventListener('input', fit);
+  const send = async () => {
+    const text = input.value;
+    if (!text.trim() || ui.snap.state !== 'idle') return;
+    const r = await call('turn/start', { session_id: s.session_id, text });
+    if (r.ok) {
+      input.value = '';
+      ui.draft = '';
+      fit();
+    } else {
+      notice(ui, 'error', errorText(r.error));
+    }
+  };
+  const interrupt = async () => {
+    const r = await call('turn/interrupt', { session_id: s.session_id });
+    if (!r.ok) notice(ui, 'error', errorText(r.error));
+  };
+  input.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
+      e.preventDefault();
+      void send();
+    } else if (e.key === 'Escape' && busy) {
+      e.preventDefault();
+      void interrupt();
+    }
+  });
+  const button = busy
+    ? h('button', { class: 'round-button stop', title: 'Interrupt the turn (Esc)', 'aria-label': 'Interrupt', disabled: s.state === 'interrupting', onclick: () => void interrupt() }, icon('stop'))
+    : h('button', { class: 'round-button send', title: 'Send (Enter; Shift+Enter for a new line)', 'aria-label': 'Send', disabled: s.state !== 'idle', onclick: () => void send() }, icon('send'));
+  box.append(
+    h(
+      'div',
+      { class: 'composer-box' },
+      input,
+      h('div', { class: 'composer-tools' }, h('div', { id: 'session-controls', class: 'session-controls' }), button),
+    ),
+    h(
+      'div',
+      { class: 'composer-status', 'aria-live': 'polite' },
+      h('span', { class: `dot inline state-${ui.approvals.length ? 'waiting' : s.state}` }),
+      stateLabel(s, ui),
+      h('span', { class: 'sep' }, '·'),
+      visibleText(s.scratch ? 'Private chat' : folderName(s.project.launch_dir)),
+      h('span', { class: 'sep' }, '·'),
+      'Restricted launch',
+      busy ? h('span', { class: 'hint' }, 'Esc interrupts') : null,
+    ),
+  );
+  renderControls(ui);
+  requestAnimationFrame(fit);
+  if (hadFocus || (s.state === 'idle' && !ui.approvals.length && !dialogEl.open)) input.focus();
+}
+
+// ------------------------------------------------------------------ transcript
+
+function stickToBottom(ui: SessionUI, fn: () => void): void {
+  const stick = isNearBottom(ui.transcript);
+  fn();
+  if (stick) ui.transcript.scrollTop = ui.transcript.scrollHeight;
+}
+
+function notice(ui: SessionUI, level: 'info' | 'warn' | 'error', text: string, ...extra: Child[]): void {
+  stickToBottom(ui, () => {
+    ui.transcript.appendChild(h('div', { class: `notice ${level}`, role: level === 'error' ? 'alert' : undefined }, visibleText(text), ...extra));
+  });
+}
+
+function toolSummary(ui: SessionUI, tool: string, input: Record<string, unknown>): string {
+  const s = (k: string) => (typeof input[k] === 'string' ? (input[k] as string) : '');
+  const base = ui.snap.project.launch_dir;
+  if (tool === 'Bash') return s('command').split('\n')[0] ?? '';
+  if (s('file_path')) return relativeTo(base, s('file_path'));
+  if (s('notebook_path')) return relativeTo(base, s('notebook_path'));
+  if (s('pattern')) return s('pattern') + (s('path') ? ` in ${relativeTo(base, s('path'))}` : '');
+  if (s('url')) return s('url');
+  if (s('query')) return s('query');
+  if (s('description')) return s('description');
+  return '';
+}
+
+function jsonBlock(value: unknown): HTMLElement {
+  return h('pre', { class: 'json' }, visibleText(JSON.stringify(value, null, 2)));
+}
+
+function finishStream(ui: SessionUI): void {
+  ui.stream = null;
+}
+
+function onEvent(ui: SessionUI, e: SessionEvent): void {
+  ui.events.push(e);
+  if (ui.events.length > MAX_DEBUG_EVENTS) ui.events.splice(0, ui.events.length - MAX_DEBUG_EVENTS);
+  if (debugListener && ui.snap.session_id === current) debugListener(e);
+  const t = ui.transcript;
+  switch (e.type) {
+    case 'session_started':
+      notice(ui, 'info', `Claude Code ${String(e.runtime_version ?? '')} started · model ${String(e.model ?? '')}`);
+      break;
+    case 'turn_started':
+      finishStream(ui);
+      if (!ui.title) {
+        const first = String(e.text ?? '').trim().split('\n')[0] ?? '';
+        ui.title = first.length > 80 ? `${first.slice(0, 79)}…` : first;
+        renderSidebar();
+        if (ui.snap.session_id === current) renderMain();
+      }
+      stickToBottom(ui, () => t.appendChild(h('div', { class: 'msg user' }, h('div', { class: 'msg-body' }, visibleText(String(e.text ?? ''))))));
+      t.scrollTop = t.scrollHeight;
+      break;
+    case 'text_delta': {
+      stickToBottom(ui, () => {
+        if (!ui.stream) {
+          const el = h('div', { class: 'msg assistant streaming' }, h('div', { class: 'msg-body plain' }));
+          t.appendChild(el);
+          ui.stream = { el, text: '' };
+        }
+        ui.stream.text += String(e.text ?? '');
+        (ui.stream.el.firstChild as HTMLElement).textContent = visibleText(ui.stream.text);
+      });
+      break;
+    }
+    case 'text': {
+      stickToBottom(ui, () => {
+        const body = h('div', { class: 'msg-body' });
+        body.appendChild(renderMarkdown(String(e.text ?? ''), openLink));
+        if (e.streamed && ui.stream) {
+          ui.stream.el.classList.remove('streaming');
+          ui.stream.el.replaceChildren(body);
+        } else {
+          t.appendChild(h('div', { class: 'msg assistant' }, body));
+        }
+        ui.stream = null;
+      });
+      break;
+    }
+    case 'tool_call': {
+      finishStream(ui);
+      const tool = String(e.tool ?? '');
+      const input = (e.input ?? {}) as Record<string, unknown>;
+      const card = h(
+        'div',
+        { class: 'tool' },
+        h('div', { class: 'tool-head' }, h('span', { class: 'tool-name' }, visibleText(tool)), h('span', { class: 'tool-summary' }, visibleText(toolSummary(ui, tool, input)))),
+        h('details', { class: 'tool-input' }, h('summary', null, 'Input'), jsonBlock(input)),
+      );
+      ui.tools.set(String(e.tool_use_id ?? ''), card);
+      stickToBottom(ui, () => t.appendChild(card));
+      break;
+    }
+    case 'tool_result': {
+      const card = ui.tools.get(String(e.tool_use_id ?? ''));
+      const content = String(e.content ?? '');
+      const lines = content.split('\n');
+      const result = h(
+        'details',
+        { class: `tool-result${e.is_error ? ' error' : ''}` },
+        h('summary', null, e.is_error ? 'Error' : 'Result', h('span', { class: 'muted' }, ` · ${plural(lines.length, 'line')}${e.truncated ? ' · truncated' : ''}`)),
+        h('pre', null, visibleText(content)),
+      );
+      if (lines.length <= 6 || e.is_error) result.open = true;
+      stickToBottom(ui, () => (card ?? t).appendChild(result));
+      break;
+    }
+    case 'approval_allowed': {
+      const card = ui.tools.get(String(e.tool_use_id ?? ''));
+      const then = e.then_mode ? `, then ${String(e.then_mode)} after this turn` : '';
+      const line = h('div', { class: 'decision allowed' }, `✓ Allowed by you${then}`);
+      stickToBottom(ui, () => (card ?? t).appendChild(line));
+      break;
+    }
+    case 'approval_denied': {
+      const card = ui.tools.get(String(e.tool_use_id ?? ''));
+      const by = e.decided_by === 'claude' ? 'Claude Code' : e.decided_by === 'licode' ? 'Licode' : 'you';
+      const reason = e.reason ? `: ${String(e.reason)}` : '';
+      const line = h('div', { class: 'decision denied' }, visibleText(`✗ Denied by ${by}${reason}`));
+      stickToBottom(ui, () => (card ?? t).appendChild(line));
+      break;
+    }
+    case 'approval_cancelled':
+      notice(ui, 'info', e.cancelled_by === 'cancelled_by_runtime' ? 'Claude Code withdrew an approval request.' : 'Approval request closed.');
+      break;
+    case 'mode_changed':
+      notice(ui, 'info', `Permission mode: ${String(e.mode ?? '')}`);
+      break;
+    case 'model_changed':
+      notice(ui, 'info', `Model: ${String(e.model ?? '')}`);
+      break;
+    case 'effort_changed':
+      notice(ui, 'info', `Reasoning effort: ${String(e.effort ?? '')}`);
+      break;
+    case 'usage': {
+      const tokens = (e.tokens ?? {}) as Record<string, number>;
+      const parts = [`${formatTokens(tokens.input_tokens ?? 0)} in`, `${formatTokens(tokens.output_tokens ?? 0)} out`];
+      if (typeof e.cost_usd === 'number') parts.push(`$${e.cost_usd.toFixed(4)} (estimated by Claude Code)`);
+      stickToBottom(ui, () => t.appendChild(h('div', { class: 'turn-meta' }, parts.join(' · '))));
+      break;
+    }
+    case 'error':
+      notice(ui, 'error', String(e.message ?? 'Error'));
+      break;
+    case 'runtime_exited':
+      finishStream(ui);
+      break;
+    default:
+      break; // turn_completed is reported by turn/finished; raw only in the Events view
+  }
+}
+
+// ------------------------------------------------------------------ approvals
+
+function approvalDetails(ui: SessionUI, a: Approval): Child[] {
+  const input = a.input;
+  const s = (k: string) => (typeof input[k] === 'string' ? (input[k] as string) : '');
+  const out: Child[] = [];
+  if (a.tool === 'Bash' && s('command')) {
+    out.push(h('pre', { class: 'command' }, visibleText(s('command'))));
+  } else if (a.tool === 'Edit' && s('file_path')) {
+    out.push(h('div', null, h('code', null, visibleText(relativeTo(ui.snap.project.launch_dir, s('file_path'))))));
+    out.push(
+      h(
+        'pre',
+        { class: 'diff' },
+        ...s('old_string').split('\n').map((l) => h('div', { class: 'del' }, visibleText('- ' + l))),
+        ...s('new_string').split('\n').map((l) => h('div', { class: 'add' }, visibleText('+ ' + l))),
+      ),
+    );
+  } else if (a.tool === 'Write' && s('file_path')) {
+    const lines = s('content').split('\n');
+    out.push(h('div', null, h('code', null, visibleText(relativeTo(ui.snap.project.launch_dir, s('file_path')))), h('span', { class: 'muted' }, ` · ${plural(lines.length, 'line')}`)));
+    out.push(h('pre', { class: 'diff' }, ...lines.slice(0, 40).map((l) => h('div', { class: 'add' }, visibleText('+ ' + l))), lines.length > 40 ? h('div', { class: 'muted' }, `… ${lines.length - 40} more lines`) : null));
+  } else if (a.tool === 'ExitPlanMode' && s('plan')) {
+    const plan = h('div', { class: 'plan' });
+    plan.appendChild(renderMarkdown(s('plan'), openLink));
+    out.push(plan);
+  } else {
+    out.push(jsonBlock(input));
+  }
+  return out;
+}
+
+function renderApproval(ui: SessionUI): void {
+  const area = document.getElementById('approval-area');
+  if (!area || ui.snap.session_id !== current) return;
+  clear(area);
+  const a = ui.approvals[0];
+  if (!a) return;
+  const answer = async (o: ApprovalOption) => {
+    const params: Record<string, unknown> = { session_id: ui.snap.session_id, request_id: a.request_id, decision: o.decision };
+    if (o.mode) params.mode = o.mode;
+    const r = await call('approval/answer', params);
+    if (!r.ok) notice(ui, 'error', `Approval: ${errorText(r.error)}`);
+  };
+  const buttons = a.options.map((o) =>
+    h(
+      'button',
+      {
+        class: o.decision === 'deny' ? '' : 'primary',
+        'data-key': o.key,
+        title: `Shortcut: ${o.key}`,
+        onclick: () => void answer(o),
+      },
+      h('kbd', null, o.key),
+      ' ',
+      o.label,
+    ),
+  );
+  const card = h(
+    'section',
+    { class: 'approval', role: 'alertdialog', 'aria-label': `Claude Code asks to use ${a.tool}`, tabindex: -1 },
+    h('div', { class: 'approval-title' }, 'Claude Code asks to use ', h('strong', null, visibleText(a.tool)), a.description ? h('span', { class: 'muted' }, visibleText(` · ${a.description}`)) : null),
+    h(
+      'div',
+      { class: 'approval-body' },
+      ...approvalDetails(ui, a),
+      a.decision_reason ? h('div', { class: 'muted small' }, visibleText(`Reason: ${a.decision_reason}`)) : null,
+      ...a.other_suggestions.map((sug) => h('div', { class: 'muted small' }, visibleText(`Not offered (Licode does not change Claude’s settings): ${sug}`))),
+      ui.approvals.length > 1 ? h('div', { class: 'muted small' }, `${ui.approvals.length - 1} more waiting`) : null,
+    ),
+    h('div', { class: 'button-row' }, ...buttons),
+  );
+  area.appendChild(card);
+  if (!dialogEl.open) card.focus();
+}
+
+// y / n / a answer the open approval, unless typing in a field.
+document.addEventListener('keydown', (e) => {
+  if (e.ctrlKey || e.altKey || e.metaKey || dialogEl.open) return;
+  const target = e.target as HTMLElement | null;
+  if (target && (target.tagName === 'TEXTAREA' || target.tagName === 'INPUT' || target.tagName === 'SELECT')) return;
+  const btn = document.querySelector<HTMLButtonElement>(`#approval-area button[data-key="${CSS.escape(e.key.toLowerCase())}"]`);
+  if (btn) {
+    e.preventDefault();
+    btn.click();
+  }
+});
+
+// ------------------------------------------------------------------ diff
+
+async function openDiff(ui: SessionUI, view: 'session' | 'working_tree'): Promise<void> {
+  let active = view;
+  await showDialog<void>(
+    'Changes',
+    (_body) => {
+      const tabs = h('div', { class: 'tabs', role: 'tablist' });
+      const content = h('div', { class: 'diff-content', role: 'tabpanel' });
+      const load = async () => {
+        clear(tabs);
+        for (const [key, label] of [['session', 'Session'], ['working_tree', 'Working tree']] as const) {
+          const unavailable = key === 'working_tree' && !ui.snap.working_tree_available;
+          tabs.appendChild(
+            h(
+              'button',
+              {
+                role: 'tab',
+                class: key === active ? 'active' : '',
+                'aria-selected': String(key === active),
+                disabled: unavailable,
+                title: unavailable ? ui.snap.working_tree_unavailable_reason : key === 'session' ? 'Net changes since this session started, by anyone' : 'All current Git changes: staged, unstaged and untracked',
+                onclick: () => {
+                  active = key;
+                  void load();
+                },
+              },
+              label,
+            ),
+          );
+        }
+        tabs.appendChild(h('button', { class: 'refresh', onclick: () => void load() }, 'Refresh'));
+        clear(content);
+        content.appendChild(h('p', { class: 'muted' }, 'Comparing…'));
+        const r = await call<DiffView>('diff/get', { session_id: ui.snap.session_id, view: active });
+        clear(content);
+        if (!r.ok) {
+          content.appendChild(h('p', { class: 'notice error' }, errorText(r.error)));
+          return;
+        }
+        renderDiffView(content, r.result);
+      };
+      void load();
+      return [tabs, content];
+    },
+    undefined,
+    true,
+  );
+}
+
+function renderDiffView(box: HTMLElement, v: DiffView): void {
+  if (!v.available) {
+    box.appendChild(h('p', { class: 'muted' }, visibleText(v.unavailable_reason || `${v.name} is unavailable.`)));
+    return;
+  }
+  const totals = v.added !== null && v.removed !== null ? h('span', null, h('span', { class: 'plus' }, `+${v.added}`), ' ', h('span', { class: 'minus' }, `−${v.removed}`)) : h('span', { class: 'muted' }, 'line counts incomplete');
+  box.appendChild(h('div', { class: 'diff-summary' }, `${plural(v.files.length, 'changed file')} · `, totals, v.incomplete ? h('span', { class: 'badge warn' }, 'incomplete') : null));
+  for (const n of v.notes) box.appendChild(h('p', { class: 'muted small' }, visibleText(n)));
+  if (!v.files.length) {
+    box.appendChild(h('p', { class: 'muted' }, v.name === 'Session' ? 'No changes since the session started.' : 'No changes in the working tree.'));
+    return;
+  }
+  const expandAll = h('button', { class: 'small' }, 'Expand all');
+  expandAll.addEventListener('click', () => {
+    const all = box.querySelectorAll('details.diff-file');
+    const open = expandAll.textContent === 'Expand all';
+    all.forEach((d) => ((d as HTMLDetailsElement).open = open));
+    expandAll.textContent = open ? 'Collapse all' : 'Expand all';
+  });
+  box.appendChild(h('div', { class: 'button-row left' }, expandAll));
+  let lastSection = '';
+  for (const f of v.files) {
+    if (f.section !== 'session' && f.section !== lastSection) {
+      box.appendChild(h('h3', { class: 'diff-section' }, f.section[0]!.toUpperCase() + f.section.slice(1)));
+      lastSection = f.section;
+    }
+    box.appendChild(renderDiffFile(f));
+  }
+}
+
+function renderDiffFile(f: DiffFile): HTMLElement {
+  const counts = f.complete ? h('span', { class: 'counts' }, h('span', { class: 'plus' }, `+${f.added}`), ' ', h('span', { class: 'minus' }, `−${f.removed}`)) : h('span', { class: 'counts muted' }, f.binary ? 'binary' : '—');
+  const body = h('div', { class: 'diff-body' });
+  if (f.note) body.appendChild(h('p', { class: 'muted small' }, visibleText(f.note)));
+  for (const hunk of f.hunks) {
+    const pre = h('pre', { class: 'hunk' });
+    pre.appendChild(h('div', { class: 'hunk-head' }, `@@ -${hunk.old_start},${hunk.old_count} +${hunk.new_start},${hunk.new_count} @@`));
+    for (const [kind, text] of hunk.lines) {
+      pre.appendChild(h('div', { class: kind === '+' ? 'add' : kind === '-' ? 'del' : 'ctx' }, visibleText(`${kind} ${text}`)));
+    }
+    body.appendChild(pre);
+  }
+  if (f.old_missing_newline || f.new_missing_newline) body.appendChild(h('p', { class: 'muted small' }, 'No newline at end of file'));
+  return h('details', { class: 'diff-file' }, h('summary', null, h('span', { class: `status ${f.status.replace(/\s/g, '-')}` }, f.status), ' ', h('code', null, visibleText(f.path)), ' ', counts), body);
+}
+
+// ------------------------------------------------------------------ usage
+
+async function openUsage(ui: SessionUI): Promise<void> {
+  const r = await call('session/requestUsage', { session_id: ui.snap.session_id });
+  await showDialog<void>(
+    'Usage',
+    (body) => {
+      if (!r.ok) return [h('p', { class: 'notice error' }, errorText(r.error))];
+      const fill = () => {
+        clear(body);
+        if (!ui.usage) {
+          body.appendChild(h('p', { class: 'muted' }, 'Asking Claude Code…'));
+          return;
+        }
+        renderUsage(body, ui.usage);
+      };
+      ui.usage = null;
+      usageWaiter = () => fill();
+      fill();
+      return;
+    },
+    undefined,
+  );
+  usageWaiter = null;
+}
+
+let usageWaiter: (() => void) | null = null;
+
+function renderUsage(box: HTMLElement, u: UsageReport): void {
+  if (u.subscription_type) box.appendChild(h('p', null, `Plan: ${u.subscription_type}`));
+  if (!u.rate_limits_available) box.appendChild(h('p', { class: 'muted' }, visibleText(u.rate_limits_unavailable_reason || 'Rate limits are not reported.')));
+  for (const l of u.limits) {
+    const pct = Math.max(0, Math.min(100, l.used_percent));
+    box.appendChild(
+      h(
+        'div',
+        { class: `limit ${l.severity}` },
+        h('div', { class: 'limit-label' }, `${l.kind.replace(/_/g, ' ')}${l.scope ? ` (${l.scope})` : ''}`, h('span', { class: 'muted' }, ` · ${l.precise ? pct.toFixed(1) : Math.round(pct)}% used${l.resets_at ? ` · resets ${new Date(l.resets_at).toLocaleString()}` : ''}`)),
+        h('div', { class: 'meter', role: 'meter', 'aria-valuenow': String(pct), 'aria-valuemin': '0', 'aria-valuemax': '100' }, h('div', { class: 'meter-fill' })),
+      ),
+    );
+    const fillEl = box.lastElementChild!.querySelector('.meter-fill') as HTMLElement;
+    fillEl.style.width = `${pct}%`;
+  }
+  if (u.session_cost_usd !== null) box.appendChild(h('p', { class: 'muted' }, `This session: $${u.session_cost_usd.toFixed(4)} (estimated by Claude Code)`));
+}
+
+// ------------------------------------------------------------------ developer view
+
+function openDebug(ui: SessionUI): void {
+  void showDialog<void>(
+    'Events (Developer mode, in memory)',
+    (_body) => {
+      const filter = h('input', { type: 'search', 'aria-label': 'Filter by type' }) as HTMLInputElement;
+      filter.placeholder = 'Filter by type, e.g. raw';
+      const list = h('div', { class: 'event-list' });
+      const row = (e: SessionEvent) =>
+        h('details', { class: `event ${e.type === 'raw' ? 'raw' : ''}`, 'data-type': e.type }, h('summary', null, `#${e.seq} ${e.type}`), jsonBlock(e));
+      const apply = () => {
+        const q = filter.value.trim();
+        list.querySelectorAll<HTMLElement>('.event').forEach((el) => (el.hidden = q !== '' && !String(el.dataset.type).includes(q)));
+      };
+      for (const e of ui.events) list.appendChild(row(e));
+      filter.addEventListener('input', apply);
+      debugListener = (e) => {
+        list.appendChild(row(e));
+        apply();
+      };
+      void call('session/events', { session_id: ui.snap.session_id }).then((r) => {
+        // Earlier raw events, kept by the server, appear once Developer mode is on.
+        if (!r.ok) return;
+        const seen = new Set(ui.events.map((e) => `${e.seq}`));
+        for (const e of r.result.events as SessionEvent[]) if (!seen.has(`${e.seq}`)) list.appendChild(row(e));
+        apply();
+      });
+      return [h('p', { class: 'muted small' }, 'Sanitized by Licode before display. Nothing here is written to disk.'), filter, list];
+    },
+    undefined,
+    true,
+  ).then(() => {
+    debugListener = null;
+  });
+}
+
+// ------------------------------------------------------------------ settings
+
+async function openSettings(): Promise<void> {
+  const cfg = await call<UserConfig>('config/read');
+  if (!cfg.ok) {
+    await showDialog<void>('Settings', () => [h('p', { class: 'notice error' }, errorText(cfg.error))], undefined);
+    return;
+  }
+  const c = cfg.result;
+  await showDialog<void>(
+    'Settings',
+    (_body, close) => {
+      const path = h('input', { type: 'text', id: 'claude-path', value: c.claude_path }) as HTMLInputElement;
+      path.placeholder = 'Search PATH and the usual folders';
+      const status = h('div', { class: 'runtime-status', 'aria-live': 'polite' });
+      const bypass = h('input', { type: 'checkbox', id: 'allow-bypass' }) as HTMLInputElement;
+      bypass.checked = c.allow_bypass_permissions;
+      const mib = (n: number) => Math.max(1, Math.round(n / (1024 * 1024)));
+      const maxFile = h('input', { type: 'number', id: 'diff-file', value: String(mib(c.diff_max_file_bytes)) }) as HTMLInputElement;
+      const maxTotal = h('input', { type: 'number', id: 'diff-total', value: String(mib(c.diff_max_total_bytes)) }) as HTMLInputElement;
+      maxFile.min = maxTotal.min = '1';
+      const message = h('div', { 'aria-live': 'polite' });
+      const check = async () => {
+        clear(status);
+        status.appendChild(h('span', { class: 'muted' }, 'Checking…'));
+        const r = await call<RuntimeCheck>('runtime/check', { claude_path: path.value.trim() });
+        clear(status);
+        if (!r.ok) status.appendChild(h('span', { class: 'notice error' }, errorText(r.error)));
+        else renderRuntimeCheck(status, r.result);
+      };
+      const save = async () => {
+        clear(message);
+        const r = await call<UserConfig>('config/write', {
+          claude_path: path.value.trim(),
+          allow_bypass_permissions: bypass.checked,
+          diff_max_file_bytes: Math.max(1, Number(maxFile.value) || 1) * 1024 * 1024,
+          diff_max_total_bytes: Math.max(1, Number(maxTotal.value) || 1) * 1024 * 1024,
+        });
+        if (!r.ok) message.appendChild(h('p', { class: 'notice error' }, errorText(r.error)));
+        else {
+          close(undefined);
+          void refreshWelcome();
+        }
+      };
+      void check();
+      // Applies at once; the other settings wait for Save.
+      const appearance = h('div', { class: 'segmented', role: 'radiogroup', 'aria-label': 'Appearance' });
+      const setAppearance = (value: string) => {
+        for (const b of appearance.querySelectorAll('button')) b.setAttribute('aria-checked', String(b.dataset.value === value));
+      };
+      for (const [value, label] of [['system', 'System'], ['light', 'Light'], ['dark', 'Dark']] as const) {
+        const b = h('button', { role: 'radio', 'data-value': value, 'aria-checked': String(c.appearance === value) }, label);
+        b.addEventListener('click', async () => {
+          const r = await call<UserConfig>('config/write', { appearance: value });
+          if (r.ok) setAppearance(value);
+          else message.appendChild(h('p', { class: 'notice error' }, errorText(r.error)));
+        });
+        appearance.appendChild(b);
+      }
+      return [
+        h('h3', null, 'Appearance'),
+        appearance,
+        h('p', { class: 'muted small' }, 'System follows the desktop’s light or dark colours. Colours, fonts and the title bar come from your KDE colour scheme and window decoration.'),
+        h('h3', null, 'Claude Code'),
+        h('label', { for: 'claude-path' }, 'Executable path (optional)'),
+        h('div', { class: 'row' }, path, h('button', { onclick: () => void check() }, 'Check')),
+        status,
+        h('h3', null, 'Permissions'),
+        h('label', { class: 'toggle' }, bypass, ' Allow Bypass permissions'),
+        h('p', { class: 'muted small' }, 'Bypass permissions also needs a runtime that supports it; Claude Code 2.1.346 has not been verified with it.'),
+        h('h3', null, 'Diffs'),
+        h('div', { class: 'row' }, h('label', { for: 'diff-file' }, 'Largest file compared (MiB)'), maxFile),
+        h('div', { class: 'row' }, h('label', { for: 'diff-total' }, 'Snapshot memory budget (MiB)'), maxTotal),
+        c.problems.length ? h('div', { class: 'notice error' }, ...c.problems.map((p) => h('div', null, visibleText(`${p.file}: ${p.message}`)))) : null,
+        c.warnings.length ? h('div', { class: 'notice warn' }, ...c.warnings.map((w) => h('div', null, visibleText(w)))) : null,
+        h('p', { class: 'muted small' }, visibleText(`Stored privately in ${c.directory}`)),
+        message,
+        buttonRow(h('button', { onclick: () => close(undefined) }, 'Cancel'), h('button', { class: 'primary', onclick: () => void save() }, 'Save')),
+      ];
+    },
+    undefined,
+  );
+}
+
+function renderRuntimeCheck(box: HTMLElement, r: RuntimeCheck): void {
+  if (!r.found) {
+    box.appendChild(h('p', { class: 'notice warn' }, visibleText(r.override_error ? `Path: ${r.override_error}` : 'Claude Code was not found on PATH or in the usual folders.')));
+    return;
+  }
+  box.appendChild(h('div', null, visibleText(`Found (${r.source}): ${r.path}`)));
+  if (r.version_error) box.appendChild(h('div', { class: 'notice error' }, visibleText(`Version: ${r.version_error}`)));
+  if (r.version)
+    box.appendChild(
+      h('div', null, `Version ${r.version} `, r.tested ? h('span', { class: 'badge ok' }, 'verified') : h('span', { class: 'badge warn' }, `not verified (verified: ${r.tested_versions.join(', ')})`)),
+    );
+  if (r.auth) {
+    const a = r.auth;
+    const text = a.logged_in === null ? `Sign-in status unknown${a.error ? ` (${a.error})` : ''}` : a.logged_in ? ['Signed in', a.auth_method, a.api_provider].filter(Boolean).join(' · ') : 'Not signed in: run "claude auth login" in a terminal';
+    box.appendChild(h('div', null, visibleText(text)));
+  }
+}
+
+async function refreshWelcome(): Promise<void> {
+  const el = $('#welcome-runtime');
+  el.textContent = 'Checking Claude Code…';
+  const r = await call<RuntimeCheck>('runtime/check');
+  clear(el);
+  if (!r.ok) {
+    el.textContent = errorText(r.error);
+    return;
+  }
+  const c = r.result;
+  if (!c.found) el.textContent = 'Claude Code was not found. Install it, or set its path in Provider settings.';
+  else if (!c.version) el.textContent = `Claude Code at ${c.path}: ${c.version_error ?? 'version unknown'}`;
+  else
+    el.textContent = `Claude Code ${c.version}${c.tested ? '' : ' (not verified with this Licode; sessions are refused)'}${c.auth?.logged_in === false ? ' · not signed in' : c.auth?.logged_in ? ' · signed in' : ''}`;
+}
+
+// ------------------------------------------------------------------ notifications
+
+function onNotification(n: Notification): void {
+  if (titleBar.onNotification(n)) return;
+  const p = n.params ?? {};
+  if (n.method === 'server/exited') {
+    serverDown = true;
+    showBanner(`licode app-server stopped unexpectedly${p.code !== null && p.code !== undefined ? ` (exit ${p.code})` : p.signal ? ` (${p.signal})` : ''}. Its sessions are gone.`, 'Restart', async () => {
+      const r = await bridge.reconnect();
+      if (r.ok) {
+        serverDown = false;
+        sessions.clear();
+        current = null;
+        hideBanner();
+        if (developerMode) await call('developer/setEnabled', { enabled: true });
+        renderSidebar();
+        renderMain();
+      }
+    });
+    return;
+  }
+  if (n.method === 'app/openPending') {
+    void openPending();
+    return;
+  }
+  const ui = typeof p.session_id === 'string' ? sessions.get(p.session_id) : p.session ? sessions.get(p.session.session_id) : undefined;
+  if (!ui) return;
+  switch (n.method) {
+    case 'session/event':
+      onEvent(ui, p as SessionEvent);
+      break;
+    case 'session/updated':
+      ui.snap = p.session as SessionSnapshot;
+      ui.approvals = ui.snap.open_approvals.slice();
+      renderSidebar();
+      if (ui.snap.session_id === current) {
+        renderApproval(ui);
+        renderComposer(ui);
+        renderDetails(ui);
+      }
+      break;
+    case 'approval/requested':
+      if (!ui.approvals.some((a) => a.request_id === p.approval.request_id)) ui.approvals.push(p.approval as Approval);
+      renderApproval(ui);
+      renderSidebar();
+      if (ui.snap.session_id === current) {
+        renderComposer(ui);
+        renderDetails(ui);
+      }
+      break;
+    case 'approval/closed':
+      ui.approvals = ui.approvals.filter((a) => a.request_id !== p.request_id);
+      renderApproval(ui);
+      renderSidebar();
+      if (ui.snap.session_id === current) {
+        renderComposer(ui);
+        renderDetails(ui);
+      }
+      break;
+    case 'turn/finished':
+      finishStream(ui);
+      void refreshChanges(ui);
+      if (p.status === 'interrupted') notice(ui, 'warn', 'Interrupted.');
+      else if (p.status !== 'success') notice(ui, 'error', p.error_message || 'The turn ended with an error.');
+      break;
+    case 'session/ended': {
+      ui.approvals = [];
+      const tail: string[] = Array.isArray(p.stderr_tail) ? p.stderr_tail : [];
+      const restart = h('button', { class: 'small', onclick: () => void clearConversation(ui) }, 'Start a new conversation');
+      notice(
+        ui,
+        p.exit_code === 0 ? 'info' : 'error',
+        `Claude Code stopped${p.during_startup ? ' during start-up' : ''} (exit ${p.exit_code})${p.message ? `: ${p.message}` : ''}`,
+        tail.length ? h('pre', { class: 'stderr' }, visibleText(tail.join('\n'))) : null,
+        h('div', null, restart),
+      );
+      break;
+    }
+    case 'session/cleared':
+      ui.title = '';
+      renderSidebar();
+      if (ui.snap.session_id === current) renderMain();
+      clear(ui.transcript);
+      ui.tools.clear();
+      ui.stream = null;
+      ui.approvals = [];
+      ui.events = [];
+      notice(ui, 'info', 'New conversation. The Session diff still compares with the start of this session.');
+      break;
+    case 'session/controlFailed':
+      notice(ui, 'error', `Claude Code refused: ${String(p.message ?? '')}`);
+      break;
+    case 'session/usage':
+      ui.usage = p.report as UsageReport;
+      usageWaiter?.();
+      break;
+  }
+}
+
+function showBanner(text: string, action?: string, onAction?: () => void): void {
+  const b = $('#banner');
+  clear(b);
+  append(b, h('span', null, text), action && onAction ? h('button', { onclick: onAction }, action) : null);
+  b.hidden = false;
+}
+
+function hideBanner(): void {
+  $('#banner').hidden = true;
+}
+
+async function openPending(): Promise<void> {
+  for (;;) {
+    const dir = await bridge.initialDirectory();
+    if (!dir) return;
+    await openProject(dir);
+  }
+}
+
+// ------------------------------------------------------------------ start
+
+const titleBar = new TitleBar($('#titlebar'), bridge);
+
+// The side panels: shown or hidden for this run of the app. Until toggled,
+// the details panel follows the window's width (style.css).
+function panelShown(which: 'sidebar' | 'details'): boolean {
+  if (document.body.classList.contains(`hide-${which}`)) return false;
+  if (document.body.classList.contains(`show-${which}`)) return true;
+  return which === 'sidebar' || !narrow.matches;
+}
+
+function togglePanel(which: 'sidebar' | 'details'): void {
+  const show = !panelShown(which);
+  document.body.classList.toggle(`hide-${which}`, !show);
+  document.body.classList.toggle(`show-${which}`, show);
+  updatePanelButtons();
+}
+
+const narrow = window.matchMedia('(max-width: 1099px)');
+
+function updatePanelButtons(): void {
+  for (const which of ['sidebar', 'details'] as const) $(`#toggle-${which}`).setAttribute('aria-pressed', String(panelShown(which)));
+}
+
+function init(): void {
+  bridge.onNotification(onNotification);
+  void titleBar.start();
+  $('#toggle-sidebar').append(icon('sidebar'));
+  $('#toggle-details').append(icon('panel'));
+  $('#toggle-sidebar').addEventListener('click', () => togglePanel('sidebar'));
+  $('#toggle-details').addEventListener('click', () => togglePanel('details'));
+  $('#new-chat').append(icon('chat'), h('span', null, 'New chat'));
+  $('#open-project').append(icon('folder'), h('span', null, 'Open project…'));
+  $('#open-settings').append(icon('gear'), h('span', null, 'Settings'));
+  narrow.addEventListener('change', updatePanelButtons);
+  updatePanelButtons();
+  $('#open-project').addEventListener('click', () => void openProject());
+  $('#welcome-open').addEventListener('click', () => void openProject());
+  $('#new-chat').addEventListener('click', () => void newChat());
+  $('#welcome-chat').addEventListener('click', () => void newChat());
+  $('#open-settings').addEventListener('click', () => void openSettings());
+  $('#welcome-settings').addEventListener('click', () => void openSettings());
+  const dev = $('#developer-mode') as HTMLInputElement;
+  dev.addEventListener('change', async () => {
+    const r = await call('developer/setEnabled', { enabled: dev.checked });
+    if (r.ok) developerMode = dev.checked;
+    else dev.checked = developerMode;
+    const ui = current ? sessions.get(current) : undefined;
+    if (ui) renderDetails(ui);
+  });
+  document.addEventListener('keydown', (e) => {
+    if (e.ctrlKey && !e.altKey && e.key.toLowerCase() === 'b') {
+      e.preventDefault();
+      togglePanel(e.shiftKey ? 'details' : 'sidebar');
+      return;
+    }
+    if (!e.ctrlKey || e.altKey || e.shiftKey) return;
+    if (e.key === 'o') {
+      e.preventDefault();
+      void openProject();
+    } else if (e.key === 'n') {
+      e.preventDefault();
+      void newChat();
+    }
+  });
+  renderSidebar();
+  renderMain();
+  void refreshWelcome();
+  void openPending();
+}
+
+init();

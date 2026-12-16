@@ -18,7 +18,7 @@ set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
 find_package(Qt6 6.5 REQUIRED COMPONENTS Core)
 
-option(BUILD_DESKTOP "Build the licode-desktop Qt Widgets application" ON)
+option(BUILD_DESKTOP "Build the licode-desktop Electron app (needs npm and Electron)" ON)
 
 add_compile_definitions(
     QT_NO_CAST_FROM_ASCII
@@ -35,10 +35,8 @@ add_subdirectory(licode-core)
 add_subdirectory(licode-cli)
 
 if(BUILD_DESKTOP)
-    find_package(Qt6 6.5 REQUIRED COMPONENTS Gui GuiPrivate Widgets Svg ShaderTools)
-    find_package(KF6 6.0 REQUIRED COMPONENTS CoreAddons I18n IconThemes DBusAddons WindowSystem Config)
+    # An Electron app driven by `licode app-server`; no Qt GUI libraries.
     add_subdirectory(licode-desktop)
-    install(FILES data/org.kde.licode.desktop DESTINATION ${KDE_INSTALL_APPDIR})
 endif()
 
 if(BUILD_TESTING)

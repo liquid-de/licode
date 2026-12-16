@@ -402,6 +402,11 @@ private Q_SLOTS:
         QTest::newRow("doctor-not-first") << QStringList{QStringLiteral("--model"), QStringLiteral("x"), QStringLiteral("doctor")} << 0 << true;
         QTest::newRow("path-typo") << QStringList{QStringLiteral("./no-such-licode-dir"), QStringLiteral("hi")} << 0 << true;
         QTest::newRow("root-dir") << QStringList{QStringLiteral("/"), QStringLiteral("hi")} << int(K::Interactive) << false;
+        QTest::newRow("desktop") << QStringList{QStringLiteral("--desktop")} << int(K::Desktop) << false;
+        QTest::newRow("desktop-folder") << QStringList{QStringLiteral("--desktop"), QStringLiteral(".")} << int(K::Desktop) << false;
+        QTest::newRow("desktop-with-p") << QStringList{QStringLiteral("--desktop"), QStringLiteral("-p"), QStringLiteral("hi")} << 0 << true;
+        QTest::newRow("app-server") << QStringList{QStringLiteral("app-server")} << int(K::AppServer) << false;
+        QTest::newRow("app-server-extra") << QStringList{QStringLiteral("app-server"), QStringLiteral(".")} << 0 << true;
     }
 
     void arguments()

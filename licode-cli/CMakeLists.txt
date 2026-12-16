@@ -8,6 +8,7 @@ add_library(licode-cli-lib STATIC
     doctor.cpp doctor.h
     launch.cpp launch.h
     interactive.cpp interactive.h
+    appserver.cpp appserver.h
     diffrender.cpp diffrender.h
     terminal/textwidth.cpp terminal/textwidth.h
     terminal/lineeditor.cpp terminal/lineeditor.h

@@ -3,6 +3,8 @@
 
 #include "interactive.h"
 
+#include "claude/claudechoices.h"
+
 #include "claude/claudesession.h"
 #include "claude/claudeversion.h"
 #include "diff/workspacesnapshot.h"
@@ -47,14 +49,7 @@ QString sgr(const char *s)
 
 QString modeTitle(PermissionMode m)
 {
-    switch (m) {
-    case PermissionMode::Manual: return QStringLiteral("Manual");
-    case PermissionMode::AcceptEdits: return QStringLiteral("Accept edits");
-    case PermissionMode::Auto: return QStringLiteral("Auto");
-    case PermissionMode::Plan: return QStringLiteral("Plan");
-    case PermissionMode::Bypass: return QStringLiteral("Bypass permissions");
-    }
-    return {};
+    return permissionModeTitle(m);
 }
 
 QString effortDescription(ReasoningEffort e)
@@ -144,12 +139,7 @@ QString formatMoney(double amount, const QString &currency)
     return QStringLiteral("%1 %2").arg(sanitizeForTerminal(currency)).arg(amount, 0, 'f', 2);
 }
 
-struct Choice {
-    QChar key;
-    QString label;
-    ApprovalChoice choice;
-    PermissionMode mode = PermissionMode::Manual;
-};
+using Choice = ApprovalOption;
 
 class InteractiveApp : public QObject
 {
@@ -880,10 +870,7 @@ private:
 
     QString modeAvailability(PermissionMode m) const
     {
-        if (m == PermissionMode::Bypass && !m_launch.config.allowBypassPermissions)
-            return QStringLiteral("needs \"allowBypassPermissions\": true in settings.json");
-        const ClaudeModeSupport s = claudeInteractiveModeSupport(m);
-        return s.supported ? QString() : s.reason;
+        return interactiveModeUnavailableReason(m, m_launch.config);
     }
 
     void commandPermissions(const QStringList &args)
@@ -1195,33 +1182,7 @@ private:
 
     // ----------------------------------------------------------- approvals
 
-    QList<Choice> choicesFor(const ClaudeApproval &a) const
-    {
-        QList<Choice> out;
-        if (a.tool == QLatin1String("ExitPlanMode")) {
-            out << Choice{QLatin1Char('y'), QStringLiteral("approve, continue in Manual"), ApprovalChoice::AllowAndSwitchMode,
-                          PermissionMode::Manual};
-            if (claudeInteractiveModeSupport(PermissionMode::AcceptEdits).supported)
-                out << Choice{QLatin1Char('a'), QStringLiteral("approve, continue in Accept edits"),
-                              ApprovalChoice::AllowAndSwitchMode, PermissionMode::AcceptEdits};
-            out << Choice{QLatin1Char('n'), QStringLiteral("keep planning"), ApprovalChoice::Deny};
-            return out;
-        }
-        if (a.tool == QLatin1String("AskUserQuestion")) {
-            // Answering through the approval is not verified: decline, and
-            // the person answers in their next message.
-            out << Choice{QLatin1Char('n'), QStringLiteral("decline (answer in your next message)"), ApprovalChoice::Deny};
-            return out;
-        }
-        out << Choice{QLatin1Char('y'), QStringLiteral("allow"), ApprovalChoice::Allow};
-        out << Choice{QLatin1Char('n'), QStringLiteral("deny"), ApprovalChoice::Deny};
-        if (!a.modeSuggestions.isEmpty()) {
-            const PermissionMode m = a.modeSuggestions.first();
-            out << Choice{QLatin1Char('a'), QStringLiteral("allow, then %1 after this turn").arg(modeTitle(m)),
-                          ApprovalChoice::AllowAndSwitchMode, m};
-        }
-        return out;
-    }
+    QList<Choice> choicesFor(const ClaudeApproval &a) const { return approvalOptions(a); }
 
     void onApproval(const ClaudeApproval &a)
     {

@@ -13,7 +13,8 @@ namespace licode {
 // project-supplied Licode configuration.
 //
 //   ~/.config/licode/settings.json   {"allowBypassPermissions": false,
-//                                     "diffMaxFileBytes": 1048576, "diffMaxTotalBytes": 67108864}
+//                                     "diffMaxFileBytes": 1048576, "diffMaxTotalBytes": 67108864,
+//                                     "desktopAppearance": "system"}
 //   ~/.config/licode/providers.json  {"claude": {"path": "/abs/path/to/claude"}}
 struct ConfigProblem {
     QString file;    // "settings.json" or "providers.json"
@@ -26,6 +27,9 @@ struct UserConfig {
     // Diff snapshot limits; 0 keeps Licode's defaults (DiffLimits).
     qint64 diffMaxFileBytes = 0;
     qint64 diffMaxTotalBytes = 0;
+    // licode-desktop's colours: "system" (follow the desktop), "light" or
+    // "dark". A wrong value is only a warning: it changes nothing but looks.
+    QString desktopAppearance = QStringLiteral("system");
     QString claudePathOverride;     // empty when not set
     bool claudeOverrideSet = false; // a "path" key was present, even if invalid
     // A file that exists but is not private or not valid. Its settings are
@@ -46,7 +50,8 @@ UserConfig loadUserConfig(const QString &directory = configDirectory());
 // Writes settings.json or providers.json privately (0700 dir, 0600 file).
 // An empty `claudePath` removes the override from providers.json.
 bool saveUserSettings(bool allowBypassPermissions, qint64 diffMaxFileBytes, qint64 diffMaxTotalBytes,
-                      QString *error, const QString &directory = configDirectory());
+                      const QString &desktopAppearance, QString *error, const QString &directory = configDirectory());
+bool isDesktopAppearance(const QString &value);
 bool saveClaudeProviderOverride(const QString &claudePath, QString *error,
                                 const QString &directory = configDirectory());
 

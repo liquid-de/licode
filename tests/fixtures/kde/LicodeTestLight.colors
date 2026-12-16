@@ -1,0 +1,25 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# SPDX-FileCopyrightText: 2026 Licode contributors
+# E18: a KDE colour scheme with values the test looks for.
+[Colors:View]
+BackgroundNormal=250,240,230
+BackgroundAlternate=240,230,220
+ForegroundNormal=20,30,40
+ForegroundInactive=128,128,128
+ForegroundLink=1,2,3
+ForegroundNegative=200,10,10
+ForegroundNeutral=200,100,10
+ForegroundPositive=10,150,10
+
+[Colors:Window]
+BackgroundNormal=240,230,220
+
+[Colors:Button]
+BackgroundNormal=240,230,220
+
+[Colors:Selection]
+BackgroundNormal=11,22,33
+ForegroundNormal=255,255,255
+
+[General]
+Name=Licode Test Light

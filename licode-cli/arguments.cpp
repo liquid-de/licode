@@ -16,6 +16,7 @@ QString usageText()
         "  licode -C DIR [options] [PROMPT]  The same, with the folder given explicitly\n"
         "  licode -p PROMPT [options]        Run one headless turn and exit\n"
         "  licode doctor [--json]            Diagnose provider setup and exit\n"
+        "  licode app-server                 JSON-RPC over stdio for graphical clients (licode-desktop)\n"
         "  licode --desktop [DIR]            Open the desktop app for DIR (default: current folder)\n"
         "  licode --help | --version\n"
         "\n"
@@ -36,7 +37,7 @@ namespace {
 
 bool isReservedSubcommand(const QString &word)
 {
-    return word == QLatin1String("doctor");
+    return word == QLatin1String("doctor") || word == QLatin1String("app-server");
 }
 
 bool looksLikePath(const QString &arg)
@@ -76,6 +77,18 @@ Request parseArguments(const QStringList &args)
                 r.kind = Request::Kind::Help;
             else
                 return fail(QStringLiteral("doctor: unexpected argument \"%1\"").arg(a));
+        }
+        return r;
+    }
+
+    if (!args.isEmpty() && args.first() == QLatin1String("app-server")) {
+        r.kind = Request::Kind::AppServer;
+        for (qsizetype i = 1; i < args.size(); ++i) {
+            const QString &a = args.at(i);
+            if (a == QLatin1String("-h") || a == QLatin1String("--help"))
+                r.kind = Request::Kind::Help;
+            else
+                return fail(QStringLiteral("app-server: unexpected argument \"%1\"").arg(a));
         }
         return r;
     }

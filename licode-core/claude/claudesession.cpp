@@ -3,6 +3,7 @@
 
 #include "claudesession.h"
 
+#include "childprocess.h"
 #include "claude/claudeversion.h"
 
 #include <QJsonDocument>
@@ -221,6 +222,7 @@ void ClaudeSession::start()
     m_process.setWorkingDirectory(m_options.workingDirectory);
     m_process.setProcessEnvironment(m_options.environment);
     m_process.setProcessChannelMode(QProcess::SeparateChannels);
+    stopWithParent(m_process);
     m_process.start(QIODevice::ReadWrite);
     if (m_state == State::Ended)
         return; // failed to start

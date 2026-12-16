@@ -1,0 +1,316 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Licode contributors
+
+// Types for `licode app-server` protocol version 1 (docs/app-server.md),
+// shared by the main process and the renderer. The server is the authority:
+// these types only describe what it sends.
+
+export const APP_SERVER_PROTOCOL_VERSION = 1;
+
+export interface RpcError {
+  code: number;
+  message: string;
+  data?: {
+    exit_code?: number;
+    kind?: string;
+    message?: string;
+    sources?: ProjectSource[];
+    trust?: TrustInfo;
+    [key: string]: unknown;
+  };
+}
+
+// What the bridge returns for every request: never a thrown error, so the
+// renderer always sees the server's code, kind and message.
+export type BridgeResult<T = any> = { ok: true; result: T } | { ok: false; error: RpcError };
+
+export interface ProjectSource {
+  path: string;
+  kind: string;
+  executable: boolean;
+}
+
+export interface TrustInfo {
+  required: boolean;
+  options: string[];
+  trust_project_available: boolean;
+  trust_project_unavailable_reason: string;
+}
+
+export interface ModeInfo {
+  mode: string;
+  title: string;
+  available: boolean;
+  reason: string;
+}
+
+export interface ModelInfo {
+  value: string;
+  resolved_model: string;
+  display_name: string;
+  description: string;
+  supports_effort: boolean;
+  supported_efforts: string[];
+}
+
+export interface ApprovalOption {
+  key: string;
+  label: string;
+  decision: 'allow' | 'deny' | 'allow_and_switch_mode';
+  mode?: string;
+}
+
+export interface Approval {
+  request_id: string;
+  tool_use_id: string;
+  tool: string;
+  description: string;
+  decision_reason: string;
+  input: Record<string, unknown>;
+  requires_user_interaction: boolean;
+  options: ApprovalOption[];
+  other_suggestions: string[];
+}
+
+export type SessionState = 'starting' | 'idle' | 'busy' | 'interrupting' | 'ended';
+
+export interface SessionSnapshot {
+  session_id: string;
+  label: string;
+  scratch: boolean;
+  project: { launch_dir: string; git_root: string };
+  sources: ProjectSource[];
+  runtime: { name: string; version: string };
+  conversation: number;
+  state: SessionState;
+  mode: string;
+  modes: ModeInfo[];
+  model: string;
+  models: ModelInfo[];
+  models_reported: boolean;
+  effort: string | null;
+  supported_efforts: string[];
+  open_approvals: Approval[];
+  turn_count: number;
+  working_tree_available: boolean;
+  working_tree_unavailable_reason: string;
+  capture_notes: string[];
+  ended: { exit_code: number; message: string } | null;
+}
+
+// A canonical event (the `licode -p --output-format stream-json` schema)
+// plus the session it belongs to.
+export interface SessionEvent {
+  schema: number;
+  seq: number;
+  type: string;
+  session_id: string;
+  [key: string]: unknown;
+}
+
+export interface DiffHunk {
+  old_start: number;
+  old_count: number;
+  new_start: number;
+  new_count: number;
+  lines: [string, string][];
+}
+
+export interface DiffFile {
+  path: string;
+  status: string;
+  section: string;
+  old_size: number;
+  new_size: number;
+  binary: boolean;
+  note: string;
+  complete: boolean;
+  added: number | null;
+  removed: number | null;
+  old_missing_newline: boolean;
+  new_missing_newline: boolean;
+  hunks: DiffHunk[];
+}
+
+export interface DiffView {
+  name: string;
+  available: boolean;
+  unavailable_reason: string;
+  incomplete: boolean;
+  notes: string[];
+  added: number | null;
+  removed: number | null;
+  files: DiffFile[];
+}
+
+export type Appearance = 'system' | 'light' | 'dark';
+
+export interface UserConfig {
+  directory: string;
+  allow_bypass_permissions: boolean;
+  diff_max_file_bytes: number;
+  diff_max_total_bytes: number;
+  claude_path: string;
+  appearance: Appearance;
+  problems: { file: string; message: string }[];
+  warnings: string[];
+}
+
+export interface RuntimeCheck {
+  runtime: string;
+  tested_versions: string[];
+  found: boolean;
+  path: string;
+  source: string;
+  override_error: string;
+  version?: string;
+  version_error?: string;
+  tested?: boolean;
+  auth?: { logged_in: boolean | null; auth_method: string; api_provider: string; error: string };
+}
+
+export interface UsageReport {
+  subscription_type: string;
+  rate_limits_available: boolean;
+  rate_limits_unavailable_reason: string;
+  limits: {
+    kind: string;
+    group: string;
+    scope: string;
+    used_percent: number;
+    precise: boolean;
+    severity: string;
+    resets_at: string;
+    active: boolean;
+  }[];
+  session_cost_usd: number | null;
+  session_duration_ms: number;
+  session_api_duration_ms: number;
+  extra_usage?: {
+    enabled: boolean;
+    spend_limit_reached: boolean;
+    used_amount: number | null;
+    limit_amount: number | null;
+    used_percent: number | null;
+    currency: string;
+    disabled_reason: string;
+  };
+}
+
+export interface Notification {
+  method: string;
+  params: any;
+}
+
+// The calls the preload bridge exposes to the renderer: a fixed list.
+export interface LicodeBridge {
+  request<T = any>(method: string, params?: Record<string, unknown>): Promise<BridgeResult<T>>;
+  onNotification(callback: (n: Notification) => void): () => void;
+  chooseDirectory(): Promise<string | null>;
+  initialDirectory(): Promise<string | null>;
+  openExternal(url: string): Promise<boolean>;
+  reconnect(): Promise<BridgeResult<{ developer_mode: boolean }>>;
+  decoration(): Promise<DecorationInfo>;
+  windowState(): Promise<WindowState>;
+  windowControl(action: WindowAction): Promise<boolean>;
+}
+
+// The KDE title bar the window copies (src/main/decoration.ts).
+export interface DecorationVariant {
+  theme: string;
+  // close, minimize, maximize, restore and decoration: the theme's SVG text.
+  svgs: Record<string, string>;
+  metrics: AuroraeMetrics;
+}
+
+// An Aurorae theme's [Layout] and [General] values, in pixels, with Aurorae's
+// defaults for what the theme leaves out.
+export interface AuroraeMetrics {
+  title_edge: { top: number; bottom: number; left: number; right: number };
+  title_edge_maximized: { top: number; bottom: number; left: number; right: number };
+  title_border_left: number;
+  title_border_right: number;
+  title_height: number;
+  button_height: number;
+  button_widths: { close: number; minimize: number; maximize: number };
+  button_spacing: number;
+  button_margin_top: number;
+  button_margin_top_maximized: number;
+  // The shadow around the window that the decoration's SVG includes.
+  padding_top: number;
+  active_text_color: string;
+  inactive_text_color: string;
+  title_alignment: 'left' | 'center' | 'right';
+}
+
+// A KDE colour scheme's colours the app uses, as CSS colours.
+export interface Palette {
+  scheme: string;
+  bg: string; // View background: the conversation
+  sidebar: string; // Window background: the side panels
+  panel: string; // Button background: controls, cards, the composer
+  code_bg: string; // View alternate background
+  text: string;
+  muted: string;
+  accent: string; // Selection background
+  accent_text: string;
+  link: string;
+  danger: string;
+  warn: string;
+  ok: string;
+}
+
+// KDE's window title font (kdeglobals [WM] activeFont).
+export interface TitleFont {
+  family: string;
+  size_pt: number;
+  weight: number;
+  italic: boolean;
+}
+
+export interface DecorationInfo {
+  library: string;
+  configured_theme: string;
+  // X close, I minimize, A maximize, in kwinrc's order.
+  buttons_left: string;
+  buttons_right: string;
+  size_factor: number;
+  title_font: TitleFont | null;
+  // KDE's general font (kdeglobals [General] font), for the whole app.
+  ui_font: TitleFont | null;
+  // KDE's fixed-width font (kdeglobals [General] fixed), for code.
+  mono_font: TitleFont | null;
+  // The KDE colour scheme for each mode, as the app's colours.
+  colors: { dark: Palette | null; light: Palette | null };
+  dark: DecorationVariant | null;
+  light: DecorationVariant | null;
+}
+
+export interface WindowState {
+  focused: boolean;
+  maximized: boolean;
+  fullscreen: boolean;
+}
+
+export const WINDOW_ACTIONS = ['close', 'minimize', 'toggleMaximize'] as const;
+export type WindowAction = (typeof WINDOW_ACTIONS)[number];
+
+// Notifications the main process forwards to the renderer.
+export const FORWARDED_NOTIFICATIONS: readonly string[] = [
+  'session/event',
+  'session/updated',
+  'session/ended',
+  'session/cleared',
+  'session/controlFailed',
+  'session/usage',
+  'approval/requested',
+  'approval/closed',
+  'turn/finished',
+  // Sent by the main process itself: the server stopped unexpectedly, or a
+  // second `licode-desktop DIR` asked to open folders.
+  'server/exited',
+  'app/openPending',
+  // The window's focus or maximized state changed, or the KDE decoration did.
+  'window/state',
+  'window/decoration',
+];

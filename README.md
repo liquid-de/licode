@@ -7,8 +7,10 @@ inactive unless you trust the project, and redacts secrets from what it shows.
 
 **Status: milestone 0.1b.** This release has the shared core, the Claude Code
 adapter, the interactive terminal (bare `licode`), `licode -p` (headless
-runs) and `licode doctor`. The desktop app (0.1c) and the Codex adapter (0.2)
-come later. See [`docs/PLAN.md`](docs/PLAN.md).
+runs) and `licode doctor`. Milestone 0.1c adds the desktop app
+(`licode-desktop`, an Electron app) and `licode app-server`, the JSON-RPC
+interface it runs on; both still wait for live checks on a Plasma session.
+The Codex adapter (0.2) comes later. See [`docs/PLAN.md`](docs/PLAN.md).
 
 ## Supported runtime
 
@@ -24,6 +26,18 @@ signed in, the sign-in method and the provider.
 ## Build
 
 Needs CMake, Extra CMake Modules, Ninja and Qt 6 Core (Qt 6 Test for the tests).
+The desktop app also needs Node.js with npm and Arch's Electron (`electron`,
+or a versioned `electronNN` package; the newest one installed is used):
+
+```sh
+sudo pacman -S nodejs npm electron
+```
+
+The build runs `npm ci --ignore-scripts` once in `licode-desktop/` (it
+downloads the TypeScript and esbuild build tools from the npm registry; no
+Electron binary is downloaded), type-checks and bundles the app into
+`build/licode-desktop/app`, and writes the launcher `build/bin/licode-desktop`.
+Configure with `-DBUILD_DESKTOP=OFF` to build only the command-line parts.
 
 ```sh
 cmake -B build -G Ninja -DCMAKE_INSTALL_PREFIX=/usr -DCMAKE_BUILD_TYPE=RelWithDebInfo
@@ -34,7 +48,12 @@ sudo cmake --install build
 
 The tests use a fake `claude` and the recorded protocol fixtures in
 [`protocol/claude/2.1.346`](protocol/claude/2.1.346); they never start the
-real runtime.
+real runtime. `test_desktop_e18` starts the Electron app headless
+(`--ozone-platform=headless`) and checks its hardening.
+
+`sudo cmake --install build` installs `licode`, the `licode-desktop` launcher,
+the app to `/usr/lib/licode-desktop` and the `.desktop` file. A
+`-DBUILD_DESKTOP=OFF` build installs only `licode`.
 
 ## Usage
 
@@ -51,6 +70,10 @@ licode -p "Explain src/main.cpp"
 licode -p "Plan a fix for the failing test" --permission-mode plan
 licode -p "Rename foo to bar" --permission-mode accept-edits --output-format json
 licode -C ~/src/project -p "…" --model haiku --output-format stream-json
+licode --desktop              # the desktop app, opening the current folder
+licode --desktop ~/src/project
+licode-desktop [FOLDER…]      # the same, started directly
+licode app-server             # JSON-RPC over stdio, for graphical clients
 ```
 
 How `licode` reads its arguments, in order:
@@ -64,6 +87,63 @@ How `licode` reads its arguments, in order:
    `.`, `..`) but does not exist, or is not a folder, is an error (exit `2`)
    before anything starts, so a typo never becomes a prompt.
 5. Anything else is the prompt.
+
+### Desktop app
+
+`licode-desktop` (or `licode --desktop`) opens a window with three columns:
+a sidebar with the sessions grouped by project folder (chats last, each named
+after its first prompt), the conversation in a centred column with approval
+cards above the composer (Mode, Model and Effort pickers sit inside it), and a
+details panel with the session's folder, runtime, launch, state, the Session
+and Working tree diffs and usage limits. The title bar shows the session's
+title with a menu of its actions, and buttons that show or hide the sidebar
+(`Ctrl+B`) and the details panel (`Ctrl+Shift+B`; hidden by default in a
+window narrower than 1100 px).
+**Open project…** opens a folder; **New chat** starts a chat in an empty
+temporary folder that is removed when the chat closes. Folders given on the
+command line open as projects; a second `licode-desktop FOLDER` hands the
+folder to the window that is already open.
+
+The app runs the same checks as `licode -p` and the terminal (they come from
+`licode app-server`, below), and a refused launch shows its exit code. When a
+folder has configuration Claude Code would load, the app lists it and offers
+**Open restricted**; **Trust project** stays disabled, as in the terminal.
+Approval cards answer with the mouse or `y`, `n` and `a`. **Developer mode**
+in the sidebar adds an Events view with the redacted event stream, including
+raw runtime lines.
+
+The window draws its own title bar the way KDE's Aurorae decoration draws
+other windows' title bars: the theme's height, background, title colours and
+button images and places, KDE's title font, and the button order and Button
+size from System Settings (Window Decorations), in the theme's light or dark
+variant to match the app. Only close, minimize and maximize are shown. With Breeze or another decoration that is not an Aurorae
+theme, LDE's LiquidGlass buttons are used if installed, otherwise plain
+coloured buttons.
+
+Colours come from your KDE colour scheme: for each of light and dark, the
+scheme of the default look-and-feel package for that mode (System Settings,
+Colors & Themes, light and dark), else the active scheme and its light or
+dark sibling (`FooLight` and `FooDark`), else built-in colours. By default the
+app follows the system's light or dark mode; **Settings → Appearance** sets
+System, Light or Dark. Text uses SF Pro and code SF Mono when installed, then
+KDE's own fonts, then the system's, then other clean fonts (Inter, Noto Sans,
+Cantarell; JetBrains Mono, Fira Code, Hack, Noto Sans Mono).
+
+The window is an Electron app hardened as described in
+[`docs/design.md`](docs/design.md#desktop-app-electron): a sandboxed renderer
+without Node, a fixed list of requests to the app-server, no network access,
+no navigation and a strict content security policy. Links in replies open in
+your browser.
+
+### App server
+
+`licode app-server` speaks newline-delimited JSON-RPC 2.0 on stdin and stdout
+for graphical clients; `licode-desktop` starts one per window. It carries
+the stream-json events with a session ID on each and covers sessions, turns,
+approvals, interrupt, model, mode and effort changes, both diffs, trust and
+settings. It exits when its input closes or its parent dies, and stops every
+runtime it started. The protocol is in
+[`docs/app-server.md`](docs/app-server.md).
 
 ### Interactive terminal
 
@@ -234,9 +314,13 @@ inside the project (including through symlinks).
 {
   "allowBypassPermissions": false,
   "diffMaxFileBytes": 1048576,
-  "diffMaxTotalBytes": 67108864
+  "diffMaxTotalBytes": 67108864,
+  "desktopAppearance": "system"
 }
 ```
+
+`desktopAppearance` is the desktop app's light or dark mode: `system`
+(follow the desktop, the default), `light` or `dark`.
 
 `diffMaxFileBytes` and `diffMaxTotalBytes` are the Session diff snapshot's
 limits per file and in total, in bytes (positive whole numbers).
@@ -261,7 +345,7 @@ resolves inside the project, including through a symbolic link (also one
 that points at a folder not created yet). `licode` and `licode -p` exit with
 code `7` in this case.
 
-## Limitations in 0.1b
+## Limitations in 0.1c
 
 - Signing in through environment variables (`ANTHROPIC_API_KEY`, Bedrock,
   Vertex) and proxy variables are not supported yet: they are not passed on.
@@ -280,6 +364,8 @@ code `7` in this case.
   middle of a turn, and Claude's `AskUserQuestion` tool (Licode can only
   decline it), are not verified yet.
 - Interactive history lasts for the session only; nothing is saved.
+- The desktop app keeps sessions only while it runs; closing the window
+  stops every session.
 
 ## License
 

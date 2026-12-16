@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // SPDX-FileCopyrightText: 2026 Licode contributors
 
+#include "appserver.h"
 #include "arguments.h"
 #include "doctor.h"
 #include "exitcode.h"
@@ -44,6 +45,8 @@ int main(int argc, char **argv)
         return runHeadless(req);
     case Request::Kind::Interactive:
         return runInteractive(req);
+    case Request::Kind::AppServer:
+        return runAppServer(req);
     case Request::Kind::Desktop: {
         const QString sibling = QCoreApplication::applicationDirPath() + QStringLiteral("/licode-desktop");
         const QString exe = QFileInfo(sibling).isExecutable()

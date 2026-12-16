@@ -8,6 +8,7 @@ add_library(licode-core STATIC
     events.cpp events.h
     redactor.cpp redactor.h
     privatefiles.cpp privatefiles.h
+    childprocess.cpp childprocess.h
     config.cpp config.h
     discovery.cpp discovery.h
     project.cpp project.h
@@ -19,9 +20,11 @@ add_library(licode-core STATIC
     claude/claudeprobe.cpp claude/claudeprobe.h
     claude/claudelaunch.cpp claude/claudelaunch.h
     claude/claudesession.cpp claude/claudesession.h
+    claude/claudechoices.cpp claude/claudechoices.h
     diff/gitreader.cpp diff/gitreader.h
     diff/textdiff.cpp diff/textdiff.h
     diff/workspacesnapshot.cpp diff/workspacesnapshot.h
+    diff/diffjson.cpp diff/diffjson.h
 )
 target_include_directories(licode-core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
 target_link_libraries(licode-core PUBLIC Qt6::Core)

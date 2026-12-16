@@ -1,0 +1,60 @@
+<!DOCTYPE html>
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<!-- SPDX-FileCopyrightText: 2026 Licode contributors -->
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; font-src 'self'; connect-src 'none'; media-src 'none'; object-src 'none'; frame-src 'none'; worker-src 'none'; base-uri 'none'; form-action 'none'">
+  <meta name="color-scheme" content="light dark">
+  <title>Licode</title>
+  <link rel="stylesheet" href="style.css">
+  <script src="app.js" defer></script>
+</head>
+<body>
+  <header id="titlebar">
+    <div class="titlebar-buttons left"></div>
+    <div class="titlebar-tools start">
+      <button id="toggle-sidebar" class="tool-button" title="Show or hide the sidebar (Ctrl+B)" aria-label="Sidebar" aria-pressed="true"></button>
+    </div>
+    <div class="titlebar-title"><span class="caption">Licode</span><span class="caption-menu"></span></div>
+    <div class="titlebar-tools end">
+      <button id="toggle-details" class="tool-button" title="Show or hide session details (Ctrl+Shift+B)" aria-label="Details" aria-pressed="true"></button>
+    </div>
+    <div class="titlebar-buttons right"></div>
+  </header>
+  <div id="app">
+    <nav id="sidebar" aria-label="Sessions">
+      <div class="sidebar-actions">
+        <button id="new-chat" class="nav-item" title="Chat in a private, empty folder (Ctrl+N)"></button>
+        <button id="open-project" class="nav-item" title="Open a project folder (Ctrl+O)"></button>
+      </div>
+      <div id="session-groups" role="list" aria-label="Sessions"></div>
+      <div class="sidebar-footer">
+        <label class="switch-row" title="Show sanitized runtime events, including unknown ones, in memory">
+          <span>Developer mode</span>
+          <input type="checkbox" id="developer-mode" class="switch">
+        </label>
+        <button id="open-settings" class="nav-item"></button>
+      </div>
+    </nav>
+    <main id="main">
+      <div id="banner" role="alert" hidden></div>
+      <section id="welcome" aria-labelledby="welcome-title">
+        <h1 id="welcome-title">Licode</h1>
+        <p class="lead">A supervised coding-agent client. Claude Code runs with the project's own configuration kept inactive, and every tool call that needs you shows up here.</p>
+        <div class="welcome-actions">
+          <button id="welcome-open" class="primary">Open project…</button>
+          <button id="welcome-chat">New chat</button>
+          <button id="welcome-settings">Provider settings…</button>
+        </div>
+        <p id="welcome-runtime" class="muted"></p>
+      </section>
+      <section id="session-view" hidden></section>
+    </main>
+    <aside id="details" aria-label="Session details"></aside>
+  </div>
+
+  <div id="menu" role="menu" hidden></div>
+  <dialog id="dialog" aria-modal="true"></dialog>
+</body>
+</html>

@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<!-- SPDX-FileCopyrightText: 2026 Licode contributors -->
+<!-- Synthetic Aurorae button for the E18 title-bar checks. -->
+<svg xmlns="http://www.w3.org/2000/svg" width="80" height="16" viewBox="0 0 80 16" onload="window.top.licodeThemeScriptRan = true">
+  <script>window.top.licodeThemeScriptRan = true;</script>
+  <g id="active-center" transform="translate(0,0)">
+    <rect width="16" height="16" fill="none" opacity="0"/>
+    <circle cx="8" cy="8" r="7" fill="#e0443e"/>
+  </g>
+  <g id="hover-center" transform="translate(20,0)">
+    <rect width="16" height="16" fill="none" opacity="0"/>
+    <circle cx="8" cy="8" r="7" fill="#e0443e"/><rect x="5" y="7.3" width="6" height="1.4" fill="#000"/>
+  </g>
+  <g id="pressed-center" transform="translate(40,0)">
+    <rect width="16" height="16" fill="none" opacity="0"/>
+    <circle cx="8" cy="8" r="7" fill="#e0443e"/><rect x="5" y="7.3" width="6" height="1.4" fill="#444"/>
+  </g>
+  <g id="inactive-center" transform="translate(60,0)">
+    <rect width="16" height="16" fill="none" opacity="0"/>
+    <circle cx="8" cy="8" r="7" fill="#b0b0b0"/>
+  </g>
+</svg>

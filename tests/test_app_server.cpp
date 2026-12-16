@@ -1,0 +1,889 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Licode contributors
+
+// `licode app-server` (0.1c, E18) against the fake claude: the JSON-RPC
+// protocol, the same launch checks and exit codes as `licode -p` and the
+// terminal, the trust prompt, turns, approvals limited to the offered
+// answers, interruption, model and mode changes, both diffs, settings,
+// Developer-mode raw events, redaction, and that the server and its
+// runtimes stop with the client.
+
+#include "diff/gitreader.h"
+#include "testutil.h"
+
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QSignalSpy>
+#include <QTest>
+
+#include <csignal>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+using namespace testutil;
+
+namespace {
+
+// Processes whose working directory is `dir`: the runtimes a server started
+// in a sandbox project.
+QList<int> processesIn(const QString &dir)
+{
+    QList<int> out;
+    const QString canonical = QFileInfo(dir).canonicalFilePath();
+    const QStringList entries = QDir(QStringLiteral("/proc")).entryList(QDir::Dirs | QDir::NoDotAndDotDot);
+    for (const QString &e : entries) {
+        bool ok = false;
+        const int pid = e.toInt(&ok);
+        if (!ok || pid == ::getpid())
+            continue;
+        const QString cwd = QFileInfo(QStringLiteral("/proc/%1/cwd").arg(pid)).symLinkTarget();
+        if (!cwd.isEmpty() && cwd == canonical) {
+            // Ignore zombies: they have exited.
+            QFile stat(QStringLiteral("/proc/%1/stat").arg(pid));
+            if (stat.open(QIODevice::ReadOnly)) {
+                const QByteArray s = stat.readAll();
+                const qsizetype close = s.lastIndexOf(')');
+                if (close > 0 && s.size() > close + 2 && s.at(close + 2) == 'Z')
+                    continue;
+            }
+            out << pid;
+        }
+    }
+    return out;
+}
+
+QString gitDir()
+{
+    return QFileInfo(licode::GitReader::findGit(QProcessEnvironment::systemEnvironment())).absolutePath();
+}
+
+struct Server {
+    Sandbox sb;
+    QProcess p;
+    QByteArray buffer;
+    QByteArray allOutput;
+    QList<QJsonObject> notes;
+    QMap<int, QJsonObject> responses;
+    int nextId = 1;
+
+    // `fake`: settings for the fake claude (FAKE_CLAUDE_FIXTURE, ...).
+    // `env`: extra variables for the server's own environment.
+    explicit Server(const QJsonObject &fake = {}, const QMap<QString, QString> &env = {}, bool claudePath = true)
+    {
+        if (claudePath)
+            sb.setClaudePath(fakeClaude());
+        writeFake(fake);
+        QProcessEnvironment e = sb.env();
+        for (auto it = env.begin(); it != env.end(); ++it)
+            e.insert(it.key(), it.value());
+        p.setProgram(testutil::licode());
+        p.setArguments({QStringLiteral("app-server")});
+        p.setProcessEnvironment(e);
+        p.setWorkingDirectory(sb.root.path());
+        p.start();
+        p.waitForStarted(10000);
+    }
+
+    ~Server()
+    {
+        if (p.state() != QProcess::NotRunning) {
+            p.closeWriteChannel();
+            if (!p.waitForFinished(5000)) {
+                p.kill();
+                p.waitForFinished();
+            }
+        }
+    }
+
+    void writeFake(QJsonObject fake) const
+    {
+        fake.insert(QStringLiteral("FAKE_CLAUDE_LOG"), sb.log);
+        QFile cfg(sb.home + QStringLiteral("/../fake-claude.json"));
+        if (cfg.open(QIODevice::WriteOnly | QIODevice::Truncate))
+            cfg.write(QJsonDocument(fake).toJson(QJsonDocument::Compact));
+    }
+
+    void pump(int ms = 50)
+    {
+        p.waitForReadyRead(ms);
+        const QByteArray chunk = p.readAllStandardOutput();
+        allOutput += chunk;
+        buffer += chunk;
+        qsizetype nl;
+        while ((nl = buffer.indexOf('\n')) >= 0) {
+            const QByteArray line = buffer.left(nl);
+            buffer.remove(0, nl + 1);
+            const QJsonObject o = QJsonDocument::fromJson(line).object();
+            if (o.contains(QStringLiteral("method")))
+                notes << o;
+            else if (o.value(QStringLiteral("id")).isDouble())
+                responses.insert(o.value(QStringLiteral("id")).toInt(), o);
+            else
+                responses.insert(-1, o); // id null: parse errors
+        }
+    }
+
+    void sendRaw(const QByteArray &line)
+    {
+        p.write(line + '\n');
+        p.waitForBytesWritten(5000);
+    }
+
+    QJsonObject call(const QString &method, const QJsonObject &params = {}, int timeoutMs = 20000)
+    {
+        const int id = nextId++;
+        sendRaw(QJsonDocument(QJsonObject{{QStringLiteral("jsonrpc"), QStringLiteral("2.0")},
+                                          {QStringLiteral("id"), id},
+                                          {QStringLiteral("method"), method},
+                                          {QStringLiteral("params"), params}})
+                    .toJson(QJsonDocument::Compact));
+        QElapsedTimer t;
+        t.start();
+        while (!responses.contains(id) && t.elapsed() < timeoutMs && p.state() == QProcess::Running)
+            pump();
+        return responses.take(id);
+    }
+
+    QJsonObject result(const QString &method, const QJsonObject &params = {})
+    {
+        const QJsonObject r = call(method, params);
+        if (!r.contains(QStringLiteral("result")))
+            qWarning().noquote() << method << QJsonDocument(r).toJson(QJsonDocument::Compact);
+        return r.value(QStringLiteral("result")).toObject();
+    }
+
+    bool initialize(bool developer = false)
+    {
+        return result(QStringLiteral("initialize"), {{QStringLiteral("protocol_version"), 1},
+                                                     {QStringLiteral("client"), QJsonObject{{QStringLiteral("name"), QStringLiteral("test")}}},
+                                                     {QStringLiteral("developer_mode"), developer}})
+                   .value(QStringLiteral("protocol_version"))
+                   .toInt()
+            == 1;
+    }
+
+    // Waits for a notification after index `from` matching `pred`; returns it.
+    std::optional<QJsonObject> waitNote(const std::function<bool(const QJsonObject &)> &pred, int timeoutMs = 15000,
+                                        qsizetype from = 0)
+    {
+        QElapsedTimer t;
+        t.start();
+        for (;;) {
+            for (qsizetype i = from; i < notes.size(); ++i) {
+                if (pred(notes.at(i)))
+                    return notes.at(i);
+            }
+            if (t.elapsed() > timeoutMs || p.state() != QProcess::Running)
+                return std::nullopt;
+            pump();
+        }
+    }
+
+    std::optional<QJsonObject> waitMethod(const char *method, int timeoutMs = 15000, qsizetype from = 0)
+    {
+        return waitNote([method](const QJsonObject &n) { return n.value(QStringLiteral("method")).toString() == QLatin1String(method); },
+                        timeoutMs, from);
+    }
+
+    std::optional<QJsonObject> waitState(const char *state, int timeoutMs = 15000)
+    {
+        return waitNote([state](const QJsonObject &n) {
+            return n.value(QStringLiteral("method")).toString() == QLatin1String("session/updated")
+                && n.value(QStringLiteral("params")).toObject().value(QStringLiteral("session")).toObject().value(QStringLiteral("state")).toString()
+                == QLatin1String(state);
+        }, timeoutMs);
+    }
+
+    QList<QJsonObject> events() const
+    {
+        QList<QJsonObject> out;
+        for (const QJsonObject &n : notes) {
+            if (n.value(QStringLiteral("method")).toString() == QLatin1String("session/event"))
+                out << n.value(QStringLiteral("params")).toObject();
+        }
+        return out;
+    }
+
+    QJsonObject start(QJsonObject params = {})
+    {
+        if (!params.contains(QStringLiteral("directory")) && !params.contains(QStringLiteral("scratch")))
+            params.insert(QStringLiteral("directory"), sb.project);
+        return call(QStringLiteral("session/start"), params);
+    }
+
+    QStringList runtimeArgv() const
+    {
+        QStringList argv;
+        for (const QJsonObject &l : sb.fakeLog()) {
+            const QJsonArray a = l.value(QStringLiteral("argv")).toArray();
+            if (a.contains(QStringLiteral("-p"))) {
+                for (const QJsonValue &v : a)
+                    argv << v.toString();
+                return argv;
+            }
+        }
+        return argv;
+    }
+
+    bool waitExit(int ms)
+    {
+        QElapsedTimer t;
+        t.start();
+        while (p.state() != QProcess::NotRunning && t.elapsed() < ms) {
+            p.waitForFinished(100);
+            pump(1);
+        }
+        return p.state() == QProcess::NotRunning;
+    }
+};
+
+int errorCode(const QJsonObject &response)
+{
+    return response.value(QStringLiteral("error")).toObject().value(QStringLiteral("code")).toInt();
+}
+
+QJsonObject errorData(const QJsonObject &response)
+{
+    return response.value(QStringLiteral("error")).toObject().value(QStringLiteral("data")).toObject();
+}
+
+QJsonObject fixture(const QString &path, const QJsonObject &extra = {})
+{
+    QJsonObject o = extra;
+    o.insert(QStringLiteral("FAKE_CLAUDE_FIXTURE"), path);
+    return o;
+}
+
+} // namespace
+
+class TestAppServer : public QObject
+{
+    Q_OBJECT
+private Q_SLOTS:
+    void protocolBasics()
+    {
+        Server s;
+        QJsonObject r = s.call(QStringLiteral("session/list"));
+        QCOMPARE(errorCode(r), -32002); // initialize first
+        s.sendRaw("not json");
+        QVERIFY(QTest::qWaitFor([&] { s.pump(); return s.responses.contains(-1); }, 5000));
+        QCOMPARE(errorCode(s.responses.take(-1)), -32700);
+
+        r = s.call(QStringLiteral("initialize"), {{QStringLiteral("protocol_version"), 2}});
+        QCOMPARE(errorCode(r), -32602);
+        QCOMPARE(errorData(r).value(QStringLiteral("supported")).toArray(), QJsonArray{1});
+
+        r = s.call(QStringLiteral("initialize"), {{QStringLiteral("protocol_version"), 1}});
+        const QJsonObject init = r.value(QStringLiteral("result")).toObject();
+        QCOMPARE(init.value(QStringLiteral("protocol_version")).toInt(), 1);
+        QCOMPARE(init.value(QStringLiteral("event_schema")).toInt(), 1);
+        QCOMPARE(init.value(QStringLiteral("server")).toObject().value(QStringLiteral("name")).toString(), QStringLiteral("licode"));
+        QCOMPARE(errorCode(s.call(QStringLiteral("initialize"), {{QStringLiteral("protocol_version"), 1}})), -32003);
+
+        QCOMPARE(errorCode(s.call(QStringLiteral("no/such"))), -32601);
+        s.sendRaw(R"({"jsonrpc":"2.0","id":99,"method":"session/list","params":[1]})");
+        QVERIFY(QTest::qWaitFor([&] { s.pump(); return s.responses.contains(99); }, 5000));
+        QCOMPARE(errorCode(s.responses.take(99)), -32602);
+        QCOMPARE(errorCode(s.call(QStringLiteral("turn/start"), {{QStringLiteral("session_id"), QStringLiteral("s9")},
+                                                                  {QStringLiteral("text"), QStringLiteral("hi")}})),
+                 -32004);
+        QCOMPARE(errorCode(s.call(QStringLiteral("session/start"), {{QStringLiteral("directory"), QStringLiteral("relative/dir")}})),
+                 -32602);
+        QCOMPARE(s.result(QStringLiteral("session/list")).value(QStringLiteral("sessions")).toArray().size(), 0);
+
+        // Nothing but JSON-RPC on stdout.
+        for (const QByteArray &line : s.allOutput.split('\n')) {
+            if (!line.isEmpty())
+                QCOMPARE(QJsonDocument::fromJson(line).object().value(QStringLiteral("jsonrpc")).toString(), QStringLiteral("2.0"));
+        }
+        s.call(QStringLiteral("shutdown"));
+        QVERIFY(s.waitExit(5000));
+        QCOMPARE(s.p.exitCode(), 0);
+    }
+
+    // The same refusals, with the same exit codes, as `licode -p`.
+    void launchChecksMatchHeadless_data()
+    {
+        QTest::addColumn<QString>("mode");
+        QTest::addColumn<QString>("setup");
+        QTest::addColumn<int>("code");
+        QTest::addColumn<QString>("kind");
+        QTest::newRow("profile-inside-project") << "manual" << "xdg-in-project" << 7 << "unsafe_runtime_environment";
+        QTest::newRow("bad-settings") << "manual" << "bad-settings" << 1 << "config_error";
+        QTest::newRow("bypass-without-opt-in") << "bypass" << "" << 3 << "bypass_not_allowed";
+        QTest::newRow("missing-claude") << "manual" << "missing-claude" << 5 << "backend_unavailable";
+        QTest::newRow("untested-version") << "manual" << "old-version" << 5 << "unverified_version";
+        QTest::newRow("auto-unavailable") << "auto" << "" << 6 << "mode_unsupported";
+    }
+
+    void launchChecksMatchHeadless()
+    {
+        QFETCH(QString, mode);
+        QFETCH(QString, setup);
+        QFETCH(int, code);
+        QFETCH(QString, kind);
+
+        QJsonObject fake = fixture(synthetic("synthetic-interactive.jsonl"));
+        QMap<QString, QString> env;
+        if (setup == QLatin1String("old-version"))
+            fake.insert(QStringLiteral("FAKE_CLAUDE_VERSION"), QStringLiteral("2.0.1 (Claude Code)"));
+        Server s(fake, env);
+        if (setup == QLatin1String("xdg-in-project"))
+            env.insert(QStringLiteral("XDG_CONFIG_HOME"), s.sb.project + QStringLiteral("/.config"));
+        if (setup == QLatin1String("bad-settings")) {
+            QDir().mkpath(s.sb.config + QStringLiteral("/licode"));
+            QFile f(s.sb.config + QStringLiteral("/licode/settings.json"));
+            QVERIFY(f.open(QIODevice::WriteOnly));
+            f.write("{not json");
+            f.close();
+            QFile::setPermissions(f.fileName(), QFileDevice::ReadOwner | QFileDevice::WriteOwner);
+        }
+        if (setup == QLatin1String("missing-claude"))
+            s.sb.setClaudePath(s.sb.root.filePath(QStringLiteral("no-such-claude")));
+        if (!env.isEmpty()) {
+            // Restart with the changed environment.
+            s.p.closeWriteChannel();
+            s.p.waitForFinished(5000);
+            QProcessEnvironment e = s.sb.env();
+            for (auto it = env.begin(); it != env.end(); ++it)
+                e.insert(it.key(), it.value());
+            s.p.setProcessEnvironment(e);
+            s.p.start();
+            QVERIFY(s.p.waitForStarted(5000));
+        }
+        QVERIFY(s.initialize());
+
+        const QJsonObject r = s.start({{QStringLiteral("mode"), mode}});
+        QCOMPARE(errorCode(r), -32001);
+        QCOMPARE(errorData(r).value(QStringLiteral("exit_code")).toInt(), code);
+        QCOMPARE(errorData(r).value(QStringLiteral("kind")).toString(), kind);
+        const QJsonObject inspect = s.result(QStringLiteral("project/inspect"),
+                                             {{QStringLiteral("directory"), s.sb.project}, {QStringLiteral("mode"), mode}});
+        QCOMPARE(inspect.value(QStringLiteral("ok")).toBool(), false);
+        QCOMPARE(inspect.value(QStringLiteral("exit_code")).toInt(), code);
+        // Claude Code was never started for a turn.
+        QVERIFY(s.runtimeArgv().isEmpty());
+
+        // `licode -p` refuses the same way.
+        QProcessEnvironment e = s.sb.env();
+        for (auto it = env.begin(); it != env.end(); ++it)
+            e.insert(it.key(), it.value());
+        for (auto it = fake.begin(); it != fake.end(); ++it)
+            e.insert(it.key(), it.value().toString());
+        const Run headless = runLicode({QStringLiteral("-p"), QStringLiteral("hi"), QStringLiteral("--permission-mode"), mode},
+                                       e, s.sb.project);
+        QCOMPARE(headless.exitCode, code);
+    }
+
+    void trustPromptBeforeStart()
+    {
+        Server s(fixture(synthetic("synthetic-interactive.jsonl")));
+        QFile md(s.sb.project + QStringLiteral("/CLAUDE.md"));
+        QVERIFY(md.open(QIODevice::WriteOnly));
+        md.write("project instructions\n");
+        md.close();
+        QDir().mkpath(s.sb.project + QStringLiteral("/.claude"));
+        QFile settings(s.sb.project + QStringLiteral("/.claude/settings.json"));
+        QVERIFY(settings.open(QIODevice::WriteOnly));
+        settings.write(R"({"hooks":{}})");
+        settings.close();
+        QVERIFY(s.initialize());
+
+        const QJsonObject inspect = s.result(QStringLiteral("project/inspect"), {{QStringLiteral("directory"), s.sb.project}});
+        QVERIFY(inspect.value(QStringLiteral("ok")).toBool());
+        const QJsonArray sources = inspect.value(QStringLiteral("sources")).toArray();
+        QVERIFY(sources.size() >= 2);
+        const QJsonObject trust = inspect.value(QStringLiteral("trust")).toObject();
+        QVERIFY(trust.value(QStringLiteral("required")).toBool());
+        QVERIFY(!trust.value(QStringLiteral("trust_project_available")).toBool());
+
+        QJsonObject r = s.start();
+        QCOMPARE(errorCode(r), -32001);
+        QCOMPARE(errorData(r).value(QStringLiteral("kind")).toString(), QStringLiteral("trust_required"));
+        QCOMPARE(errorData(r).value(QStringLiteral("exit_code")).toInt(), 7);
+        QCOMPARE(errorData(r).value(QStringLiteral("sources")).toArray(), sources);
+        r = s.start({{QStringLiteral("trust"), QStringLiteral("trust_project")}});
+        QCOMPARE(errorData(r).value(QStringLiteral("kind")).toString(), QStringLiteral("trust_unavailable"));
+        QVERIFY(s.runtimeArgv().isEmpty());
+
+        r = s.start({{QStringLiteral("trust"), QStringLiteral("open_restricted")}});
+        QVERIFY2(r.contains(QStringLiteral("result")), QJsonDocument(r).toJson().constData());
+        QVERIFY(s.waitState("idle"));
+        // The restricted launch of the terminal and -p.
+        const QStringList argv = s.runtimeArgv();
+        QCOMPARE(argv.value(argv.indexOf(QStringLiteral("--setting-sources")) + 1), QStringLiteral("user"));
+        QVERIFY(argv.contains(QStringLiteral("--strict-mcp-config")));
+        QVERIFY(argv.contains(QStringLiteral("--no-session-persistence")));
+        QCOMPARE(argv.value(argv.indexOf(QStringLiteral("--permission-prompts")) + 1), QStringLiteral("host"));
+        QCOMPARE(argv.value(argv.indexOf(QStringLiteral("--permission-mode")) + 1), QStringLiteral("manual"));
+    }
+
+    void turnApprovalModelAndMode()
+    {
+        Server s(fixture(synthetic("synthetic-interactive.jsonl")));
+        QVERIFY(s.initialize());
+        const QJsonObject started = s.start({{QStringLiteral("model"), QStringLiteral("haiku")}});
+        const QJsonObject session = started.value(QStringLiteral("result")).toObject().value(QStringLiteral("session")).toObject();
+        const QString sid = session.value(QStringLiteral("session_id")).toString();
+        QCOMPARE(sid, QStringLiteral("s1"));
+        const auto idle = s.waitState("idle");
+        QVERIFY(idle);
+        const QJsonObject snap = idle->value(QStringLiteral("params")).toObject().value(QStringLiteral("session")).toObject();
+        QCOMPARE(snap.value(QStringLiteral("models")).toArray().size(), 3);
+        QVERIFY(snap.value(QStringLiteral("models_reported")).toBool());
+
+        const QJsonObject sidParam{{QStringLiteral("session_id"), sid}};
+        auto with = [&sidParam](QJsonObject o) {
+            o.insert(QStringLiteral("session_id"), sidParam.value(QStringLiteral("session_id")));
+            return o;
+        };
+        QCOMPARE(s.result(QStringLiteral("turn/start"), with({{QStringLiteral("text"), QStringLiteral("edit hello.txt")}}))
+                     .value(QStringLiteral("turn")).toInt(), 1);
+        QJsonObject r = s.call(QStringLiteral("turn/start"), with({{QStringLiteral("text"), QStringLiteral("again")}}));
+        QCOMPARE(errorCode(r), -32003);
+        QCOMPARE(errorData(r).value(QStringLiteral("kind")).toString(), QStringLiteral("not_idle"));
+        r = s.call(QStringLiteral("session/setModel"), with({{QStringLiteral("model"), QStringLiteral("sonnet")}}));
+        QCOMPARE(errorData(r).value(QStringLiteral("kind")).toString(), QStringLiteral("model_unavailable"));
+
+        const auto requested = s.waitMethod("approval/requested");
+        QVERIFY(requested);
+        const QJsonObject approval = requested->value(QStringLiteral("params")).toObject().value(QStringLiteral("approval")).toObject();
+        QCOMPARE(approval.value(QStringLiteral("tool")).toString(), QStringLiteral("Edit"));
+        const QJsonArray options = approval.value(QStringLiteral("options")).toArray();
+        QCOMPARE(options.size(), 3);
+        QCOMPARE(options.at(0).toObject().value(QStringLiteral("decision")).toString(), QStringLiteral("allow"));
+        QCOMPARE(options.at(1).toObject().value(QStringLiteral("decision")).toString(), QStringLiteral("deny"));
+        QCOMPARE(options.at(2).toObject().value(QStringLiteral("mode")).toString(), QStringLiteral("accept-edits"));
+        QVERIFY(approval.value(QStringLiteral("other_suggestions")).toArray().first().toString().contains(QStringLiteral("localSettings")));
+        const QString requestId = approval.value(QStringLiteral("request_id")).toString();
+
+        // Only an offered answer is accepted.
+        r = s.call(QStringLiteral("approval/answer"), with({{QStringLiteral("request_id"), requestId},
+                                                            {QStringLiteral("decision"), QStringLiteral("allow_and_switch_mode")},
+                                                            {QStringLiteral("mode"), QStringLiteral("bypass")}}));
+        QCOMPARE(errorCode(r), -32602);
+        r = s.call(QStringLiteral("approval/answer"), with({{QStringLiteral("request_id"), requestId},
+                                                            {QStringLiteral("decision"), QStringLiteral("maybe")}}));
+        QCOMPARE(errorCode(r), -32602);
+        QCOMPARE(s.result(QStringLiteral("approval/answer"), with({{QStringLiteral("request_id"), requestId},
+                                                                   {QStringLiteral("decision"), QStringLiteral("allow")}}))
+                     .value(QStringLiteral("decision")).toString(),
+                 QStringLiteral("allow"));
+        // A second (late) answer is never sent.
+        r = s.call(QStringLiteral("approval/answer"), with({{QStringLiteral("request_id"), requestId},
+                                                            {QStringLiteral("decision"), QStringLiteral("deny")}}));
+        QCOMPARE(errorData(r).value(QStringLiteral("kind")).toString(), QStringLiteral("approval_closed"));
+
+        const auto finished = s.waitMethod("turn/finished");
+        QVERIFY(finished);
+        QCOMPARE(finished->value(QStringLiteral("params")).toObject().value(QStringLiteral("status")).toString(), QStringLiteral("success"));
+        QVERIFY(s.waitState("idle"));
+
+        // Every event: the stream-json schema plus the session ID, in order.
+        const QList<QJsonObject> events = s.events();
+        QVERIFY(events.size() > 5);
+        qint64 last = 0;
+        QStringList types;
+        for (const QJsonObject &e : events) {
+            QCOMPARE(e.value(QStringLiteral("schema")).toInt(), 1);
+            QCOMPARE(e.value(QStringLiteral("session_id")).toString(), sid);
+            QVERIFY(e.value(QStringLiteral("seq")).toInteger() > last);
+            last = e.value(QStringLiteral("seq")).toInteger();
+            types << e.value(QStringLiteral("type")).toString();
+        }
+        for (const char *t : {"session_started", "turn_started", "text_delta", "tool_call", "approval_requested",
+                              "approval_allowed", "tool_result", "usage", "turn_completed"})
+            QVERIFY2(types.contains(QLatin1StringView(t)), t);
+        QVERIFY(!types.contains(QStringLiteral("raw")));
+        const QJsonArray replay = s.result(QStringLiteral("session/events"), sidParam).value(QStringLiteral("events")).toArray();
+        QCOMPARE(replay.size(), events.size());
+
+        // Second turn, then model and mode changes between turns.
+        s.result(QStringLiteral("turn/start"), with({{QStringLiteral("text"), QStringLiteral("second")}}));
+        QVERIFY(s.waitNote([](const QJsonObject &n) {
+            return n.value(QStringLiteral("method")).toString() == QLatin1String("turn/finished");
+        }, 15000, s.notes.indexOf(*finished) + 1));
+        QVERIFY(QTest::qWaitFor([&] { s.pump(); return s.result(QStringLiteral("session/list")).value(QStringLiteral("sessions")).toArray().first().toObject().value(QStringLiteral("state")).toString() == QLatin1String("idle"); }, 10000));
+
+        QCOMPARE(errorCode(s.call(QStringLiteral("session/setModel"), with({{QStringLiteral("model"), QStringLiteral("--settings=/tmp/x")}}))), -32602);
+        r = s.call(QStringLiteral("session/setModel"), with({{QStringLiteral("model"), QStringLiteral("claude-opus-9")}}));
+        QCOMPARE(errorData(r).value(QStringLiteral("kind")).toString(), QStringLiteral("model_unavailable"));
+        const qsizetype before = s.notes.size();
+        s.result(QStringLiteral("session/setModel"), with({{QStringLiteral("model"), QStringLiteral("sonnet")}}));
+        QVERIFY(s.waitNote([](const QJsonObject &n) {
+            return n.value(QStringLiteral("params")).toObject().value(QStringLiteral("session")).toObject().value(QStringLiteral("model")).toString()
+                == QLatin1String("claude-sonnet-5-5");
+        }, 10000, before));
+
+        r = s.call(QStringLiteral("session/setMode"), with({{QStringLiteral("mode"), QStringLiteral("bypass")}}));
+        QCOMPARE(errorData(r).value(QStringLiteral("exit_code")).toInt(), 3); // needs the opt-in
+        r = s.call(QStringLiteral("session/setMode"), with({{QStringLiteral("mode"), QStringLiteral("auto")}}));
+        QCOMPARE(errorData(r).value(QStringLiteral("exit_code")).toInt(), 6);
+        s.result(QStringLiteral("session/setMode"), with({{QStringLiteral("mode"), QStringLiteral("accept-edits")}}));
+        QVERIFY(s.waitNote([](const QJsonObject &n) {
+            const QJsonObject e = n.value(QStringLiteral("params")).toObject();
+            return e.value(QStringLiteral("type")).toString() == QLatin1String("mode_changed")
+                && e.value(QStringLiteral("mode")).toString() == QLatin1String("accept-edits");
+        }));
+        QVERIFY(!s.waitMethod("session/ended", 200));
+    }
+
+    void interruptCancelsOpenApproval()
+    {
+        Server s(fixture(recorded("e05-interrupt-approval.jsonl")));
+        QVERIFY(s.initialize());
+        const QString sid = s.start().value(QStringLiteral("result")).toObject().value(QStringLiteral("session")).toObject()
+                                .value(QStringLiteral("session_id")).toString();
+        QVERIFY(s.waitState("idle"));
+        s.result(QStringLiteral("turn/start"), {{QStringLiteral("session_id"), sid}, {QStringLiteral("text"), QStringLiteral("go")}});
+        const auto requested = s.waitMethod("approval/requested");
+        QVERIFY(requested);
+        const QString requestId = requested->value(QStringLiteral("params")).toObject().value(QStringLiteral("approval")).toObject()
+                                      .value(QStringLiteral("request_id")).toString();
+        s.result(QStringLiteral("turn/interrupt"), {{QStringLiteral("session_id"), sid}});
+        const auto closed = s.waitMethod("approval/closed");
+        QVERIFY(closed);
+        QCOMPARE(closed->value(QStringLiteral("params")).toObject().value(QStringLiteral("reason")).toString(), QStringLiteral("interrupted"));
+        const auto finished = s.waitMethod("turn/finished");
+        QVERIFY(finished);
+        QCOMPARE(finished->value(QStringLiteral("params")).toObject().value(QStringLiteral("status")).toString(), QStringLiteral("interrupted"));
+        const QJsonObject r = s.call(QStringLiteral("approval/answer"), {{QStringLiteral("session_id"), sid},
+                                                                       {QStringLiteral("request_id"), requestId},
+                                                                       {QStringLiteral("decision"), QStringLiteral("allow")}});
+        QCOMPARE(errorData(r).value(QStringLiteral("kind")).toString(), QStringLiteral("approval_closed"));
+        QCOMPARE(errorData(s.call(QStringLiteral("turn/interrupt"), {{QStringLiteral("session_id"), sid}})).value(QStringLiteral("kind")).toString(),
+                 QStringLiteral("no_turn"));
+    }
+
+    // A session that ends reports the exit code the terminal would leave with.
+    void endedSessionsReportExitCodes_data()
+    {
+        QTest::addColumn<QString>("fixture");
+        QTest::addColumn<bool>("prompt");
+        QTest::addColumn<int>("code");
+        QTest::addColumn<bool>("startup");
+        QTest::newRow("handshake-rejected") << synthetic("synthetic-init-error.jsonl") << false << 5 << true;
+        QTest::newRow("result-before-prompt") << synthetic("synthetic-result-before-prompt.jsonl") << false << 5 << true;
+        QTest::newRow("mode-drift") << synthetic("synthetic-interactive-mode-drift.jsonl") << true << 6 << false;
+        QTest::newRow("malformed-result") << synthetic("synthetic-interactive-malformed.jsonl") << true << 1 << false;
+    }
+
+    void endedSessionsReportExitCodes()
+    {
+        QFETCH(QString, fixture);
+        QFETCH(bool, prompt);
+        QFETCH(int, code);
+        QFETCH(bool, startup);
+        Server s(::fixture(fixture));
+        QVERIFY(s.initialize());
+        const QString sid = s.start().value(QStringLiteral("result")).toObject().value(QStringLiteral("session")).toObject()
+                                .value(QStringLiteral("session_id")).toString();
+        if (prompt) {
+            QVERIFY(s.waitState("idle"));
+            s.result(QStringLiteral("turn/start"), {{QStringLiteral("session_id"), sid}, {QStringLiteral("text"), QStringLiteral("x")}});
+        }
+        const auto ended = s.waitMethod("session/ended");
+        QVERIFY(ended);
+        const QJsonObject p = ended->value(QStringLiteral("params")).toObject();
+        QCOMPARE(p.value(QStringLiteral("exit_code")).toInt(), code);
+        QCOMPARE(p.value(QStringLiteral("during_startup")).toBool(), startup);
+        // A turn cannot start on a stopped runtime; clearing starts a new one.
+        QCOMPARE(errorData(s.call(QStringLiteral("turn/start"), {{QStringLiteral("session_id"), sid}, {QStringLiteral("text"), QStringLiteral("x")}}))
+                     .value(QStringLiteral("kind")).toString(),
+                 QStringLiteral("session_ended"));
+    }
+
+    void diffViews()
+    {
+        const QString git = gitDir();
+        if (git.isEmpty() || git == QLatin1String("."))
+            QSKIP("git is not installed");
+        Server s(fixture(synthetic("synthetic-interactive.jsonl")), {{QStringLiteral("PATH"), git}});
+        // A real repository with committed, staged, unstaged and untracked work.
+        QDir(s.sb.project + QStringLiteral("/.git")).removeRecursively();
+        auto runGit = [&](const QStringList &args) {
+            QProcess g;
+            QProcessEnvironment e;
+            e.insert(QStringLiteral("HOME"), s.sb.home);
+            e.insert(QStringLiteral("GIT_CONFIG_NOSYSTEM"), QStringLiteral("1"));
+            g.setProcessEnvironment(e);
+            g.setWorkingDirectory(s.sb.project);
+            g.start(git + QStringLiteral("/git"), args);
+            g.waitForFinished(20000);
+        };
+        auto write = [&](const QString &name, const QByteArray &data) {
+            QFile f(s.sb.project + QLatin1Char('/') + name);
+            QVERIFY(f.open(QIODevice::WriteOnly | QIODevice::Truncate));
+            f.write(data);
+        };
+        runGit({QStringLiteral("init"), QStringLiteral("-q")});
+        runGit({QStringLiteral("config"), QStringLiteral("user.email"), QStringLiteral("t@example.invalid")});
+        runGit({QStringLiteral("config"), QStringLiteral("user.name"), QStringLiteral("T")});
+        write(QStringLiteral("a.txt"), "one\ntwo\n");
+        runGit({QStringLiteral("add"), QStringLiteral("a.txt")});
+        runGit({QStringLiteral("commit"), QStringLiteral("-q"), QStringLiteral("-m"), QStringLiteral("init")});
+        write(QStringLiteral("a.txt"), "one\ntwo\nthree\n");
+        write(QStringLiteral("untracked.txt"), "new\n");
+        QVERIFY(s.initialize());
+        const QString sid = s.start().value(QStringLiteral("result")).toObject().value(QStringLiteral("session")).toObject()
+                                .value(QStringLiteral("session_id")).toString();
+        QVERIFY(!sid.isEmpty());
+        QJsonObject view = s.result(QStringLiteral("diff/get"), {{QStringLiteral("session_id"), sid}});
+        QCOMPARE(view.value(QStringLiteral("name")).toString(), QStringLiteral("Session"));
+        QCOMPARE(view.value(QStringLiteral("files")).toArray().size(), 0); // pre-existing work is not in it
+        view = s.result(QStringLiteral("diff/get"), {{QStringLiteral("session_id"), sid}, {QStringLiteral("view"), QStringLiteral("working_tree")}});
+        QVERIFY(view.value(QStringLiteral("available")).toBool());
+        QCOMPARE(view.value(QStringLiteral("files")).toArray().size(), 2);
+        QCOMPARE(view.value(QStringLiteral("added")).toInt(), 2);
+
+        write(QStringLiteral("a.txt"), "one\nTWO\nthree\n"); // an edit after the start
+        view = s.result(QStringLiteral("diff/get"), {{QStringLiteral("session_id"), sid}});
+        const QJsonArray files = view.value(QStringLiteral("files")).toArray();
+        QCOMPARE(files.size(), 1);
+        const QJsonObject f = files.first().toObject();
+        QCOMPARE(f.value(QStringLiteral("path")).toString(), QStringLiteral("a.txt"));
+        QCOMPARE(f.value(QStringLiteral("added")).toInt(), 1);
+        QCOMPARE(f.value(QStringLiteral("removed")).toInt(), 1);
+        QVERIFY(!f.value(QStringLiteral("hunks")).toArray().isEmpty());
+        QCOMPARE(errorCode(s.call(QStringLiteral("diff/get"), {{QStringLiteral("session_id"), sid}, {QStringLiteral("view"), QStringLiteral("x")}})),
+                 -32602);
+    }
+
+    void settingsAndRuntimeCheck()
+    {
+        Server s;
+        QVERIFY(s.initialize());
+        QJsonObject c = s.result(QStringLiteral("config/read"));
+        QCOMPARE(c.value(QStringLiteral("allow_bypass_permissions")).toBool(), false);
+        QCOMPARE(c.value(QStringLiteral("claude_path")).toString(), fakeClaude());
+
+        const QJsonObject check = s.result(QStringLiteral("runtime/check"));
+        QVERIFY(check.value(QStringLiteral("found")).toBool());
+        QCOMPARE(check.value(QStringLiteral("source")).toString(), QStringLiteral("override"));
+        QCOMPARE(check.value(QStringLiteral("version")).toString(), QStringLiteral("2.1.346"));
+        QVERIFY(check.value(QStringLiteral("tested")).toBool());
+        QVERIFY(check.value(QStringLiteral("auth")).toObject().contains(QStringLiteral("logged_in")));
+        QVERIFY(!QJsonDocument(check).toJson().contains("person@example.invalid")); // account details never read
+        const QJsonObject missing = s.result(QStringLiteral("runtime/check"), {{QStringLiteral("claude_path"), QStringLiteral("/no/such/claude")}});
+        QVERIFY(!missing.value(QStringLiteral("found")).toBool());
+        QVERIFY(!missing.value(QStringLiteral("override_error")).toString().isEmpty());
+
+        QCOMPARE(errorCode(s.call(QStringLiteral("config/write"), {{QStringLiteral("claude_path"), QStringLiteral("relative/claude")}})), -32602);
+        QCOMPARE(errorCode(s.call(QStringLiteral("config/write"), {{QStringLiteral("diff_max_file_bytes"), QStringLiteral("big")}})), -32602);
+        c = s.result(QStringLiteral("config/write"), {{QStringLiteral("allow_bypass_permissions"), true},
+                                                     {QStringLiteral("diff_max_file_bytes"), 2 * 1024 * 1024}});
+        QVERIFY(c.value(QStringLiteral("allow_bypass_permissions")).toBool());
+        QCOMPARE(c.value(QStringLiteral("diff_max_file_bytes")).toInteger(), 2 * 1024 * 1024);
+        QCOMPARE(c.value(QStringLiteral("claude_path")).toString(), fakeClaude()); // kept
+        struct stat st = {};
+        QCOMPARE(::stat(QFile::encodeName(s.sb.config + QStringLiteral("/licode/settings.json")).constData(), &st), 0);
+        QCOMPARE(st.st_mode & 0777, mode_t(0600));
+        QCOMPARE(::stat(QFile::encodeName(s.sb.config + QStringLiteral("/licode")).constData(), &st), 0);
+        QCOMPARE(st.st_mode & 0777, mode_t(0700));
+
+        // The desktop app's appearance: system by default, light or dark.
+        QCOMPARE(c.value(QStringLiteral("appearance")).toString(), QStringLiteral("system"));
+        QCOMPARE(errorCode(s.call(QStringLiteral("config/write"), {{QStringLiteral("appearance"), QStringLiteral("sepia")}})), -32602);
+        QCOMPARE(errorCode(s.call(QStringLiteral("config/write"), {{QStringLiteral("appearance"), 1}})), -32602);
+        c = s.result(QStringLiteral("config/write"), {{QStringLiteral("appearance"), QStringLiteral("dark")}});
+        QCOMPARE(c.value(QStringLiteral("appearance")).toString(), QStringLiteral("dark"));
+        QVERIFY(c.value(QStringLiteral("allow_bypass_permissions")).toBool()); // kept
+        QFile file(s.sb.config + QStringLiteral("/licode/settings.json"));
+        QVERIFY(file.open(QIODevice::ReadOnly));
+        QCOMPARE(QJsonDocument::fromJson(file.readAll()).object().value(QStringLiteral("desktopAppearance")).toString(), QStringLiteral("dark"));
+        file.close();
+        c = s.result(QStringLiteral("config/write"), {{QStringLiteral("appearance"), QStringLiteral("system")}});
+        QCOMPARE(c.value(QStringLiteral("appearance")).toString(), QStringLiteral("system"));
+        QVERIFY(file.open(QIODevice::ReadOnly));
+        QVERIFY(!QJsonDocument::fromJson(file.readAll()).object().contains(QStringLiteral("desktopAppearance"))); // the default is not written
+    }
+
+    void settingsBadAppearance()
+    {
+        // An unknown value in settings.json is a warning: the app follows the system.
+        Server s;
+        QDir().mkpath(s.sb.config + QStringLiteral("/licode"));
+        QFile file(s.sb.config + QStringLiteral("/licode/settings.json"));
+        QVERIFY(file.open(QIODevice::WriteOnly));
+        file.write(R"({"desktopAppearance": "sepia"})");
+        file.close();
+        file.setPermissions(QFile::ReadOwner | QFile::WriteOwner);
+        QVERIFY(s.initialize());
+        const QJsonObject c = s.result(QStringLiteral("config/read"));
+        QCOMPARE(c.value(QStringLiteral("appearance")).toString(), QStringLiteral("system"));
+    }
+
+    void settingsWithoutBackend()
+    {
+        // Provider settings open when Claude Code cannot be used (here: the
+        // configured path is missing, so no other location is searched).
+        Server s({}, {}, false);
+        s.sb.setClaudePath(s.sb.root.filePath(QStringLiteral("no-such-claude")));
+        QVERIFY(s.initialize());
+        QVERIFY(s.call(QStringLiteral("config/read")).contains(QStringLiteral("result")));
+        const QJsonObject check = s.result(QStringLiteral("runtime/check"));
+        QVERIFY(!check.value(QStringLiteral("found")).toBool());
+        QCOMPARE(errorData(s.start()).value(QStringLiteral("exit_code")).toInt(), 5);
+    }
+
+    void scratchChat()
+    {
+        Server s(fixture(synthetic("synthetic-interactive.jsonl")));
+        QVERIFY(s.initialize());
+        const QJsonObject session = s.start({{QStringLiteral("scratch"), true}}).value(QStringLiteral("result")).toObject()
+                                        .value(QStringLiteral("session")).toObject();
+        const QString dir = session.value(QStringLiteral("project")).toObject().value(QStringLiteral("launch_dir")).toString();
+        QVERIFY(session.value(QStringLiteral("scratch")).toBool());
+        QVERIFY(QFileInfo(dir).isDir());
+        struct stat st = {};
+        QCOMPARE(::stat(QFile::encodeName(dir).constData(), &st), 0);
+        QCOMPARE(st.st_mode & 0777, mode_t(0700));
+        QVERIFY(s.waitState("idle"));
+        s.result(QStringLiteral("session/close"), {{QStringLiteral("session_id"), session.value(QStringLiteral("session_id"))}});
+        QVERIFY(QTest::qWaitFor([&] { return !QFileInfo::exists(dir); }, 5000));
+        QCOMPARE(errorCode(s.start({{QStringLiteral("scratch"), true}, {QStringLiteral("directory"), s.sb.project}})), -32602);
+    }
+
+    void rawEventsOnlyInDeveloperMode()
+    {
+        Server s(fixture(synthetic("synthetic-interactive.jsonl"), {{QStringLiteral("FAKE_CLAUDE_MODE"), QStringLiteral("noise")}}));
+        QVERIFY(s.initialize(false));
+        const QString sid = s.start().value(QStringLiteral("result")).toObject().value(QStringLiteral("session")).toObject()
+                                .value(QStringLiteral("session_id")).toString();
+        QVERIFY(s.waitState("idle"));
+        s.result(QStringLiteral("turn/start"), {{QStringLiteral("session_id"), sid}, {QStringLiteral("text"), QStringLiteral("x")}});
+        QVERIFY(s.waitMethod("approval/requested"));
+        for (const QJsonObject &e : s.events())
+            QVERIFY(e.value(QStringLiteral("type")).toString() != QLatin1String("raw"));
+        auto rawCount = [&] {
+            int n = 0;
+            for (const QJsonValue &v : s.result(QStringLiteral("session/events"), {{QStringLiteral("session_id"), sid}})
+                                           .value(QStringLiteral("events")).toArray())
+                n += v.toObject().value(QStringLiteral("type")).toString() == QLatin1String("raw");
+            return n;
+        };
+        QCOMPARE(rawCount(), 0);
+        s.result(QStringLiteral("developer/setEnabled"), {{QStringLiteral("enabled"), true}});
+        QVERIFY(rawCount() > 0);
+    }
+
+    void eventsAreRedacted()
+    {
+        Server s(fixture(synthetic("synthetic-secrets.jsonl")));
+        QVERIFY(s.initialize(true));
+        const QString sid = s.start().value(QStringLiteral("result")).toObject().value(QStringLiteral("session")).toObject()
+                                .value(QStringLiteral("session_id")).toString();
+        QVERIFY(s.waitState("idle"));
+        s.result(QStringLiteral("turn/start"), {{QStringLiteral("session_id"), sid}, {QStringLiteral("text"), QStringLiteral("x")}});
+        const auto requested = s.waitMethod("approval/requested");
+        QVERIFY(requested);
+        s.result(QStringLiteral("approval/answer"),
+                 {{QStringLiteral("session_id"), sid},
+                  {QStringLiteral("request_id"), requested->value(QStringLiteral("params")).toObject().value(QStringLiteral("approval")).toObject()
+                                                     .value(QStringLiteral("request_id"))},
+                  {QStringLiteral("decision"), QStringLiteral("deny")}});
+        QVERIFY(s.waitMethod("turn/finished"));
+        s.result(QStringLiteral("session/events"), {{QStringLiteral("session_id"), sid}});
+        QVERIFY(!s.allOutput.contains("SYNTHETICSECRET"));
+        QVERIFY(!s.allOutput.contains("PRIVATE-REASONING"));
+        QVERIFY(!s.allOutput.contains("hunter2"));
+        QVERIFY(!s.allOutput.contains("synthAbcdef"));
+    }
+
+    // The server and its runtimes stop with the client: stdin closed,
+    // `shutdown`, SIGTERM, or the server itself killed.
+    void stopsWithClient_data()
+    {
+        QTest::addColumn<QString>("how");
+        QTest::newRow("stdin-closed") << "close";
+        QTest::newRow("shutdown") << "shutdown";
+        QTest::newRow("sigterm") << "sigterm";
+        QTest::newRow("server-killed") << "kill";
+    }
+
+    void stopsWithClient()
+    {
+        QFETCH(QString, how);
+        Server s(fixture(synthetic("synthetic-interactive.jsonl")));
+        QVERIFY(s.initialize());
+        QVERIFY(s.start().contains(QStringLiteral("result")));
+        QVERIFY(s.waitState("idle"));
+        QVERIFY(QTest::qWaitFor([&] { return !processesIn(s.sb.project).isEmpty(); }, 5000));
+
+        if (how == QLatin1String("close"))
+            s.p.closeWriteChannel();
+        else if (how == QLatin1String("shutdown"))
+            s.call(QStringLiteral("shutdown"));
+        else if (how == QLatin1String("sigterm"))
+            ::kill(pid_t(s.p.processId()), SIGTERM);
+        else
+            ::kill(pid_t(s.p.processId()), SIGKILL);
+        QVERIFY(s.waitExit(8000));
+        if (how != QLatin1String("kill")) {
+            QCOMPARE(s.p.exitStatus(), QProcess::NormalExit);
+            QCOMPARE(s.p.exitCode(), 0);
+        }
+        QVERIFY2(QTest::qWaitFor([&] { return processesIn(s.sb.project).isEmpty(); }, 8000),
+                 qPrintable(QStringLiteral("runtime still running: %1").arg(processesIn(s.sb.project).value(0))));
+    }
+
+    // An Electron crash: the server's parent dies abruptly while the
+    // server's stdin stays open. PR_SET_PDEATHSIG stops the server, and the
+    // server stops its runtime.
+    void stopsWhenParentDies()
+    {
+        Server s(fixture(synthetic("synthetic-interactive.jsonl")));
+        s.p.closeWriteChannel();
+        QVERIFY(s.waitExit(5000));
+        const QString fifo = s.sb.root.filePath(QStringLiteral("stdin.fifo"));
+        QCOMPARE(::mkfifo(QFile::encodeName(fifo).constData(), 0600), 0);
+        // Held open read-write here, so the server never sees end of input.
+        const int keep = ::open(QFile::encodeName(fifo).constData(), O_RDWR);
+        QVERIFY(keep >= 0);
+        auto request = [](int id, const char *method, const QJsonObject &params) {
+            return QJsonDocument(QJsonObject{{QStringLiteral("jsonrpc"), QStringLiteral("2.0")},
+                                             {QStringLiteral("id"), id},
+                                             {QStringLiteral("method"), QLatin1StringView(method)},
+                                             {QStringLiteral("params"), params}})
+                       .toJson(QJsonDocument::Compact)
+                + '\n';
+        };
+        const QByteArray requests = request(1, "initialize", {{QStringLiteral("protocol_version"), 1}})
+            + request(2, "session/start", {{QStringLiteral("directory"), s.sb.project}});
+        QCOMPARE(::write(keep, requests.constData(), size_t(requests.size())), ssize_t(requests.size()));
+
+        QProcess parent;
+        QProcessEnvironment e = s.sb.env();
+        parent.setProcessEnvironment(e);
+        parent.setProgram(QStringLiteral("/bin/sh"));
+        parent.setArguments({QStringLiteral("-c"), QStringLiteral("\"$0\" app-server <\"$1\" >/dev/null & echo $!; wait"),
+                             testutil::licode(), fifo});
+        parent.start();
+        QVERIFY(parent.waitForReadyRead(5000));
+        const pid_t server = pid_t(parent.readLine().trimmed().toInt());
+        QVERIFY(server > 0);
+        QVERIFY(QTest::qWaitFor([&] { return !processesIn(s.sb.project).isEmpty(); }, 10000));
+
+        ::kill(pid_t(parent.processId()), SIGKILL);
+        parent.waitForFinished(5000);
+        QVERIFY2(QTest::qWaitFor([&] { return ::kill(server, 0) != 0; }, 8000), "app-server outlived its parent");
+        QVERIFY2(QTest::qWaitFor([&] { return processesIn(s.sb.project).isEmpty(); }, 8000), "runtime outlived the app-server");
+        ::close(keep);
+    }
+
+    void argumentParsing()
+    {
+        Sandbox sb;
+        Run r = runLicode({QStringLiteral("app-server"), QStringLiteral("--json")}, sb.env(), sb.project);
+        QCOMPARE(r.exitCode, 2);
+        r = runLicode({QStringLiteral("--model"), QStringLiteral("haiku"), QStringLiteral("app-server")}, sb.env(), sb.project);
+        QCOMPARE(r.exitCode, 2);
+        QVERIFY(r.err.contains("subcommand"));
+        r = runLicode({QStringLiteral("--help")}, sb.env(), sb.project);
+        QVERIFY(r.out.contains("licode app-server"));
+    }
+};
+
+QTEST_GUILESS_MAIN(TestAppServer)
+#include "test_app_server.moc"

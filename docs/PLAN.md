@@ -9,7 +9,7 @@ The first releases run the installed Claude Code and Codex binaries. Claude Code
 - Product: **Licode**
 - Executables: `licode` (interactive and headless CLI) and `licode-desktop` (GUI)
 - Repository: `liquid-de/licode`, `~/liquid-de/licode`, branch `main`
-- Run `licode` for interactive work, `licode -p "…"` for automation or `licode-desktop` for the Qt desktop app.
+- Run `licode` for interactive work, `licode -p "…"` for automation or `licode-desktop` for the Electron desktop app ([decision](design.md#desktop-app-electron)).
 
 A parent session can plan work and spawn child sessions using different models, providers and runtimes. For example, an Astra session can delegate two independent tasks to Claude Opus agents and review their results in the original conversation. Throughout this plan, Astra is an illustrative name for the user's chosen planning model. Its provider, runtime and model ID come from the active connection.
 
@@ -21,15 +21,15 @@ Keep the two products in distinct top-level folders, with shared agent behavior 
 licode/
   licode-core/       shared events, sessions, capabilities, permissions, backends, storage
     orchestration/   parent and child sessions, task dispatch, context and results
-  licode-cli/        interactive terminal UI and headless output for `licode`
-  licode-desktop/    Qt Widgets `licode-desktop` app and desktop-only UI
+  licode-cli/        interactive terminal UI, headless output and `licode app-server` for `licode`
+  licode-desktop/    Electron `licode-desktop` app (TypeScript): main process, preload and web UI
   protocol/          pinned backend protocol schemas and fixtures
   tests/             shared/core and product-level tests
   data/              desktop metadata, icons, and model catalog
   docs/
 ```
 
-The root CMake project builds both products. `licode-cli` links `licode-core` with `QCoreApplication`; `licode-desktop` links the same core with `QApplication`, Widgets, and KF6. Both targets are built by default, with separate install targets. The CLI command remains `licode`; the desktop executable is `licode-desktop`.
+The root CMake project builds the C++ side: `licode-core` and `licode-cli`, which links the core with `QCoreApplication`. The desktop is an Electron app in `licode-desktop/`, built with npm and the distribution's `electron` package; CMake drives that build and installs the bundle with a `licode-desktop` launcher, as a separate install target. The desktop holds no agent logic: its main process starts `licode app-server` and talks to it over a private stdio JSON-RPC connection, so sessions, trust, permissions, redaction, discovery and the runtime environment stay in `licode-core`, shared with the terminal. The CLI command remains `licode`; the desktop executable is `licode-desktop`.
 
 Use **GPL-3.0-or-later** for Licode's core, CLI and desktop. Include the GPLv3 text in the root `LICENSE`, declare the license choice in the README and source headers, and preserve third-party licenses and notices, including those for reused LDE code. The README lists the current milestone, supported runtimes and known limitations.
 
@@ -263,17 +263,18 @@ Show three separate usage figures: tokens reported by the runtime; cost reported
 
 ## Phase 1: 0.1 Claude client
 
-Use C++20, Qt 6 Widgets, KF6/ECM, CMake, and Ninja. Start with a plain KDE window and color scheme; defer glass styling.
+Use C++20, Qt 6 Core, ECM, CMake and Ninja for `licode-core` and `licode-cli`. The desktop is an Electron app (TypeScript, a web UI in a sandboxed renderer) driving `licode app-server`; see [the decision](design.md#desktop-app-electron). Follow the system light or dark preference first; LDE styling comes later.
 
 | Internal stage | Deliverable |
 |---|---|
 | 0.1a | Shared core, Claude adapter, trust enforcement, redaction, discovery, `doctor` and headless output. **Implemented** for Claude 2.1.346 with restricted launch only; project trust waits for the instruction-delivery check ([open checks](design.md#open-checks)). |
 | 0.1b | Interactive terminal with streaming, inline approvals, interruption, slash commands and diffs. **Implemented** for Claude 2.1.346, restricted launch only: line-oriented terminal on Qt's event loop, follow-up turns, single-key approvals, Ctrl+C interruption, `/model`, `/permissions`, `/plan`, the Session and Working tree diffs, and E12/E13 tests ([notes](design.md#01b-implementation-notes)). |
-| 0.1c | Desktop interface, trust controls, approval cards and both diff views |
+| 0.1c | `licode app-server` (JSON-RPC over stdio on `licode-core`), then the Electron desktop: session list, transcript, approval cards, trust controls and both diff views. **Implemented**, live checks open: [protocol](app-server.md), [notes](design.md#01c-implementation-notes), E18 tests. The Qt Widgets prototype from `b2f9bd5` is removed. |
 | 0.1 release | Integrated verification of both products against the same contracts |
 
 - `licode-core/`: versioned events, capabilities, permission modes, in-memory session, shared redaction, backend interface, and Claude adapter.
-- `licode-desktop/`: session list, transcript cards, composer, model/permission-mode pickers, approval and diff cards, trust prompt, and sanitized in-memory debug view in Developer mode.
+- `licode-cli/` also provides `licode app-server`: one versioned JSON-RPC protocol (requests for sessions, turns, approvals, interrupts, model and mode changes, diffs, trust and settings; notifications carrying the canonical events) that every graphical client uses. It applies exactly the checks the terminal applies.
+- `licode-desktop/` (Electron): session list, transcript cards, composer, model/permission-mode pickers, approval and diff cards, trust prompt, and sanitized in-memory debug view in Developer mode. The renderer is sandboxed and reaches `licode app-server` only through a narrow preload bridge.
 - `licode-cli/` runs the interactive terminal by default and supports unattended `licode -p` with stable `text`, `json` and `stream-json` formats.
 
 **0.1 exit criteria:**
@@ -334,7 +335,7 @@ In Phase 0, record which adapters can expose a delegation action to the parent m
 
 Add dedicated Anthropic Messages, OpenAI Responses and Gemini protocols as separate steps. The Gemini adapter extends the compatible API access delivered in 1.0. Other steps include context compaction, the Claude-rule importer, MCP (stdio, then streamable HTTP), skills, hooks and native Plan mode. Give each step its own tests and trust rules.
 
-After the interaction and safety model settles, add glass chrome copied from `scouter/src/titlebar`, `scouter/src/glass`, and `scouter/src/theme`; smooth scrolling from `liquid-settings/src/core/smoothscroll.h`; and a KonsolePart terminal pane. LDE packaging and the website mention happen in a separate `lde/` session. `lde/install.sh` must continue to work on a fresh machine.
+After the interaction and safety model settles, give the desktop LDE styling in CSS (matching the colours and spacing of the Liquid Glass theme) and check whether KWin's blur or the `liquidglass` effect can apply to an Electron window on Wayland. The Qt pieces planned earlier (glass chrome from `scouter/src/glass`, smooth scrolling from `liquid-settings`, a KonsolePart pane) don't carry over to Electron; an embedded terminal would use xterm.js on a pty owned by `licode app-server`. LDE packaging and the website mention happen in a separate `lde/` session. `lde/install.sh` must continue to work on a fresh machine.
 
 ## Verification
 
@@ -349,7 +350,7 @@ ctest --test-dir build
 
 QtTest coverage includes adapter parsers against recorded fixtures (including unknown events becoming `RawEvent`), permission-mode availability with no weaker fallback, trust gating, event schema serialization, and headless exit codes. Later, test the native engine against a mock provider on `QTcpServer`, with no network or keys.
 
-Manual 0.1/0.2 checks run `build/bin/licode-desktop` in a scratch git repo. Stream a turn, approve/deny, inspect diffs against a repo with pre-existing edits, interrupt, change supported settings, and restart/resume when persistence lands. Capture screenshots for review. In the terminal, run `build/bin/licode`, send two prompts, approve and deny tool calls, interrupt an active turn, inspect `/diff` and use `/exit`. From 0.3, resume the saved session in the desktop, then return to the terminal and verify the shared transcript and baseline. For headless output, run `build/bin/licode -p "list the files" --output-format json` in the same repo.
+Manual 0.1/0.2 checks run the desktop from the build tree (`build/bin/licode-desktop`, the launcher CMake generates for the Electron bundle) in a scratch git repo. Stream a turn, approve/deny, inspect diffs against a repo with pre-existing edits, interrupt, change supported settings, and restart/resume when persistence lands. Capture screenshots for review. In the terminal, run `build/bin/licode`, send two prompts, approve and deny tool calls, interrupt an active turn, inspect `/diff` and use `/exit`. From 0.3, resume the saved session in the desktop, then return to the terminal and verify the shared transcript and baseline. For headless output, run `build/bin/licode -p "list the files" --output-format json` in the same repo.
 
 For the desktop diff check, start with staged and unstaged edits in one file and an existing untracked file. Session should start empty while Working tree shows all three changes. Have the agent edit the first file and use another editor to change both files. Check that Session includes only the net changes since launch, including overlapping edits, and that switching views leaves staging intact.
 

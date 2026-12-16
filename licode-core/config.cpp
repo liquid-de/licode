@@ -51,6 +51,12 @@ UserConfig loadUserConfig(const QString &directory)
                 } else {
                     cfg.diffMaxTotalBytes = qint64(v);
                 }
+            } else if (it.key() == QLatin1String("desktopAppearance")) {
+                if (it->isString() && isDesktopAppearance(it->toString()))
+                    cfg.desktopAppearance = it->toString();
+                else
+                    cfg.warnings << QStringLiteral("settings.json: desktopAppearance must be \"system\", \"light\" or \"dark\"; "
+                                                   "following the system");
             } else {
                 cfg.warnings << QStringLiteral("settings.json: unknown key \"%1\" ignored").arg(it.key());
             }
@@ -81,10 +87,17 @@ UserConfig loadUserConfig(const QString &directory)
     return cfg;
 }
 
+bool isDesktopAppearance(const QString &value)
+{
+    return value == QLatin1String("system") || value == QLatin1String("light") || value == QLatin1String("dark");
+}
+
 bool saveUserSettings(bool allowBypassPermissions, qint64 diffMaxFileBytes, qint64 diffMaxTotalBytes,
-                      QString *error, const QString &directory)
+                      const QString &desktopAppearance, QString *error, const QString &directory)
 {
     QJsonObject obj;
+    if (isDesktopAppearance(desktopAppearance) && desktopAppearance != QLatin1String("system"))
+        obj.insert(QStringLiteral("desktopAppearance"), desktopAppearance);
     obj.insert(QStringLiteral("allowBypassPermissions"), allowBypassPermissions);
     if (diffMaxFileBytes > 0)
         obj.insert(QStringLiteral("diffMaxFileBytes"), double(diffMaxFileBytes));
