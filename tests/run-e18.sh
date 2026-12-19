@@ -71,6 +71,8 @@ env -i \
     E18_HOME="$home" \
     E18_MEMORY="$memory" \
     E18_SCREENSHOTS="${E18_SCREENSHOTS:-}" \
+    E18_DICTATION_AUDIO="${E18_DICTATION_AUDIO:-}" \
+    LICODE_WHISPER_MODEL="${E18_DICTATION_MODEL:-}" \
     LICODE_APP_SERVER="$licode" \
     "$electron" --ozone-platform=headless --disable-gpu "$e18_dir" || status=$?
 exit "$status"

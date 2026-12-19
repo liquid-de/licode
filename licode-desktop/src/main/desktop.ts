@@ -12,7 +12,7 @@
 //    strict Content Security Policy; every other request is cancelled;
 //  - navigation, redirects and new windows are blocked; http(s) links open
 //    in the person's browser;
-//  - permission requests (camera, notifications, ...) are denied;
+//  - only microphone permission is granted to the main app frame;
 //  - one preload bridge with a fixed list of calls, each checked here.
 
 import {
@@ -44,6 +44,7 @@ import {
 } from '../shared/protocol';
 import { AppServerClient } from './appserver';
 import { readClipboardFiles } from './clipboardfiles';
+import { prepareDictation, transcribeAudio } from './dictation';
 import { readDecoration } from './decoration';
 import { loadWindowState, trackWindowState } from './windowstate';
 import { BridgeRejection, validateRequest } from './validate';
@@ -163,8 +164,14 @@ export class Desktop {
 
   private hardenSession(): void {
     const s = this.uiSession;
-    s.setPermissionRequestHandler((_wc, _permission, callback) => callback(false));
-    s.setPermissionCheckHandler(() => false);
+    s.setPermissionRequestHandler((wc, permission, callback, details) => {
+      const media = details as Electron.MediaAccessPermissionRequest;
+      callback(wc === this.window?.webContents && permission === 'media' && details.isMainFrame
+        && isAppUrl(details.requestingUrl) && media.mediaTypes?.length === 1 && media.mediaTypes[0] === 'audio');
+    });
+    s.setPermissionCheckHandler((wc, permission, origin, details) =>
+      wc === this.window?.webContents && permission === 'media' && details.isMainFrame
+      && isAppUrl(origin) && details.mediaType === 'audio');
     s.setDevicePermissionHandler(() => false);
     s.setSpellCheckerEnabled(false);
     s.setSpellCheckerDictionaryDownloadURL('https://invalid.invalid/');
@@ -290,6 +297,14 @@ export class Desktop {
       if (!this.senderAllowed(event) || typeof url !== 'string' || !isSafeExternalUrl(url)) return false;
       this.openExternal(url);
       return true;
+    });
+    ipcMain.handle('licode:prepareDictation', (event) => {
+      if (!this.senderAllowed(event)) throw new Error('Dictation request refused.');
+      return prepareDictation();
+    });
+    ipcMain.handle('licode:transcribeAudio', (event, audio: unknown) => {
+      if (!this.senderAllowed(event)) throw new Error('Dictation request refused.');
+      return transcribeAudio(audio);
     });
     ipcMain.handle('licode:copyText', async (event, text: unknown) => {
       if (!this.senderAllowed(event) || typeof text !== 'string' || text.length > MAX_COPY_CHARS) return false;

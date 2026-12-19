@@ -26,6 +26,7 @@ struct ClaudeRunOptions {
     QString prompt;
     QString systemPrompt;
     PermissionMode mode = PermissionMode::Manual;
+    bool allowBypassPermissions = false;
     QString model;                 // empty: Claude Code's default
     std::optional<ReasoningEffort> effort; // nullopt: Claude Code's default
     int handshakeTimeoutMs = 30000;

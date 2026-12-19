@@ -69,6 +69,8 @@ QStringList ClaudeHeadlessRun::claudeArguments(const ClaudeRunOptions &o)
     };
     if (!o.persistSession)
         args << QStringLiteral("--no-session-persistence");
+    if (o.allowBypassPermissions)
+        args << QStringLiteral("--allow-dangerously-skip-permissions");
     // Text deltas, as in the recorded streaming case (e05-interrupt-stream).
     if (o.includePartialMessages)
         args << QStringLiteral("--include-partial-messages");

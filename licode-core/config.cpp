@@ -47,6 +47,33 @@ bool setProjectAlwaysTrusted(const QString &projectDirectory, bool trusted, QStr
     return PrivateFiles::writeJson(path, folders, error);
 }
 
+PermissionMode projectPermissionMode(const QString &projectDirectory, const QString &directory)
+{
+    const auto saved = PrivateFiles::readJson(directory + QStringLiteral("/permission-modes.json"));
+    return saved.ok ? parsePermissionMode(saved.object.value(projectDirectory).toString()).value_or(PermissionMode::Manual)
+                    : PermissionMode::Manual;
+}
+
+bool saveProjectPermissionMode(const QString &projectDirectory, PermissionMode mode, QString *error, const QString &directory)
+{
+    if (!PrivateFiles::ensureDirectory(directory, error))
+        return false;
+    const QString path = directory + QStringLiteral("/permission-modes.json");
+    QLockFile lock(path + QStringLiteral(".lock"));
+    if (!lock.tryLock(1000)) {
+        *error = QStringLiteral("could not lock permission-modes.json");
+        return false;
+    }
+    const auto saved = PrivateFiles::readJson(path);
+    if (saved.exists && !saved.ok) {
+        *error = QStringLiteral("permission-modes.json %1").arg(saved.problem);
+        return false;
+    }
+    QJsonObject folders = saved.object;
+    folders.insert(projectDirectory, permissionModeName(mode));
+    return PrivateFiles::writeJson(path, folders, error);
+}
+
 QString configDirectoryProblem(const QStringList &projectRoots, const QString &directory)
 {
     if (isOutsideProject(directory, projectRoots))

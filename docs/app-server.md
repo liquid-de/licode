@@ -49,7 +49,7 @@ Every request except `initialize` needs an initialized connection.
 | `developer/setEnabled` | `enabled` | `{developer_mode}` |
 | `runtime/requestUsage` | `runtime` (`claude` or `codex`) | `{report, models}` with live account quota windows and reset times, using a temporary restricted runtime independently of chat sessions |
 | `project/inspect` | `directory`, `mode`, `runtime?` | `{ok: false, exit_code, kind, message}` or `{ok: true, project, sources, trust, runtime}` |
-| `session/start` | `directory` or `scratch: true`, `mode`, `runtime?`, `model?` (`codex:<id>` also selects Codex), `effort?`, `trust?`, `always_trust?` (boolean), `resume?` (`RUNTIME:ID` from `import/list`), `parent_session_id?`, `prompt?` | `{session}` (a snapshot; `runtime {name, version, version_status, session_id}`, `resumed_from`) |
+| `session/start` | `directory` or `scratch: true`, `mode?`, `runtime?`, `model?` (`codex:<id>` also selects Codex), `effort?`, `trust?`, `always_trust?` (boolean), `resume?` (`RUNTIME:ID` from `import/list`), `parent_session_id?`, `prompt?` | `{session}` (a snapshot; `runtime {name, version, version_status, session_id}`, `resumed_from`) |
 | `session/list` | | `{sessions}` |
 | `session/close` | `session_id` | `{}`; stops the runtime, removes a scratch folder |
 | `session/setTrust` | `session_id`, `trust` (`open_restricted` or `trust_project`) | `{session}` (starts a new conversation if the launch mode changes) |
@@ -62,7 +62,7 @@ Every request except `initialize` needs an initialized connection.
 | `session/requestUsage` | `session_id` | `{}`; the report arrives as `session/usage` |
 | `turn/start` | `session_id`, `text`, `attachments?` | `{turn}`; `text` may be empty when there are attachments |
 | `turn/interrupt` | `session_id` | `{}`; open approvals close, `turn/finished` follows |
-| `approval/answer` | `session_id`, `request_id`, `decision` (`allow`, `deny`, `allow_and_switch_mode`), `mode?` | `{}`; only the options listed in the approval are accepted |
+| `approval/answer` | `session_id`, `request_id`, `decision` (`allow`, `deny`, `allow_and_switch_mode`), `mode?`, `answers?` | Only the options listed in the approval are accepted. For question requests, `allow` requires one answer array per question, containing zero-based option indices or custom text strings. |
 | `import/list` | `what?` (`sessions`, default; `projects`; `skills`), `runtime?`, `limit?` (1–5000, default 200) | `{sessions, total}`, `{projects}` or `{skills}` from the user's own Claude Code and Codex stores, read only and redacted |
 | `import/read` | `ref` (`RUNTIME:ID`) | `{session, entries [{role, text, tool?, timestamp}], truncated}` |
 | `diff/get` | `session_id`, `view` (`session` or `working_tree`) | a diff view: `available`, `files` with hunks, counts, notes |
@@ -88,6 +88,8 @@ imported session in its own runtime (Claude `--resume --fork-session`, Codex
 an ephemeral `thread/fork`); the original is never changed, and the folder's
 trust rules apply as for any start. `initialize` reports `runtimes`
 (`claude`, `codex`) and `tested_versions` for each. The model must match `^[A-Za-z0-9][A-Za-z0-9._:/\[\]@-]*$`.
+
+When `mode` is omitted, a child inherits its parent’s current mode. Other project sessions reuse the last selected mode saved for their canonical launch folder. New folders and private chats default to Manual.
 
 The server answers `session/start` before the runtime starts; start-up
 failures arrive as `session/ended` with `during_startup: true`.
@@ -187,6 +189,7 @@ During an active desktop session turn, Claude and Codex can invoke the local
 `licode session` command. It accepts a single JSON object and returns JSON.
 
 ```sh
+licode session '{"action":"models","runtime":"codex"}'
 licode session '{"action":"start","prompt":"Review the current changes"}'
 licode session '{"action":"start","directory":"/home/me/another-project","runtime":"codex","parent_session_id":"","prompt":"Investigate the tests"}'
 licode session '{"action":"list"}'
@@ -194,6 +197,14 @@ licode session '{"action":"status","session_id":"s2"}'
 licode session '{"action":"send","session_id":"s2","text":"Check the edge cases too"}'
 licode session '{"action":"receive"}'
 ```
+
+The `models` action returns the runtime and its advertised model entries, including
+the `value` to pass as `model` and any supported reasoning efforts. Use
+`runtime: "claude"` or `runtime: "codex"`. If omitted, Licode queries the
+calling session's runtime. Omit `model` on `start` to use the runtime default.
+Requests made while one is running share its answer, and a successful list is
+reused for five minutes (until the settings change).
+Licode checks explicit Codex worker model IDs before starting a thread.
 
 Workers run concurrently. By default they are nested under the requesting
 session, in its project and runtime. `parent_session_id` can identify another
@@ -215,7 +226,7 @@ To address a subagent, use its owning `session_id` and `recipient_agent_id`
 they do not start a session turn. Registered subagents can also exchange
 messages while their enclosing session is idle. Unregister with `{"action":"unregister","agent_id":"…"}`
 when done. Registrations last until unregistered or the enclosing conversation resets.
-Locally installed runtimes and local project directories are supported. Workers use Manual mode and restricted project configuration.
+Locally installed runtimes and local project directories are supported. Workers inherit the launching session’s permission mode, except that Bypass becomes Accept edits, and use restricted project configuration.
 
 The app server announces agent-created sessions with `session/updated` before
 their runtime starts. Snapshots expose `parent_session_id` and

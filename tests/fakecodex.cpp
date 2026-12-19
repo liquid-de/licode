@@ -271,7 +271,18 @@ int appServer()
                               {QStringLiteral("codexHome"), QStringLiteral("/fake/codex-home")}}}});
         } else if (method == QLatin1String("initialized")) {
         } else if (method == QLatin1String("model/list")) {
-            out({{QStringLiteral("id"), id}, {QStringLiteral("result"), modelList()}});
+            QJsonObject models = modelList();
+            if (!setting("FAKE_CODEX_PAGINATE_MODELS").isEmpty()) {
+                QJsonArray page = models.value(QStringLiteral("data")).toArray();
+                if (params.value(QStringLiteral("cursor")) == QLatin1String("second-page")) {
+                    page.removeFirst();
+                } else {
+                    page = QJsonArray{page.first()};
+                    models.insert(QStringLiteral("nextCursor"), QStringLiteral("second-page"));
+                }
+                models.insert(QStringLiteral("data"), page);
+            }
+            out({{QStringLiteral("id"), id}, {QStringLiteral("result"), models}});
         } else if (method == QLatin1String("account/read")) {
             out({{QStringLiteral("id"), id}, {QStringLiteral("result"), QJsonDocument::fromJson(account.toUtf8()).object()}});
         } else if (method == QLatin1String("account/rateLimits/read")) {

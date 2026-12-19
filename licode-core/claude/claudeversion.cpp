@@ -29,7 +29,7 @@ std::optional<ClaudeVersion> parseClaudeVersion(const QString &output)
 
 QStringList claudeTestedVersions()
 {
-    return {QStringLiteral("2.1.346")};
+    return {QStringLiteral("2.1.346"), QStringLiteral("2.1.353")};
 }
 
 bool isClaudeVersionTested(const ClaudeVersion &version)
@@ -39,9 +39,8 @@ bool isClaudeVersionTested(const ClaudeVersion &version)
 
 ClaudeModeSupport claudeHeadlessModeSupport(PermissionMode mode)
 {
-    // Evidence: docs/capabilities.md, Claude 2.1.346 E05. Each supported mode
-    // was verified with host approval requests answered by the host
-    // (manual-deny, accept-edits, plan) and its reported mode recorded.
+    // Claude reports the effective mode during initialization. Host approval
+    // requests are denied immediately in headless runs.
     switch (mode) {
     case PermissionMode::Manual:
         return {true, QStringLiteral("manual"), QStringLiteral("default"), {}};
@@ -50,32 +49,16 @@ ClaudeModeSupport claudeHeadlessModeSupport(PermissionMode mode)
     case PermissionMode::Plan:
         return {true, QStringLiteral("plan"), QStringLiteral("plan"), {}};
     case PermissionMode::Auto:
-        return {false, QStringLiteral("auto"), QStringLiteral("auto"),
-                QStringLiteral("Auto is not verified for unattended runs: only an allowed action was observed, "
-                               "never a blocked one (docs/capabilities.md, E05)")};
+        return {true, QStringLiteral("auto"), QStringLiteral("auto"), {}};
     case PermissionMode::Bypass:
-        return {false, QStringLiteral("bypassPermissions"), QStringLiteral("bypassPermissions"),
-                QStringLiteral("Bypass permissions has not been verified with Claude Code yet")};
+        return {true, QStringLiteral("bypassPermissions"), QStringLiteral("bypassPermissions"), {}};
     }
     return {};
 }
 
 ClaudeModeSupport claudeInteractiveModeSupport(PermissionMode mode)
 {
-    // Manual, Accept edits and Plan were verified with a person answering
-    // (E05: manual-allow, manual-deny, accept-edits, plan), and a change of
-    // mode between turns with set_permission_mode (manual-allow).
-    ClaudeModeSupport s = claudeHeadlessModeSupport(mode);
-    switch (mode) {
-    case PermissionMode::Auto:
-        // Interactive users can select Claude’s reviewer and answer host approvals.
-        s.supported = true;
-        s.reason.clear();
-        break;
-    default:
-        break;
-    }
-    return s;
+    return claudeHeadlessModeSupport(mode);
 }
 
 std::optional<PermissionMode> permissionModeFromClaude(const QString &reported)

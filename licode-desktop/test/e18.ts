@@ -20,12 +20,14 @@
 // (a project folder with the fake claude configured) and LICODE_APP_SERVER.
 // Prints one JSON line per check; exits 0 when all pass.
 
-import { app, BrowserWindow, clipboard, ClipboardItem, webContents } from 'electron';
+import { app, BrowserWindow, clipboard, ClipboardItem, ipcMain, webContents } from 'electron';
 import * as fs from 'node:fs';
+import { createHash } from 'node:crypto';
 import * as path from 'node:path';
 import { pathToFileURL } from 'node:url';
 
 import { Desktop, prepareApp } from '../src/main/desktop';
+import { cacheWhisperModel } from '../src/main/whispermodel';
 
 const appDir = process.env.E18_APP_DIR ?? '';
 const project = process.env.E18_PROJECT ?? '';
@@ -80,6 +82,10 @@ function alive(pid: number | undefined): boolean {
 }
 
 // Built before the app is ready, as src/main/index.ts does.
+app.commandLine.appendSwitch('use-fake-device-for-media-stream');
+// An optional real transcription check uses whisper.cpp's samples/jfk.wav.
+const realDictationAudio = process.env.E18_DICTATION_AUDIO;
+if (realDictationAudio) app.commandLine.appendSwitch('use-file-for-fake-audio-capture', realDictationAudio);
 const opened: string[] = [];
 const desktop = new Desktop({
   rendererDir: path.join(appDir, 'renderer'),
@@ -91,6 +97,19 @@ const desktop = new Desktop({
 });
 
 async function main(): Promise<void> {
+  // Test downloads without contacting the model host or requiring Whisper.
+  const modelDir = fs.mkdtempSync(path.join(process.env.E18_SCRATCH!, 'model-test-'));
+  const model = path.join(modelDir, 'ggml-base.bin');
+  const modelBytes = 'test model';
+  const modelHash = createHash('sha256').update(modelBytes).digest('hex');
+  const badDownload = await cacheWhisperModel(model, async () => new Response('corrupt'), modelHash).then(() => false, () => true);
+  check('dictation-model-rejects-corruption', badDownload && fs.readdirSync(modelDir).length === 0);
+  const downloaded = await cacheWhisperModel(model, async () => new Response(modelBytes), modelHash);
+  check('dictation-model-download', downloaded === model && fs.readFileSync(model, 'utf8') === modelBytes);
+  const cached = await cacheWhisperModel(model, async () => { throw new Error('Unexpected network request'); }, modelHash);
+  check('dictation-model-offline-cache', cached === model);
+  fs.rmSync(modelDir, { recursive: true, force: true });
+
   await desktop.start();
   const win = desktop.window!;
   const wc = win.webContents;
@@ -116,7 +135,7 @@ async function main(): Promise<void> {
     `[typeof require, typeof process, typeof module, typeof Buffer, typeof window.licode, Object.keys(window.licode).sort().join(',')]`,
   );
   check('renderer-has-no-node', globals[0] === 'undefined' && globals[1] === 'undefined' && globals[2] === 'undefined' && globals[3] === 'undefined', globals);
-  check('bridge-is-fixed-list', globals[4] === 'object' && globals[5] === 'chooseDirectory,clipboardFiles,copyText,decoration,initialDirectory,onNotification,openExternal,reconnect,request,windowControl,windowState', globals[5]);
+  check('bridge-is-fixed-list', globals[4] === 'object' && globals[5] === 'chooseDirectory,clipboardFiles,copyText,decoration,initialDirectory,onNotification,openExternal,prepareDictation,reconnect,request,transcribeAudio,windowControl,windowState', globals[5]);
   const frozen = await js<boolean>(`(() => { try { window.licode.request = () => 1; } catch {} return Object.isFrozen(window.licode); })()`);
   check('bridge-is-frozen', frozen);
 
@@ -172,9 +191,13 @@ async function main(): Promise<void> {
   const notif = await js<string>(`Notification.requestPermission()`);
   check('permissions-denied', notif === 'denied', notif);
   const media = await js<string>(
-    `navigator.mediaDevices ? navigator.mediaDevices.getUserMedia({audio: true}).then(() => 'granted', () => 'denied') : Promise.resolve('denied')`,
+    `navigator.mediaDevices ? navigator.mediaDevices.getUserMedia({audio: true}).then((stream) => { stream.getTracks().forEach((track) => track.stop()); return 'granted'; }, () => 'denied') : Promise.resolve('denied')`,
   );
-  check('media-denied', media === 'denied', media);
+  check('microphone-allowed', media === 'granted', media);
+  const camera = await js<string>(`navigator.mediaDevices.getUserMedia({video: true}).then((stream) => { stream.getTracks().forEach((track) => track.stop()); return 'granted'; }, () => 'denied')`);
+  check('camera-denied', camera === 'denied', camera);
+  const invalidAudio = await js<boolean>(`window.licode.transcribeAudio(new Uint8Array()).then(() => false, () => true)`);
+  check('invalid-dictation-rejected', invalidAudio);
 
   // --- the bridge: only listed methods and parameters
   const req = (method: string, params: unknown) =>
@@ -430,6 +453,32 @@ async function main(): Promise<void> {
              offset: box ? Math.round((box.top + box.height / 2 - (main.top + main.height / 2)) / main.height * 100) : 999 };
   })()`);
   check('empty-chat-centred', empty.empty && empty.composer && empty.transcript === 'none' && Math.abs(empty.offset) < 20, empty);
+  // Use Chromium's fake microphone; ordinary CI needs neither a model nor Whisper.
+  let capturedAudio = false;
+  let prepared = false;
+  if (!realDictationAudio) {
+    ipcMain.removeHandler('licode:prepareDictation');
+    ipcMain.handle('licode:prepareDictation', () => { prepared = true; });
+    ipcMain.removeHandler('licode:transcribeAudio');
+    ipcMain.handle('licode:transcribeAudio', (_event, audio: unknown) => {
+      capturedAudio = audio instanceof Uint8Array && audio.byteLength > 0;
+      return 'dictated words';
+    });
+  }
+  await js(`document.getElementById('composer-input').value = 'Existing draft';
+    document.getElementById('composer-input').setSelectionRange(14, 14);
+    document.querySelector('#composer .dictation').click()`);
+  const recording = await waitFor(() => js<boolean>(`document.querySelector('#composer .dictation')?.getAttribute('aria-pressed') === 'true'`), 5000);
+  check('dictation-recording', recording && (!!realDictationAudio || prepared));
+  if (recording) {
+    await sleep(realDictationAudio ? 12_000 : 350);
+    await js(`document.querySelector('#composer .dictation').click()`);
+    const expected = realDictationAudio
+      ? `document.getElementById('composer-input').value.startsWith('Existing draft') && /ask not/i.test(document.getElementById('composer-input').value)`
+      : `document.getElementById('composer-input').value === 'Existing draft dictated words'`;
+    const inserted = await waitFor(() => js<boolean>(expected), realDictationAudio ? 60_000 : 5000);
+    check('dictation-inserts-editable-text', inserted && (!!realDictationAudio || capturedAudio), realDictationAudio ? await js(`({ draft: document.getElementById('composer-input').value, status: document.querySelector('#composer .dictation-status').textContent })`) : undefined);
+  }
   const completion = await js<{ offered: boolean; completed: boolean; highlighted: boolean; closed: boolean }>(`(() => {
     const input = document.getElementById('composer-input');
     input.focus();
@@ -598,6 +647,23 @@ async function main(): Promise<void> {
   wc.send('licode:notification', { method: 'session/event', params: { session_id: sessionId, type: 'turn_started', text: 'Another turn' } });
   reportTurnError(failure);
   check('turn-error-can-repeat-next-turn', await waitFor(async () => (await errorNotices()).filter((message) => message === failure).length === 2, 5000));
+  // Activity follows the runtime's events and stops on completion.
+  const activityEvent = (type: string, data: Record<string, unknown> = {}) =>
+    wc.send('licode:notification', { method: 'session/event', params: { session_id: sessionId, type, ...data } });
+  const activityLabel = () => js<string | null>(`document.querySelector('.turn-activity .activity-label')?.textContent ?? null`);
+  activityEvent('turn_started', { text: 'Trace permission mode behavior' });
+  const thinking = await waitFor(async () => (await activityLabel()) === 'Thinking…', 5000);
+  activityEvent('tool_call', { tool: 'Bash', tool_use_id: 'activity-test', input: { command: 'git status', description: 'Tracing permission mode behavior' } });
+  const running = await waitFor(async () => (await activityLabel()) === 'Running command…' && await js<boolean>(
+    `document.querySelector('.tool.running .tool-summary')?.textContent === 'Tracing permission mode behavior'`), 5000);
+  activityEvent('tool_result', { tool_use_id: 'activity-test', content: 'Done' });
+  const resolved = await waitFor(async () => (await activityLabel()) === 'Thinking…' && await js<boolean>(`!document.querySelector('.tool.running')`), 5000);
+  activityEvent('text_delta', { text: 'Here is what I found.' });
+  const responding = await waitFor(async () => (await activityLabel()) === 'Responding…', 5000);
+  wc.send('licode:notification', { method: 'turn/finished', params: { session_id: sessionId, status: 'interrupted' } });
+  const activityStopped = await waitFor(async () => (await activityLabel()) === null, 5000);
+  check('turn-activity', thinking && running && resolved && responding && activityStopped, { thinking, running, resolved, responding, activityStopped });
+
   // A sent message shows its attachments by name; events carry no contents.
   wc.send('licode:notification', { method: 'session/event', params: { session_id: sessionId, type: 'turn_started', text: '',
     attachments: [{ type: 'image', name: 'shot.png', media_type: 'image/png', bytes: 1234 }, { type: 'text', name: 'notes.txt', bytes: 10 }] } });

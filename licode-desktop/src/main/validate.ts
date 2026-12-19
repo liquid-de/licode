@@ -8,7 +8,7 @@
 
 import { ATTACHMENT_LIMITS } from '../shared/protocol';
 
-type FieldType = 'string' | 'boolean' | 'integer' | 'string-or-null' | 'attachments';
+type FieldType = 'string' | 'boolean' | 'integer' | 'string-or-null' | 'attachments' | 'answers';
 
 interface Field {
   type: FieldType;
@@ -95,6 +95,7 @@ export const BRIDGE_METHODS: Record<string, Record<string, Field>> = {
     request_id: { type: 'string', required: true, max: 256 },
     decision: { type: 'string', required: true, values: ['allow', 'deny', 'allow_and_switch_mode'] },
     mode: { type: 'string', values: MODES },
+    answers: { type: 'answers' },
   },
   'diff/get': { session_id: SESSION_ID, view: { type: 'string', values: ['session', 'working_tree'] } },
   // The session panel. Files are named by the server's ids, never by path;
@@ -183,6 +184,13 @@ export function validateRequest(
         if (typeof value !== 'string') throw new BridgeRejection(`"${key}" must be a string`);
         if (field.max !== undefined && value.length > field.max) throw new BridgeRejection(`"${key}" is too long`);
         if (field.values && !field.values.includes(value)) throw new BridgeRejection(`"${key}" has an unknown value`);
+        break;
+      case 'answers':
+        if (!Array.isArray(value) || value.length > 100 || value.some((row) =>
+          !Array.isArray(row) || row.length > 100 || row.some((item) =>
+            !(typeof item === 'string' && item.length <= 32768) &&
+            !(typeof item === 'number' && Number.isSafeInteger(item) && item >= 0))))
+          throw new BridgeRejection('Invalid question answers');
         break;
       case 'attachments':
         out[key] = validateAttachments(value);

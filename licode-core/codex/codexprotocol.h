@@ -70,7 +70,8 @@ struct ParamUse {
 inline QList<ParamUse> parameterUses()
 {
     return {
-        {"InitializeParams", {QStringLiteral("clientInfo")}},
+        {"InitializeParams", {QStringLiteral("clientInfo"), QStringLiteral("capabilities")}},
+        {"ModelListParams", {QStringLiteral("cursor")}},
         {"ThreadStartParams", {QStringLiteral("cwd"), QStringLiteral("approvalPolicy"), QStringLiteral("approvalsReviewer"),
                                QStringLiteral("sandbox"), QStringLiteral("ephemeral"), QStringLiteral("model"),
                                QStringLiteral("config")}},
@@ -82,10 +83,26 @@ inline QList<ParamUse> parameterUses()
                                 QStringLiteral("model"), QStringLiteral("config")}},
         {"ThreadCompactStartParams", {QStringLiteral("threadId")}},
         {"TurnStartParams", {QStringLiteral("threadId"), QStringLiteral("input"), QStringLiteral("approvalPolicy"),
-                             QStringLiteral("sandboxPolicy"), QStringLiteral("model"), QStringLiteral("effort")}},
+                             QStringLiteral("sandboxPolicy"), QStringLiteral("approvalsReviewer"), QStringLiteral("model"), QStringLiteral("effort")}},
         {"TurnInterruptParams", {QStringLiteral("threadId"), QStringLiteral("turnId")}},
         {"SkillsExtraRootsSetParams", {QStringLiteral("extraRoots")}},
     };
+}
+
+// turn/start.collaborationMode (Plan mode) is experimental API: absent from
+// TurnStartParams in the stable schema. The types it carries are still
+// generated, so they are checked against the schema's "definitions".
+inline QList<ParamUse> experimentalTypeUses()
+{
+    return {
+        {"CollaborationMode", {QStringLiteral("mode"), QStringLiteral("settings")}},
+        {"Settings", {QStringLiteral("model"), QStringLiteral("reasoning_effort"), QStringLiteral("developer_instructions")}},
+    };
+}
+// ModeKind values Licode sends.
+inline QStringList collaborationModes()
+{
+    return {QStringLiteral("plan"), QStringLiteral("default")};
 }
 
 } // namespace licode::codex

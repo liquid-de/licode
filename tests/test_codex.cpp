@@ -141,9 +141,9 @@ private Q_SLOTS:
         QCOMPARE(manual.sandbox, QStringLiteral("readOnly"));
         QCOMPARE(codexModeSupport(PermissionMode::Manual, false).approvalPolicy, QStringLiteral("never"));
         for (PermissionMode m : {PermissionMode::AcceptEdits, PermissionMode::Auto, PermissionMode::Plan, PermissionMode::Bypass}) {
-            QVERIFY(!codexModeSupport(m, true).supported);
-            QVERIFY(!codexModeSupport(m, false).supported);
-            QVERIFY(!codexModeSupport(m, true).reason.isEmpty());
+            QVERIFY(codexModeSupport(m, true).supported);
+            QVERIFY(codexModeSupport(m, false).supported);
+            QVERIFY(codexModeSupport(m, true).reason.isEmpty());
         }
     }
 
@@ -304,6 +304,20 @@ private Q_SLOTS:
                     QVERIFY2(props.contains(field),
                              qPrintable(version + QLatin1Char(' ') + QLatin1StringView(use.type) + QLatin1Char('.') + field));
             }
+            // Experimental collaborationMode: its types exist in this version.
+            const QJsonObject defs = readJson(dir + QStringLiteral("/codex_app_server_protocol.v2.schemas.json"))
+                                         .value(QStringLiteral("definitions")).toObject();
+            for (const codex::ParamUse &use : codex::experimentalTypeUses()) {
+                const QJsonObject props = defs.value(QLatin1StringView(use.type)).toObject()
+                                              .value(QStringLiteral("properties")).toObject();
+                QVERIFY2(!props.isEmpty(), qPrintable(version + QLatin1Char(' ') + QLatin1StringView(use.type)));
+                for (const QString &field : use.fields)
+                    QVERIFY2(props.contains(field),
+                             qPrintable(version + QLatin1Char(' ') + QLatin1StringView(use.type) + QLatin1Char('.') + field));
+            }
+            const QJsonArray modeKinds = defs.value(QStringLiteral("ModeKind")).toObject().value(QStringLiteral("enum")).toArray();
+            for (const QString &mode : codex::collaborationModes())
+                QVERIFY2(modeKinds.contains(mode), qPrintable(version + QStringLiteral(" ModeKind ") + mode));
             // The sandbox values Licode sends exist in the schema.
             const QByteArray turnStart = QJsonDocument(readJson(dir + QStringLiteral("/v2/TurnStartParams.json"))).toJson();
             QVERIFY(turnStart.contains("\"readOnly\""));
@@ -360,6 +374,54 @@ private Q_SLOTS:
         QCOMPARE(outcomes.last().status, QStringLiteral("success"));
     }
 
+    void permissionModesAcrossTurns()
+    {
+        Sandbox sb;
+        CodexRunOptions options = fakeOptions(sb);
+        options.allowBypassPermissions = true;
+        CodexSession session(options);
+        int finished = 0;
+        connect(&session, &AgentSession::turnFinished, this, [&](const TurnOutcome &o) {
+            QCOMPARE(o.status, QStringLiteral("success"));
+            ++finished;
+        });
+        session.start();
+        QVERIFY(waitFor([&] { return session.state() == AgentSession::State::Idle; }));
+        struct ModeCheck {
+            PermissionMode mode;
+            const char *sandbox;
+            const char *policy;
+            const char *reviewer;
+            const char *collaboration;
+        };
+        const QList<ModeCheck> modes{
+            {PermissionMode::AcceptEdits, "workspaceWrite", "on-request", "user", ""},
+            {PermissionMode::Auto, "workspaceWrite", "on-request", "auto_review", ""},
+            {PermissionMode::Plan, "readOnly", "never", "user", "plan"},
+            {PermissionMode::Bypass, "dangerFullAccess", "never", "user", "default"},
+            {PermissionMode::Manual, "readOnly", "on-request", "user", ""},
+        };
+        for (const ModeCheck &check : modes) {
+            QString error;
+            QVERIFY2(session.requestMode(check.mode, &error), qPrintable(error));
+            QCOMPARE(session.mode(), check.mode);
+            QVERIFY(session.sendPrompt(QStringLiteral("hello")));
+            QVERIFY(!session.requestMode(PermissionMode::Manual, &error));
+            const int expected = finished + 1;
+            QVERIFY(waitFor([&] { return finished == expected; }));
+            QJsonObject turn;
+            for (const QJsonObject &request : sb.codexRequests()) {
+                if (request.value(QStringLiteral("method")) == QLatin1String("turn/start"))
+                    turn = request.value(QStringLiteral("params")).toObject();
+            }
+            QCOMPARE(turn.value(QStringLiteral("sandboxPolicy")).toObject().value(QStringLiteral("type")).toString(), QString::fromLatin1(check.sandbox));
+            QCOMPARE(turn.value(QStringLiteral("approvalPolicy")).toString(), QString::fromLatin1(check.policy));
+            QCOMPARE(turn.value(QStringLiteral("approvalsReviewer")).toString(), QString::fromLatin1(check.reviewer));
+            QCOMPARE(turn.value(QStringLiteral("collaborationMode")).toObject().value(QStringLiteral("mode")).toString(), QString::fromLatin1(check.collaboration));
+        }
+        session.stop();
+    }
+
     void syntheticTurnStreamsText()
     {
         Sandbox sb;
@@ -391,7 +453,7 @@ private Q_SLOTS:
         QVERIFY(!s.requestEffort(ReasoningEffort::High, &err)); // gpt-fake-mini: low only
         QVERIFY2(s.requestEffort(ReasoningEffort::Low, &err), qPrintable(err));
         QVERIFY(!s.requestModel(QStringLiteral("gpt-fake-hidden"), &err));
-        QVERIFY(!s.requestMode(PermissionMode::AcceptEdits, &err));
+        QVERIFY(s.requestMode(PermissionMode::AcceptEdits, &err));
         std::optional<UsageReport> usage;
         connect(&s, &AgentSession::usageReceived, this, [&](const UsageReport &r) { usage = r; });
         QVERIFY(s.requestUsage(&err));
@@ -413,7 +475,7 @@ private Q_SLOTS:
         QCOMPARE(secondTurn.value(QStringLiteral("effort")).toString(), QStringLiteral("low"));
         QCOMPARE(secondTurn.value(QStringLiteral("approvalPolicy")).toString(), QStringLiteral("on-request"));
         QCOMPARE(secondTurn.value(QStringLiteral("sandboxPolicy")).toObject().value(QStringLiteral("type")).toString(),
-                 QStringLiteral("readOnly"));
+                 QStringLiteral("workspaceWrite"));
         s.stop();
         QVERIFY(waitFor([&] { return s.state() == AgentSession::State::Ended; }));
     }
@@ -741,9 +803,8 @@ private Q_SLOTS:
         QTest::addColumn<QString>("kind");
         const QStringList base{QStringLiteral("-p"), QStringLiteral("x"), QStringLiteral("--runtime"), QStringLiteral("codex"),
                                QStringLiteral("--output-format"), QStringLiteral("json")};
-        for (const char *mode : {"accept-edits", "auto", "plan"})
-            QTest::newRow(mode) << (base + QStringList{QStringLiteral("--permission-mode"), QString::fromLatin1(mode)})
-                                << QString() << 6 << QStringLiteral("mode_unsupported");
+        QTest::newRow("bypass-without-opt-in") << (base + QStringList{QStringLiteral("--permission-mode"), QStringLiteral("bypass")})
+                                              << QString() << 3 << QStringLiteral("bypass_not_allowed");
         QTest::newRow("untested-version") << base << QStringLiteral("version") << 5 << QStringLiteral("unverified_version");
         QTest::newRow("repository-skills") << base << QStringLiteral("skills") << 7 << QStringLiteral("restricted_unavailable");
         QTest::newRow("unknown-resume") << (base + QStringList{QStringLiteral("--resume"), QStringLiteral("codex:nope")})
