@@ -19,7 +19,7 @@ add_library(licode-cli-lib STATIC
     terminal/screen.cpp terminal/screen.h
 )
 target_include_directories(licode-cli-lib PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
-target_link_libraries(licode-cli-lib PUBLIC licode-core)
+target_link_libraries(licode-cli-lib PUBLIC licode-core Qt6::Network)
 
 add_executable(licode main.cpp)
 target_link_libraries(licode PRIVATE licode-cli-lib)

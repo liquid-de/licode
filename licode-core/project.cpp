@@ -5,6 +5,11 @@
 
 #include <QDir>
 #include <QFileInfo>
+#include <QFile>
+
+#include <algorithm>
+#include <fcntl.h>
+#include <sys/stat.h>
 
 #include <pwd.h>
 #include <unistd.h>
@@ -153,6 +158,55 @@ QList<ProjectSource> inspectCodexSources(const ProjectLocation &project)
             break;
     }
     return out;
+}
+
+bool readProjectInstructions(const ProjectLocation &project, const QList<ProjectSource> &sources,
+                             QString *instructions, QString *error)
+{
+    constexpr qint64 maxBytes = 256 * 1024;
+    qint64 remaining = maxBytes;
+    QStringList sections;
+    const QDir launch(project.launchDir);
+    // Discovery lists the nearest directory first. Deliver ancestors first.
+    for (auto it = sources.crbegin(); it != sources.crend(); ++it) {
+        const ProjectSource &source = *it;
+        if (source.kind != QLatin1String("instructions") || source.executable)
+            continue;
+        const QString path = QDir::cleanPath(launch.absoluteFilePath(source.path));
+        if (QFileInfo(path).fileName() == QLatin1String("AGENTS.md")) {
+            const QString overridePath = launch.relativeFilePath(QFileInfo(path).dir().filePath(QStringLiteral("AGENTS.override.md")));
+            if (std::any_of(sources.cbegin(), sources.cend(), [&overridePath](const ProjectSource &candidate) {
+                    return candidate.path == overridePath && candidate.kind == QLatin1String("instructions");
+                }))
+                continue;
+        }
+        auto fail = [&]() {
+            *error = QStringLiteral("Cannot load project instruction %1 (missing, unsafe, or exceeds the 256 KiB instruction limit).").arg(source.path);
+            return false;
+        };
+        if (QFileInfo(path).canonicalFilePath() != path)
+            return fail();
+        const int fd = ::open(QFile::encodeName(path).constData(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
+        if (fd < 0)
+            return fail();
+        struct stat st {};
+        if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size > remaining) {
+            ::close(fd);
+            return fail();
+        }
+        QFile file;
+        if (!file.open(fd, QIODevice::ReadOnly, QFileDevice::AutoCloseHandle)) {
+            ::close(fd);
+            return fail();
+        }
+        const QByteArray bytes = file.read(remaining + 1);
+        if (file.error() != QFileDevice::NoError || bytes.size() > remaining || bytes.contains('\0'))
+            return fail();
+        remaining -= bytes.size();
+        sections << QStringLiteral("Project instructions (%1):\n%2").arg(source.path, QString::fromUtf8(bytes));
+    }
+    *instructions = sections.join(QStringLiteral("\n\n"));
+    return true;
 }
 
 QStringList codexRepositorySkillFolders(const QList<ProjectSource> &codexSources)

@@ -7,6 +7,7 @@
 #include "events.h"
 #include "permissionmode.h"
 
+#include <QJsonArray>
 #include <QJsonObject>
 #include <QList>
 #include <QObject>
@@ -129,6 +130,23 @@ struct UsageReport {
     qint64 sessionApiDurationMs = 0;
 };
 
+// A picture or text file sent with a prompt (app-server `turn/start`). The
+// app-server checks the type, encoding and size before it gets here.
+struct PromptAttachment {
+    enum class Kind { Image, Text };
+    Kind kind = Kind::Image;
+    QString name;      // shown to the person and the model, no control characters
+    QString mediaType; // images: image/png, image/jpeg, image/gif or image/webp
+    QString data;      // images: base64; text: the file's text
+    qint64 bytes = 0;  // decoded size
+};
+
+// What events record about an attachment: never its contents.
+QJsonObject attachmentSummary(const PromptAttachment &attachment);
+QJsonArray attachmentSummaries(const QList<PromptAttachment> &attachments);
+// A text attachment as the model reads it: the text inside a named tag.
+QString attachmentText(const PromptAttachment &attachment);
+
 // An interactive conversation with one runtime process: several turns,
 // approvals answered by a person, interruption, model, mode and effort
 // changes between turns. Both clients (terminal and app-server) drive
@@ -152,8 +170,9 @@ public:
 
     virtual Runtime runtime() const = 0;
     virtual void start() = 0;
-    // Idle only. Returns false (and does nothing) otherwise.
-    virtual bool sendPrompt(const QString &text) = 0;
+    // Idle only. Returns false (and does nothing) otherwise. The text may be
+    // empty when there are attachments.
+    virtual bool sendPrompt(const QString &text, const QList<PromptAttachment> &attachments = {}) = 0;
     // Idle only. Runs the runtime’s own compaction as an interruptible turn.
     virtual bool requestCompact(QString *error) = 0;
     // Answers an open approval. Answers for a closed request are dropped.
@@ -175,6 +194,7 @@ public:
     virtual QList<ReasoningEffort> supportedEfforts() const = 0;
     virtual QList<ModelInfo> models() const = 0;
     virtual bool modelsReported() const = 0;
+    virtual QJsonArray commands() const { return {}; }
     virtual QString runtimeVersion() const = 0;
     // The runtime's own ID for this conversation (Claude session_id, Codex thread id).
     virtual QString runtimeSessionId() const = 0;

@@ -8,7 +8,7 @@ export type Child = Node | string | number | null | undefined | false;
 
 export interface Attrs {
   class?: string;
-  title?: string;
+  tooltip?: string;
   role?: string;
   id?: string;
   type?: string;
@@ -33,6 +33,7 @@ export function h<K extends keyof HTMLElementTagNameMap>(
       if (v === undefined || v === null || v === false) continue;
       if (k === 'onclick') el.addEventListener('click', v as (e: Event) => void);
       else if (k === 'class') el.className = String(v);
+      else if (k === 'tooltip') el.dataset.tooltip = String(v);
       else if (k === 'disabled' || k === 'hidden') (el as any)[k] = Boolean(v);
       else if (k === 'value') (el as any).value = String(v);
       else el.setAttribute(k, v === true ? '' : String(v));

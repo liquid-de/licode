@@ -17,7 +17,7 @@ export type Copier = (text: string) => Promise<boolean>;
 // A Copy button that says "Copied" for a moment after it worked.
 export function copyButton(className: string, text: () => string, copy: Copier, withLabel = true): HTMLButtonElement {
   const label = withLabel ? h('span', null, 'Copy') : null;
-  const b = h('button', { class: className, type: 'button', title: 'Copy', 'aria-label': 'Copy' }, icon('copy'), label);
+  const b = h('button', { class: className, type: 'button', tooltip: 'Copy', 'aria-label': 'Copy' }, icon('copy'), label);
   let timer = 0;
   b.addEventListener('click', async () => {
     if (!(await copy(text()))) return;
@@ -60,7 +60,7 @@ function link(label: string, url: string, openLink: LinkOpener): Node {
   }
   if (!safe) return document.createTextNode(visibleText(`${label} (${url})`));
   // Not an <a href>: the renderer never navigates. The bridge opens it.
-  const a = h('span', { class: 'md-link', role: 'link', tabindex: 0, title: url }, visibleText(label));
+  const a = h('span', { class: 'md-link', role: 'link', tabindex: 0, tooltip: url }, visibleText(label));
   const open = () => openLink(url);
   a.addEventListener('click', open);
   a.addEventListener('keydown', (e) => {

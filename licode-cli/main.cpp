@@ -26,6 +26,9 @@ int main(int argc, char **argv)
     QCoreApplication::setApplicationName(QStringLiteral("licode"));
     QCoreApplication::setApplicationVersion(QStringLiteral(LICODE_VERSION));
 
+    if (app.arguments().value(1) == QLatin1String("session"))
+        return runSessionCommand(app.arguments().mid(2));
+
     const Request req = parseArguments(app.arguments().mid(1));
     if (!req.error.isEmpty()) {
         diagnostic(req.error);

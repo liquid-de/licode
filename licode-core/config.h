@@ -49,6 +49,11 @@ struct UserConfig {
 
 QString configDirectory();
 
+// Persistent instruction trust, scoped to a canonical launch folder across runtimes.
+bool isProjectAlwaysTrusted(const QString &projectDirectory, const QString &directory = configDirectory());
+bool setProjectAlwaysTrusted(const QString &projectDirectory, bool trusted, QString *error,
+                             const QString &directory = configDirectory());
+
 // Why Licode must not read its configuration from `directory` (by default
 // configDirectory()): it is relative or resolves inside the project.
 // Empty when it is safe. Check this, and the runtime environment's profile

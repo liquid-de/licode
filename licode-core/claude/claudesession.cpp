@@ -249,21 +249,43 @@ void ClaudeSession::record(EventType type, QJsonObject data)
     emit eventRecorded(m_record.append(type, std::move(data)));
 }
 
-bool ClaudeSession::sendPrompt(const QString &text)
+bool ClaudeSession::sendPrompt(const QString &text, const QList<PromptAttachment> &attachments)
 {
-    if (m_state != State::Idle || text.trimmed().isEmpty())
+    if (m_state != State::Idle || (text.trimmed().isEmpty() && attachments.isEmpty()))
         return false;
     m_state = State::Busy;
     ++m_turns;
+    m_acceptPromptSuggestion = false;
     m_turnDenials = 0;
     m_deltaSeen = false;
     m_interruptRequested = false;
-    m_compactionRequested = text == QLatin1String("/compact");
+    m_compactionRequested = attachments.isEmpty() && text == QLatin1String("/compact");
     m_compactionSeen = false;
-    record(EventType::TurnStarted, {{QStringLiteral("turn"), m_turns}, {QStringLiteral("text"), Redactor::redact(text)}});
+    QJsonObject started{{QStringLiteral("turn"), m_turns}, {QStringLiteral("text"), Redactor::redact(text)}};
+    if (!attachments.isEmpty())
+        started.insert(QStringLiteral("attachments"), attachmentSummaries(attachments));
+    record(EventType::TurnStarted, started);
+    // Without attachments the content stays a plain string, as before.
+    // With them it is a list of content blocks: attachments, then the text.
+    QJsonValue content = text;
+    if (!attachments.isEmpty()) {
+        QJsonArray blocks;
+        for (const PromptAttachment &a : attachments) {
+            if (a.kind == PromptAttachment::Kind::Image)
+                blocks.append(QJsonObject{{QStringLiteral("type"), QStringLiteral("image")},
+                                          {QStringLiteral("source"), QJsonObject{{QStringLiteral("type"), QStringLiteral("base64")},
+                                                                                 {QStringLiteral("media_type"), a.mediaType},
+                                                                                 {QStringLiteral("data"), a.data}}}});
+            else
+                blocks.append(QJsonObject{{QStringLiteral("type"), QStringLiteral("text")}, {QStringLiteral("text"), attachmentText(a)}});
+        }
+        if (!text.trimmed().isEmpty())
+            blocks.append(QJsonObject{{QStringLiteral("type"), QStringLiteral("text")}, {QStringLiteral("text"), text}});
+        content = blocks;
+    }
     send({{QStringLiteral("type"), QStringLiteral("user")},
           {QStringLiteral("message"), QJsonObject{{QStringLiteral("role"), QStringLiteral("user")},
-                                                  {QStringLiteral("content"), text}}}});
+                                                  {QStringLiteral("content"), content}}}});
     emit turnStarted();
     return true;
 }
@@ -370,6 +392,11 @@ void ClaudeSession::handleLine(const QByteArray &line)
                 record(EventType::TextDelta, {{QStringLiteral("text"), rest}});
             break;
         }
+        case EventType::PromptSuggestion:
+            if (m_state != State::Idle || !m_acceptPromptSuggestion)
+                continue;
+            m_acceptPromptSuggestion = false;
+            break;
         case EventType::Compaction:
             if (data.value(QStringLiteral("trigger")).toString() == QLatin1String("manual"))
                 m_compactionSeen = true;
@@ -456,6 +483,15 @@ void ClaudeSession::handleInitialize(const QJsonObject &resp)
     for (const QJsonValue &cap : r.value(QStringLiteral("capabilities")).toArray()) {
         if (cap.toString() == QLatin1String("get_usage_detached_v1"))
             m_usageDetachedSupported = true;
+    }
+    for (const QJsonValue &value : r.value(QStringLiteral("commands")).toArray()) {
+        const QJsonObject command = value.toObject();
+        const QString name = str(command, "name");
+        if (name.isEmpty())
+            continue;
+        m_commands.append(QJsonObject{{QStringLiteral("name"), Redactor::redact(name)},
+                                      {QStringLiteral("description"), Redactor::redact(str(command, "description"))},
+                                      {QStringLiteral("argument_hint"), Redactor::redact(str(command, "argumentHint"))}});
     }
     const QJsonValue models = r.value(QStringLiteral("models"));
     if (models.isArray()) {
@@ -837,6 +873,8 @@ void ClaudeSession::finishTurn(const QJsonObject &result)
     o.denials = qMax<int>(m_turnDenials, result.value(QStringLiteral("permission_denials")).toArray().size());
     closeApprovals(QStringLiteral("turn_ended"));
     m_state = State::Idle;
+    m_acceptPromptSuggestion = m_options.includePromptSuggestions && !m_compactionRequested && !m_interruptRequested
+        && o.status == QLatin1String("success");
     m_interruptRequested = false;
     emit turnFinished(o);
 

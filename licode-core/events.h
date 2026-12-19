@@ -18,6 +18,7 @@ enum class EventType {
     TurnStarted,       // Licode sent a user message (interactive sessions)
     Text,              // a complete assistant text block
     TextDelta,         // a partial text chunk (partial messages only)
+    PromptSuggestion,  // a proposed next user prompt
     ToolCall,          // the model asked to run a tool
     ToolResult,        // the tool's result came back
     ApprovalRequested, // the runtime asked the host to approve a tool call

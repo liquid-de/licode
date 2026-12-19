@@ -12,6 +12,7 @@ QString eventTypeName(EventType type)
     case EventType::TurnStarted: return QStringLiteral("turn_started");
     case EventType::Text: return QStringLiteral("text");
     case EventType::TextDelta: return QStringLiteral("text_delta");
+    case EventType::PromptSuggestion: return QStringLiteral("prompt_suggestion");
     case EventType::ToolCall: return QStringLiteral("tool_call");
     case EventType::ToolResult: return QStringLiteral("tool_result");
     case EventType::ApprovalRequested: return QStringLiteral("approval_requested");

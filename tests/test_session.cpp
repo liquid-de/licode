@@ -196,8 +196,6 @@ private Q_SLOTS:
         QCOMPARE(h.models.first(), QStringLiteral("claude-sonnet-5-5"));
         QCOMPARE(h.session->model(), QStringLiteral("claude-sonnet-5-5"));
 
-        QVERIFY(!h.session->requestMode(PermissionMode::Auto, &why));
-        QVERIFY(why.contains(QStringLiteral("Auto")));
         QVERIFY(!h.session->requestMode(PermissionMode::Bypass, &why));
         QVERIFY(!h.session->requestMode(PermissionMode::Manual, &why)); // already
         QVERIFY(h.session->requestMode(PermissionMode::AcceptEdits, &why));

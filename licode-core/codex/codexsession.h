@@ -82,7 +82,7 @@ public:
 
     Runtime runtime() const override { return Runtime::Codex; }
     void start() override;
-    bool sendPrompt(const QString &text) override;
+    bool sendPrompt(const QString &text, const QList<PromptAttachment> &attachments = {}) override;
     bool requestCompact(QString *error) override;
     void answer(const QString &requestId, ApprovalChoice choice, PermissionMode mode = PermissionMode::Manual) override;
     void interrupt() override;
@@ -124,7 +124,7 @@ private:
     void handleServerRequest(const QJsonObject &message);
     void handleItem(bool completed, const QJsonObject &item);
     void finishTurn(const QJsonObject &turn);
-    void beginTurn(const QString &text, bool compact);
+    void beginTurn(const QString &text, bool compact, const QList<PromptAttachment> &attachments = {});
     void startThread();
     void sendRequest(const QString &method, const QJsonObject &params, const QString &purpose);
     void reply(const QJsonValue &id, const QJsonObject &result);

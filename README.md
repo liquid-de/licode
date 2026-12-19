@@ -33,7 +33,7 @@ for `~/.codex` is under [Codex](#codex).
 
 ## Build
 
-Needs CMake, Extra CMake Modules, Ninja and Qt 6 Core (Qt 6 Test for the tests).
+Needs CMake, Extra CMake Modules, Ninja and Qt 6 Core and Network (Qt 6 Test for the tests).
 The desktop app also needs Node.js with npm and Arch's Electron (`electron`,
 or a versioned `electronNN` package; the newest one installed is used):
 
@@ -134,9 +134,13 @@ and under your KDE title bar buttons:
   runtime, launch, state, the Session and Working tree diffs and usage
   limits. It starts hidden. **Compact context** in the session actions or Controls runs the runtime’s own compaction between turns.
 
-The usage ring in the lower-left sidebar shows the remaining quota for the
-selected model. Hover for the limit summary, or click for reset times, credits
+The usage ring in the lower-left sidebar fills as the selected model uses its
+quota. It tracks the most-used limit and turns yellow at 75% and red at 90%.
+Hover for the limit summary, or click for reset times, credits
 and a link to **Settings → Usage**, where both runtimes' reported quotas appear.
+
+After a reply, the empty composer can show a suggested follow-up. Press **Tab**
+or **Right Arrow** to insert and edit it, then **Enter** to send.
 
 The welcome screen has the same composer: sending starts a private chat with
 that prompt. **Open project…** opens a folder; **New chat** starts a chat in an empty
@@ -315,7 +319,7 @@ Licode also offers them to Codex as an extra skill folder.
 | `manual` (default) | Licode asks you before anything that needs approval. | Read-only tools run; anything that needs approval is denied. |
 | `accept-edits` | File edits in the project run; Licode asks about the rest. | File edits in the project run; other approvals are denied. |
 | `plan` | Claude plans; you approve the plan. | Claude plans without changing files. A delivered plan counts as success (`plan_delivered: true`). |
-| `auto` | Unavailable (exit `6`): what happens when its reviewer blocks an action is not verified yet. | Refused (exit `6`): its headless guarantees are not verified yet. |
+| `auto` | Claude’s automatic permission reviewer. Selectable between turns. | Refused (exit `6`): its headless guarantees are not verified yet. |
 | `bypass` | Unavailable: exit `3` unless `allowBypassPermissions` is set; with it, exit `6` until verified. | Same as interactive. |
 
 Interactive mode changes (`/permissions`, `/plan`, an approval's `a`) take
@@ -464,7 +468,7 @@ From 0.1c:
 
 - Automatic compaction events from both runtimes appear in the transcript. Automatic triggering at the full context limit is covered by fixtures and has not been exercised live.
 - Newer patch releases of a verified runtime minor version run marked not verified. Older untested patches, different minor or major versions and unreadable versions are refused.
-- `auto` and `bypass` modes are refused, and project trust is unavailable.
+- Headless `auto` and `bypass` modes are refused, and project trust is unavailable.
 - Exit codes `3` (from a runtime result) and `8` (provider error) are not
   derived yet: there is no recorded evidence of how Claude reports them, so
   those cases exit `1`.

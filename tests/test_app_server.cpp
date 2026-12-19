@@ -333,7 +333,6 @@ private Q_SLOTS:
         QTest::newRow("bypass-without-opt-in") << "bypass" << "" << 3 << "bypass_not_allowed";
         QTest::newRow("missing-claude") << "manual" << "missing-claude" << 5 << "backend_unavailable";
         QTest::newRow("untested-version") << "manual" << "old-version" << 5 << "unverified_version";
-        QTest::newRow("auto-unavailable") << "auto" << "" << 6 << "mode_unsupported";
     }
 
     void launchChecksMatchHeadless()
@@ -415,15 +414,13 @@ private Q_SLOTS:
         QVERIFY(sources.size() >= 2);
         const QJsonObject trust = inspect.value(QStringLiteral("trust")).toObject();
         QVERIFY(trust.value(QStringLiteral("required")).toBool());
-        QVERIFY(!trust.value(QStringLiteral("trust_project_available")).toBool());
+        QVERIFY(trust.value(QStringLiteral("trust_project_available")).toBool());
 
         QJsonObject r = s.start();
         QCOMPARE(errorCode(r), -32001);
         QCOMPARE(errorData(r).value(QStringLiteral("kind")).toString(), QStringLiteral("trust_required"));
         QCOMPARE(errorData(r).value(QStringLiteral("exit_code")).toInt(), 7);
         QCOMPARE(errorData(r).value(QStringLiteral("sources")).toArray(), sources);
-        r = s.start({{QStringLiteral("trust"), QStringLiteral("trust_project")}});
-        QCOMPARE(errorData(r).value(QStringLiteral("kind")).toString(), QStringLiteral("trust_unavailable"));
         QVERIFY(s.runtimeArgv().isEmpty());
 
         r = s.start({{QStringLiteral("trust"), QStringLiteral("open_restricted")}});
@@ -436,6 +433,255 @@ private Q_SLOTS:
         QVERIFY(argv.contains(QStringLiteral("--no-session-persistence")));
         QCOMPARE(argv.value(argv.indexOf(QStringLiteral("--permission-prompts")) + 1), QStringLiteral("host"));
         QCOMPARE(argv.value(argv.indexOf(QStringLiteral("--permission-mode")) + 1), QStringLiteral("manual"));
+        const QString sid = r.value(QStringLiteral("result")).toObject().value(QStringLiteral("session")).toObject()
+                                .value(QStringLiteral("session_id")).toString();
+        auto latestPrompt = [&s]() {
+            QString prompt;
+            for (const QJsonObject &line : s.sb.fakeLog()) {
+                const auto message = QJsonDocument::fromJson(line.value(QStringLiteral("stdin")).toString().toUtf8()).object();
+                const auto request = message.value(QStringLiteral("request")).toObject();
+                if (request.value(QStringLiteral("subtype")) == QLatin1String("initialize"))
+                    prompt = request.value(QStringLiteral("appendSystemPrompt")).toString();
+            }
+            return prompt;
+        };
+        QVERIFY(!latestPrompt().contains(QStringLiteral("project instructions")));
+        s.notes.clear();
+        QJsonObject changed = s.result(QStringLiteral("session/setTrust"), {{QStringLiteral("session_id"), sid},
+                                                   {QStringLiteral("trust"), QStringLiteral("trust_project")}});
+        QVERIFY(changed.value(QStringLiteral("session")).toObject().value(QStringLiteral("trusted")).toBool());
+        QVERIFY(s.waitState("idle"));
+        QVERIFY(latestPrompt().contains(QStringLiteral("project instructions")));
+        QCOMPARE(s.runtimeArgv().value(argv.indexOf(QStringLiteral("--setting-sources")) + 1), QStringLiteral("user"));
+        s.notes.clear();
+        changed = s.result(QStringLiteral("session/setTrust"), {{QStringLiteral("session_id"), sid},
+                                                   {QStringLiteral("trust"), QStringLiteral("open_restricted")}});
+        QVERIFY(!changed.value(QStringLiteral("session")).toObject().value(QStringLiteral("trusted")).toBool());
+        QVERIFY(s.waitState("idle"));
+        QVERIFY(!latestPrompt().contains(QStringLiteral("project instructions")));
+        s.notes.clear();
+        r = s.start({{QStringLiteral("trust"), QStringLiteral("trust_project")}});
+        QVERIFY(r.value(QStringLiteral("result")).toObject().value(QStringLiteral("session")).toObject()
+                    .value(QStringLiteral("trusted")).toBool());
+        QVERIFY(s.waitState("idle"));
+        QVERIFY(latestPrompt().contains(QStringLiteral("project instructions")));
+
+    }
+
+    void persistentFolderTrust()
+    {
+        Server s(fixture(synthetic("synthetic-interactive.jsonl")));
+        s.writeFakeCodex({});
+        QFile instructions(s.sb.project + QStringLiteral("/AGENTS.md"));
+        QVERIFY(instructions.open(QIODevice::WriteOnly));
+        instructions.write("trusted across runtimes");
+        instructions.close();
+        QVERIFY(s.initialize());
+
+        const auto started = s.start({{QStringLiteral("trust"), QStringLiteral("trust_project")},
+                                      {QStringLiteral("always_trust"), true}});
+        QVERIFY2(started.contains(QStringLiteral("result")), QJsonDocument(started).toJson().constData());
+        QVERIFY(s.waitState("idle"));
+        s.p.closeWriteChannel();
+        QVERIFY(s.p.waitForFinished(5000));
+        s.p.start();
+        QVERIFY(s.p.waitForStarted(5000));
+        s.notes.clear();
+        QVERIFY(s.initialize());
+        const QJsonObject inspect = s.result(QStringLiteral("project/inspect"), {{QStringLiteral("directory"), s.sb.project},
+                                             {QStringLiteral("runtime"), QStringLiteral("codex")}});
+        QVERIFY(inspect.value(QStringLiteral("ok")).toBool());
+        QVERIFY(!inspect.value(QStringLiteral("trust")).toObject().value(QStringLiteral("required")).toBool());
+        s.notes.clear();
+        const auto codex = s.start({{QStringLiteral("runtime"), QStringLiteral("codex")}});
+        QVERIFY2(codex.contains(QStringLiteral("result")), QJsonDocument(codex).toJson().constData());
+        const auto session = codex.value(QStringLiteral("result")).toObject().value(QStringLiteral("session")).toObject();
+        QVERIFY(session.value(QStringLiteral("trusted")).toBool());
+        QVERIFY(s.waitState("idle"));
+        const auto restricted = s.result(QStringLiteral("session/setTrust"), {
+            {QStringLiteral("session_id"), session.value(QStringLiteral("session_id"))},
+            {QStringLiteral("trust"), QStringLiteral("open_restricted")}});
+        QVERIFY(!restricted.isEmpty());
+        const auto again = s.result(QStringLiteral("project/inspect"), {{QStringLiteral("directory"), s.sb.project},
+                                   {QStringLiteral("runtime"), QStringLiteral("codex")}});
+        QVERIFY(again.value(QStringLiteral("trust")).toObject().value(QStringLiteral("required")).toBool());
+    }
+
+    void trustedCodexInstructions()
+    {
+        Server s;
+        s.writeFakeCodex({});
+        QFile instructions(s.sb.project + QStringLiteral("/AGENTS.md"));
+        QVERIFY(instructions.open(QIODevice::WriteOnly));
+        instructions.write("default project instructions");
+        instructions.close();
+        QFile overrideInstructions(s.sb.project + QStringLiteral("/AGENTS.override.md"));
+        QVERIFY(overrideInstructions.open(QIODevice::WriteOnly));
+        overrideInstructions.write("override project instructions");
+        overrideInstructions.close();
+        QVERIFY(s.initialize());
+        const auto started = s.start({{QStringLiteral("runtime"), QStringLiteral("codex")},
+                                      {QStringLiteral("trust"), QStringLiteral("trust_project")}});
+        QVERIFY2(started.contains(QStringLiteral("result")), QJsonDocument(started).toJson().constData());
+        QVERIFY(s.waitState("idle"));
+        QJsonObject thread;
+        for (const QJsonObject &request : s.sb.codexRequests()) {
+            if (request.value(QStringLiteral("method")) == QLatin1String("thread/start"))
+                thread = request.value(QStringLiteral("params")).toObject();
+        }
+        const QString prompt = thread.value(QStringLiteral("developerInstructions")).toString();
+        QVERIFY(prompt.contains(QStringLiteral("override project instructions")));
+        QVERIFY(!prompt.contains(QStringLiteral("default project instructions")));
+        const QJsonObject config = thread.value(QStringLiteral("config")).toObject();
+        QCOMPARE(config.value(QStringLiteral("project_doc_max_bytes")).toInt(-1), 0);
+        QCOMPARE(config.value(QStringLiteral("projects")).toObject().value(s.sb.project).toObject()
+                     .value(QStringLiteral("trust_level")).toString(), QStringLiteral("untrusted"));
+    }
+
+    void agentSessions()
+    {
+        Server s(fixture(synthetic("synthetic-interactive.jsonl")));
+        QVERIFY(s.initialize());
+        QVERIFY(s.start().contains(QStringLiteral("result")));
+        QVERIFY(s.waitState("idle"));
+        QProcessEnvironment env = s.sb.env();
+        for (const QJsonObject &line : s.sb.fakeLog()) {
+            const QJsonObject runtimeEnv = line.value(QStringLiteral("env")).toObject();
+            for (const QString &key : {QStringLiteral("LICODE_SESSION_SOCKET"), QStringLiteral("LICODE_SESSION_CAPABILITY")}) {
+                if (runtimeEnv.contains(key))
+                    env.insert(key, runtimeEnv.value(key).toString());
+            }
+        }
+        QVERIFY(env.contains(QStringLiteral("LICODE_SESSION_CAPABILITY")));
+        auto command = [&](const QJsonObject &request) {
+            QProcess client;
+            client.setProcessEnvironment(env);
+            client.start(testutil::licode(), {QStringLiteral("session"), QString::fromUtf8(QJsonDocument(request).toJson(QJsonDocument::Compact))});
+            if (!client.waitForFinished(20000))
+                return QJsonObject();
+            return QJsonDocument::fromJson(client.readAllStandardOutput()).object();
+        };
+        const QJsonObject list{{QStringLiteral("action"), QStringLiteral("list")}};
+        QVERIFY(command(list).contains(QStringLiteral("error"))); // idle source
+        s.result(QStringLiteral("turn/start"), {{QStringLiteral("session_id"), QStringLiteral("s1")},
+                                                {QStringLiteral("text"), QStringLiteral("delegate")}});
+        QVERIFY(s.waitMethod("approval/requested"));
+        QCOMPARE(command(list).value(QStringLiteral("result")).toArray().size(), 1);
+        const QJsonObject worker = command({{QStringLiteral("action"), QStringLiteral("start")},
+                                            {QStringLiteral("scratch"), true},
+                                            {QStringLiteral("prompt"), QStringLiteral("worker task")}});
+        QVERIFY2(worker.contains(QStringLiteral("result")), QJsonDocument(worker).toJson().constData());
+        QCOMPARE(worker.value(QStringLiteral("result")).toObject().value(QStringLiteral("session_id")).toString(), QStringLiteral("s2"));
+        const auto nested = s.waitNote([](const QJsonObject &n) {
+            const QJsonObject snap = n.value(QStringLiteral("params")).toObject().value(QStringLiteral("session")).toObject();
+            return snap.value(QStringLiteral("session_id")) == QLatin1String("s2")
+                && snap.value(QStringLiteral("state")) == QLatin1String("busy");
+        });
+        QVERIFY(nested);
+        const auto snap = nested->value(QStringLiteral("params")).toObject().value(QStringLiteral("session")).toObject();
+        QCOMPARE(snap.value(QStringLiteral("parent_session_id")).toString(), QStringLiteral("s1"));
+        QCOMPARE(snap.value(QStringLiteral("creator_session_id")).toString(), QStringLiteral("s1"));
+        QCOMPARE(snap.value(QStringLiteral("mode")).toString(), QStringLiteral("manual"));
+        const auto status = command({{QStringLiteral("action"), QStringLiteral("status")}, {QStringLiteral("session_id"), QStringLiteral("s2")}});
+        QCOMPARE(status.value(QStringLiteral("result")).toObject().value(QStringLiteral("state")).toString(), QStringLiteral("busy"));
+        const auto approval = s.waitNote([](const QJsonObject &n) {
+            return n.value(QStringLiteral("method")) == QLatin1String("approval/requested")
+                && n.value(QStringLiteral("params")).toObject().value(QStringLiteral("session_id")) == QLatin1String("s2");
+        });
+        QVERIFY(approval);
+        const QProcessEnvironment parentEnv = env;
+        for (const QJsonObject &line : s.sb.fakeLog()) {
+            const auto runtimeEnv = line.value(QStringLiteral("env")).toObject();
+            if (runtimeEnv.contains(QStringLiteral("LICODE_SESSION_CAPABILITY")))
+                env.insert(QStringLiteral("LICODE_SESSION_CAPABILITY"), runtimeEnv.value(QStringLiteral("LICODE_SESSION_CAPABILITY")).toString());
+        }
+        QVERIFY(env.value(QStringLiteral("LICODE_SESSION_CAPABILITY")) != parentEnv.value(QStringLiteral("LICODE_SESSION_CAPABILITY")));
+        const QProcessEnvironment childEnv = env;
+        const QJsonObject registration{{QStringLiteral("action"), QStringLiteral("register")},
+                                       {QStringLiteral("label"), QStringLiteral("reviewer")}};
+        const QString childAgent = command(registration).value(QStringLiteral("result")).toObject().value(QStringLiteral("agent_id")).toString();
+        QVERIFY(!childAgent.isEmpty());
+        env = parentEnv;
+        const QString parentAgent = command(registration).value(QStringLiteral("result")).toObject().value(QStringLiteral("agent_id")).toString();
+        QVERIFY(!parentAgent.isEmpty());
+        const auto agentSend = command({{QStringLiteral("action"), QStringLiteral("send")},
+                                       {QStringLiteral("agent_id"), parentAgent},
+                                       {QStringLiteral("session_id"), QStringLiteral("s2")},
+                                       {QStringLiteral("recipient_agent_id"), childAgent},
+                                       {QStringLiteral("text"), QStringLiteral("agent to agent")}});
+        QVERIFY(agentSend.value(QStringLiteral("result")).toObject().value(QStringLiteral("queued")).toBool());
+        env = childEnv;
+        const auto agentMessage = command({{QStringLiteral("action"), QStringLiteral("receive")},
+                                           {QStringLiteral("agent_id"), childAgent}}).value(QStringLiteral("result")).toObject();
+        QCOMPARE(agentMessage.value(QStringLiteral("sender_agent_id")).toString(), parentAgent);
+        QCOMPARE(agentMessage.value(QStringLiteral("text")).toString(), QStringLiteral("agent to agent"));
+        const QJsonObject receive{{QStringLiteral("action"), QStringLiteral("receive")}};
+        const auto reply = command({{QStringLiteral("action"), QStringLiteral("send")},
+                                    {QStringLiteral("agent_id"), childAgent},
+                                    {QStringLiteral("session_id"), QStringLiteral("s1")},
+                                    {QStringLiteral("text"), QStringLiteral("child report")}});
+        QVERIFY(reply.value(QStringLiteral("result")).toObject().value(QStringLiteral("queued")).toBool());
+        env = parentEnv;
+        const auto message = command(receive).value(QStringLiteral("result")).toObject();
+        QCOMPARE(message.value(QStringLiteral("sender_session_id")).toString(), QStringLiteral("s2"));
+        QCOMPARE(message.value(QStringLiteral("sender_agent_id")).toString(), childAgent);
+        QCOMPARE(message.value(QStringLiteral("text")).toString(), QStringLiteral("child report"));
+        QVERIFY(command(receive).value(QStringLiteral("result")).isNull());
+        const auto queued = command({{QStringLiteral("action"), QStringLiteral("send")},
+                                     {QStringLiteral("session_id"), QStringLiteral("s2")},
+                                     {QStringLiteral("text"), QStringLiteral("queued follow-up")}});
+        QVERIFY(queued.value(QStringLiteral("result")).toObject().value(QStringLiteral("queued")).toBool());
+        const auto requestId = approval->value(QStringLiteral("params")).toObject().value(QStringLiteral("approval"))
+                                   .toObject().value(QStringLiteral("request_id"));
+        s.result(QStringLiteral("approval/answer"), {{QStringLiteral("session_id"), QStringLiteral("s2")},
+                                                     {QStringLiteral("request_id"), requestId},
+                                                     {QStringLiteral("decision"), QStringLiteral("deny")}});
+        QVERIFY(s.waitNote([](const QJsonObject &n) {
+            return n.value(QStringLiteral("method")) == QLatin1String("turn/finished")
+                && n.value(QStringLiteral("params")).toObject().value(QStringLiteral("session_id")) == QLatin1String("s2");
+        }));
+        QVERIFY(s.waitNote([](const QJsonObject &n) {
+            const auto snap = n.value(QStringLiteral("params")).toObject().value(QStringLiteral("session")).toObject();
+            return snap.value(QStringLiteral("session_id")) == QLatin1String("s2")
+                && snap.value(QStringLiteral("state")) == QLatin1String("idle")
+                && snap.value(QStringLiteral("turn_count")).toInt() == 2;
+        }));
+        bool delivered = false;
+        for (const auto &line : s.sb.fakeLog()) {
+            if (line.value(QStringLiteral("stdin")).toString().contains(QStringLiteral("Message from Licode session s1:"))
+                && line.value(QStringLiteral("stdin")).toString().contains(QStringLiteral("queued follow-up")))
+                delivered = true;
+        }
+        QVERIFY(delivered);
+        const auto completed = command({{QStringLiteral("action"), QStringLiteral("status")}, {QStringLiteral("session_id"), QStringLiteral("s2")}});
+        QVERIFY(!completed.value(QStringLiteral("result")).toObject().value(QStringLiteral("status")).toString().isEmpty());
+        const auto direct = command({{QStringLiteral("action"), QStringLiteral("send")},
+                                     {QStringLiteral("session_id"), QStringLiteral("s2")},
+                                     {QStringLiteral("recipient_agent_id"), childAgent},
+                                     {QStringLiteral("text"), QStringLiteral("background message")}});
+        QVERIFY(direct.value(QStringLiteral("result")).toObject().value(QStringLiteral("queued")).toBool());
+        env = childEnv;
+        const auto background = command({{QStringLiteral("action"), QStringLiteral("receive")},
+                                          {QStringLiteral("agent_id"), childAgent}}).value(QStringLiteral("result")).toObject();
+        QCOMPARE(background.value(QStringLiteral("sender_session_id")).toString(), QStringLiteral("s1"));
+        QCOMPARE(background.value(QStringLiteral("text")).toString(), QStringLiteral("background message"));
+        env = parentEnv;
+
+        const QString otherProject = s.sb.root.filePath(QStringLiteral("other-project"));
+        QVERIFY(QDir().mkpath(otherProject + QStringLiteral("/.git")));
+        const auto other = command({{QStringLiteral("action"), QStringLiteral("start")},
+                                    {QStringLiteral("runtime"), QStringLiteral("codex")},
+                                    {QStringLiteral("directory"), otherProject},
+                                    {QStringLiteral("parent_session_id"), QStringLiteral("s2")}});
+        QVERIFY2(other.contains(QStringLiteral("result")), QJsonDocument(other).toJson().constData());
+        QCOMPARE(other.value(QStringLiteral("result")).toObject().value(QStringLiteral("session_id")).toString(), QStringLiteral("s3"));
+        const auto sessions = command(list).value(QStringLiteral("result")).toArray();
+        QCOMPARE(sessions.size(), 3);
+        const QJsonObject third = sessions.at(2).toObject();
+        QCOMPARE(third.value(QStringLiteral("parent_session_id")).toString(), QStringLiteral("s2"));
+        QCOMPARE(third.value(QStringLiteral("runtime")).toString(), QStringLiteral("codex"));
+        QCOMPARE(third.value(QStringLiteral("directory")).toString(), otherProject);
+
     }
 
     void turnApprovalModelAndMode()
@@ -451,6 +697,10 @@ private Q_SLOTS:
         const QJsonObject snap = idle->value(QStringLiteral("params")).toObject().value(QStringLiteral("session")).toObject();
         QCOMPARE(snap.value(QStringLiteral("models")).toArray().size(), 3);
         QVERIFY(snap.value(QStringLiteral("models_reported")).toBool());
+        const QJsonArray commands = snap.value(QStringLiteral("commands")).toArray();
+        QCOMPARE(commands.size(), 1);
+        QCOMPARE(commands.first().toObject().value(QStringLiteral("name")).toString(), QStringLiteral("review"));
+        QCOMPARE(commands.first().toObject().value(QStringLiteral("argument_hint")).toString(), QStringLiteral("[path]"));
 
         const QJsonObject sidParam{{QStringLiteral("session_id"), sid}};
         auto with = [&sidParam](QJsonObject o) {
@@ -537,8 +787,6 @@ private Q_SLOTS:
 
         r = s.call(QStringLiteral("session/setMode"), with({{QStringLiteral("mode"), QStringLiteral("bypass")}}));
         QCOMPARE(errorData(r).value(QStringLiteral("exit_code")).toInt(), 3); // needs the opt-in
-        r = s.call(QStringLiteral("session/setMode"), with({{QStringLiteral("mode"), QStringLiteral("auto")}}));
-        QCOMPARE(errorData(r).value(QStringLiteral("exit_code")).toInt(), 6);
         s.result(QStringLiteral("session/setMode"), with({{QStringLiteral("mode"), QStringLiteral("accept-edits")}}));
         QVERIFY(s.waitNote([](const QJsonObject &n) {
             const QJsonObject e = n.value(QStringLiteral("params")).toObject();
@@ -546,6 +794,34 @@ private Q_SLOTS:
                 && e.value(QStringLiteral("mode")).toString() == QLatin1String("accept-edits");
         }));
         QVERIFY(!s.waitMethod("session/ended", 200));
+    }
+
+    void switchToAutoBetweenTurns()
+    {
+        Server s(fixture(synthetic("synthetic-auto-between-turns.jsonl")));
+        QVERIFY(s.initialize());
+        const QString sid = s.start().value(QStringLiteral("result")).toObject().value(QStringLiteral("session")).toObject()
+                                .value(QStringLiteral("session_id")).toString();
+        QVERIFY(s.waitState("idle"));
+        s.result(QStringLiteral("turn/start"), {{QStringLiteral("session_id"), sid}, {QStringLiteral("text"), QStringLiteral("go")}});
+        const auto requested = s.waitMethod("approval/requested");
+        QVERIFY(requested);
+        const QJsonObject modeParams{{QStringLiteral("session_id"), sid}, {QStringLiteral("mode"), QStringLiteral("auto")}};
+        QCOMPARE(errorData(s.call(QStringLiteral("session/setMode"), modeParams)).value(QStringLiteral("kind")).toString(),
+                 QStringLiteral("mode_change_refused"));
+        const QString requestId = requested->value(QStringLiteral("params")).toObject().value(QStringLiteral("approval")).toObject()
+                                      .value(QStringLiteral("request_id")).toString();
+        s.result(QStringLiteral("approval/answer"), {{QStringLiteral("session_id"), sid}, {QStringLiteral("request_id"), requestId},
+                                                     {QStringLiteral("decision"), QStringLiteral("allow")}});
+        const auto finished = s.waitMethod("turn/finished");
+        QVERIFY(finished);
+        QCOMPARE(finished->value(QStringLiteral("params")).toObject().value(QStringLiteral("status")).toString(), QStringLiteral("success"));
+        QCOMPARE(s.result(QStringLiteral("session/setMode"), modeParams).value(QStringLiteral("applies")).toString(), QStringLiteral("now"));
+        QVERIFY(s.waitNote([](const QJsonObject &n) {
+            const QJsonObject session = n.value(QStringLiteral("params")).toObject().value(QStringLiteral("session")).toObject();
+            return session.value(QStringLiteral("mode")).toString() == QLatin1String("auto")
+                && session.value(QStringLiteral("state")).toString() == QLatin1String("idle");
+        }));
     }
 
     void interruptCancelsOpenApproval()
@@ -773,7 +1049,7 @@ private Q_SLOTS:
             if (request.value(QStringLiteral("subtype")).toString() == QLatin1String("initialize"))
                 init = request;
         }
-        QCOMPARE(init.value(QStringLiteral("appendSystemPrompt")).toString(), claudeExpected);
+        QVERIFY(init.value(QStringLiteral("appendSystemPrompt")).toString().startsWith(claudeExpected + QStringLiteral("\n\nLicode sessions:")));
 
         s.notes.clear();
         QVERIFY(s.start({{QStringLiteral("runtime"), QStringLiteral("codex")}}).contains(QStringLiteral("result")));
@@ -783,7 +1059,7 @@ private Q_SLOTS:
             if (r.value(QStringLiteral("method")).toString() == QLatin1String("thread/start"))
                 thread = r.value(QStringLiteral("params")).toObject();
         }
-        QCOMPARE(thread.value(QStringLiteral("developerInstructions")).toString(), codexExpected);
+        QVERIFY(thread.value(QStringLiteral("developerInstructions")).toString().startsWith(codexExpected + QStringLiteral("\n\nLicode sessions:")));
         QVERIFY(!thread.contains(QStringLiteral("baseInstructions")));
     }
 
@@ -945,6 +1221,85 @@ private Q_SLOTS:
         ::close(keep);
     }
 
+    // Pasted pictures and text files: checked, sent to Claude as content
+    // blocks, and named (without contents) in turn_started.
+    void turnAttachments()
+    {
+        Server s(fixture(synthetic("synthetic-attachments.jsonl")));
+        QVERIFY(s.initialize());
+        const QString sid = s.start().value(QStringLiteral("result")).toObject().value(QStringLiteral("session")).toObject()
+                                .value(QStringLiteral("session_id")).toString();
+        QVERIFY(s.waitState("idle"));
+        auto turn = [&](const QJsonValue &text, const QJsonArray &attachments) {
+            QJsonObject p{{QStringLiteral("session_id"), sid}, {QStringLiteral("attachments"), attachments}};
+            if (!text.isUndefined())
+                p.insert(QStringLiteral("text"), text);
+            return s.call(QStringLiteral("turn/start"), p);
+        };
+        const QByteArray png = QByteArray("\x89PNG\r\n\x1a\n", 8) + QByteArray("synthetic picture");
+        const QString pngData = QString::fromLatin1(png.toBase64());
+        auto image = [](const QString &mediaType, const QString &data) {
+            return QJsonObject{{QStringLiteral("type"), QStringLiteral("image")}, {QStringLiteral("name"), QStringLiteral("shot.png")},
+                               {QStringLiteral("media_type"), mediaType}, {QStringLiteral("data"), data}};
+        };
+
+        // Refused: an unknown type, bytes of another type, bad base64, too
+        // many, a picture over 5 MiB of base64, and no text and no attachments.
+        QCOMPARE(errorCode(turn(QStringLiteral("x"), {QJsonObject{{QStringLiteral("type"), QStringLiteral("pdf")}}})), -32602);
+        QCOMPARE(errorCode(turn(QStringLiteral("x"), {image(QStringLiteral("image/jpeg"), pngData)})), -32602);
+        QCOMPARE(errorCode(turn(QStringLiteral("x"), {image(QStringLiteral("image/png"), QStringLiteral("not base64!"))})), -32602);
+        QJsonArray many;
+        for (int i = 0; i < 11; ++i)
+            many.append(image(QStringLiteral("image/png"), pngData));
+        QCOMPARE(errorCode(turn(QStringLiteral("x"), many)), -32602);
+        QCOMPARE(errorCode(turn(QStringLiteral("x"), {image(QStringLiteral("image/png"), QString(5 * 1024 * 1024 + 4, QLatin1Char('A')))})), -32602);
+        QCOMPARE(errorCode(turn(QStringLiteral(" "), {})), -32602);
+
+        // No text at all is fine with attachments.
+        const QJsonArray attachments{image(QStringLiteral("image/png"), pngData),
+                                     QJsonObject{{QStringLiteral("type"), QStringLiteral("text")},
+                                                 {QStringLiteral("name"), QStringLiteral("no\"tes<1>.txt")},
+                                                 {QStringLiteral("text"), QStringLiteral("line one\nline two")}}};
+        const QJsonObject started = turn(QJsonValue(QJsonValue::Undefined), attachments);
+        QCOMPARE(started.value(QStringLiteral("result")).toObject().value(QStringLiteral("turn")).toInt(), 1);
+        QVERIFY(s.waitMethod("turn/finished"));
+
+        // Claude got the picture and the file as content blocks, no empty text.
+        QJsonArray content;
+        for (const QJsonObject &l : s.sb.fakeLog()) {
+            const QJsonObject m = QJsonDocument::fromJson(l.value(QStringLiteral("stdin")).toString().toUtf8()).object();
+            if (m.value(QStringLiteral("type")).toString() == QLatin1String("user"))
+                content = m.value(QStringLiteral("message")).toObject().value(QStringLiteral("content")).toArray();
+        }
+        QCOMPARE(content.size(), 2);
+        const QJsonObject block = content.at(0).toObject();
+        QCOMPARE(block.value(QStringLiteral("type")).toString(), QStringLiteral("image"));
+        const QJsonObject source = block.value(QStringLiteral("source")).toObject();
+        QCOMPARE(source.value(QStringLiteral("type")).toString(), QStringLiteral("base64"));
+        QCOMPARE(source.value(QStringLiteral("media_type")).toString(), QStringLiteral("image/png"));
+        QCOMPARE(source.value(QStringLiteral("data")).toString(), pngData);
+        QCOMPARE(content.at(1).toObject().value(QStringLiteral("text")).toString(),
+                 QStringLiteral("<attached_file name=\"no_tes_1_.txt\">\nline one\nline two\n</attached_file>"));
+
+        // The event names them; their contents never reach the client.
+        bool seen = false;
+        for (const QJsonObject &e : s.events()) {
+            if (e.value(QStringLiteral("type")).toString() != QLatin1String("turn_started"))
+                continue;
+            seen = true;
+            const QJsonArray a = e.value(QStringLiteral("attachments")).toArray();
+            QCOMPARE(a.size(), 2);
+            QCOMPARE(a.at(0).toObject().value(QStringLiteral("type")).toString(), QStringLiteral("image"));
+            QCOMPARE(a.at(0).toObject().value(QStringLiteral("media_type")).toString(), QStringLiteral("image/png"));
+            QCOMPARE(a.at(0).toObject().value(QStringLiteral("bytes")).toInt(), int(png.size()));
+            QCOMPARE(a.at(1).toObject().value(QStringLiteral("name")).toString(), QStringLiteral("no_tes_1_.txt"));
+            QCOMPARE(a.at(1).toObject().value(QStringLiteral("bytes")).toInt(), 17);
+        }
+        QVERIFY(seen);
+        QVERIFY(!s.allOutput.contains(pngData.toLatin1()));
+        QVERIFY(!s.allOutput.contains("line two"));
+    }
+
     // ---- 0.2: Codex and imported sessions -----------------------------------
 
     void unverifiedCodexPatchAndCompact()
@@ -1048,6 +1403,38 @@ private Q_SLOTS:
                      .value(QStringLiteral("limits")).toArray().size(), 3);
         s.call(QStringLiteral("shutdown"));
         QVERIFY(s.waitExit(8000));
+    }
+
+    // Codex receives a pasted picture as an "image" input with a data URL.
+    void codexAttachments()
+    {
+        Server s;
+        s.writeFakeCodex({{QStringLiteral("FAKE_CODEX_FIXTURE"), codexRecorded("approval-accept.jsonl")}});
+        QVERIFY(s.initialize());
+        const QString sid = s.start({{QStringLiteral("runtime"), QStringLiteral("codex")}})
+                                .value(QStringLiteral("result")).toObject().value(QStringLiteral("session")).toObject()
+                                .value(QStringLiteral("session_id")).toString();
+        QVERIFY(s.waitState("idle"));
+        const QString gif = QString::fromLatin1(QByteArray("GIF89a synthetic").toBase64());
+        s.result(QStringLiteral("turn/start"),
+                 {{QStringLiteral("session_id"), sid},
+                  {QStringLiteral("text"), QStringLiteral("Write the file.")},
+                  {QStringLiteral("attachments"), QJsonArray{QJsonObject{{QStringLiteral("type"), QStringLiteral("image")},
+                                                                         {QStringLiteral("media_type"), QStringLiteral("image/gif")},
+                                                                         {QStringLiteral("data"), gif}}}}});
+        QJsonArray input;
+        QVERIFY(QTest::qWaitFor([&] {
+            s.pump();
+            for (const QJsonObject &r : s.sb.codexRequests()) {
+                if (r.value(QStringLiteral("method")).toString() == QLatin1String("turn/start"))
+                    input = r.value(QStringLiteral("params")).toObject().value(QStringLiteral("input")).toArray();
+            }
+            return !input.isEmpty();
+        }, 10000));
+        QCOMPARE(input.size(), 2);
+        QCOMPARE(input.at(0).toObject().value(QStringLiteral("type")).toString(), QStringLiteral("image"));
+        QCOMPARE(input.at(0).toObject().value(QStringLiteral("url")).toString(), QStringLiteral("data:image/gif;base64,") + gif);
+        QCOMPARE(input.at(1).toObject().value(QStringLiteral("text")).toString(), QStringLiteral("Write the file."));
     }
 
     void accountUsageWithoutSession()

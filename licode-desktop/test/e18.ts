@@ -19,6 +19,7 @@
 import { app, BrowserWindow, clipboard, webContents } from 'electron';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
+import { pathToFileURL } from 'node:url';
 
 import { Desktop, prepareApp } from '../src/main/desktop';
 
@@ -111,7 +112,7 @@ async function main(): Promise<void> {
     `[typeof require, typeof process, typeof module, typeof Buffer, typeof window.licode, Object.keys(window.licode).sort().join(',')]`,
   );
   check('renderer-has-no-node', globals[0] === 'undefined' && globals[1] === 'undefined' && globals[2] === 'undefined' && globals[3] === 'undefined', globals);
-  check('bridge-is-fixed-list', globals[4] === 'object' && globals[5] === 'chooseDirectory,copyText,decoration,initialDirectory,onNotification,openExternal,reconnect,request,windowControl,windowState', globals[5]);
+  check('bridge-is-fixed-list', globals[4] === 'object' && globals[5] === 'chooseDirectory,clipboardFiles,copyText,decoration,initialDirectory,onNotification,openExternal,reconnect,request,windowControl,windowState', globals[5]);
   const frozen = await js<boolean>(`(() => { try { window.licode.request = () => 1; } catch {} return Object.isFrozen(window.licode); })()`);
   check('bridge-is-frozen', frozen);
 
@@ -185,6 +186,13 @@ async function main(): Promise<void> {
     req('turn/start', { session_id: 's1', text: 5 }),
     req('approval/answer', { session_id: 's1', request_id: 'x', decision: 'always' }),
     req('config/write', { claude_path: { toString: 1 } }),
+    // Attachments: data only, never a path; known picture types; a limit.
+    req('turn/start', { session_id: 's1', text: 'x', attachments: [{ type: 'text', name: 'a', text: 'x', path: '/etc/passwd' }] }),
+    req('turn/start', { session_id: 's1', text: 'x', attachments: [{ type: 'file', path: '/etc/passwd' }] }),
+    req('turn/start', { session_id: 's1', text: 'x', attachments: [{ type: 'image', media_type: 'image/svg+xml', data: 'AAAA' }] }),
+    req('turn/start', { session_id: 's1', text: 'x', attachments: [{ type: 'image', media_type: 'image/png', data: 'not base64!' }] }),
+    req('turn/start', { session_id: 's1', text: 'x', attachments: Array.from({ length: 11 }, () => ({ type: 'text', text: 'x' })) }),
+    req('turn/start', { session_id: 's1', text: 'x', attachments: [{ type: 'text', text: 'x'.repeat(512 * 1024 + 1) }] }),
   ]);
   check('bridge-refuses-unlisted', refused.every((r) => r.ok === false && r.error?.code === -32602), refused.map((r) => r.error?.message));
   const cfg = await req('config/read', {});
@@ -200,6 +208,22 @@ async function main(): Promise<void> {
         pane.textContent.includes('96% left') && pane.textContent.includes('55% left') && pane.textContent.includes('0 credits');
     })()`), 10000);
     check('usage-settings-multi-bucket', usageLoaded);
+    check('usage-settings-row-spacing', await js<boolean>(`(() => {
+      const rows = [...document.querySelectorAll('#usage-settings .usage-limit-row')];
+      return rows.some((row) => row.firstElementChild?.textContent === 'Credits') && rows.every((row) => {
+        const [label, value] = row.children;
+        return label?.matches('span') && value?.matches('span') &&
+          value.getBoundingClientRect().left - label.getBoundingClientRect().right >= 9;
+      });
+    })()`));
+    check('modal-reset-tooltip', await js<boolean>(`(() => {
+      const row = document.querySelector('#usage-settings .usage-limit-row[data-tooltip]');
+      row.dispatchEvent(new PointerEvent('pointerover', { bubbles: true }));
+      const tooltip = document.getElementById('app-tooltip');
+      const shown = tooltip.matches(':popover-open') && tooltip.closest('dialog[open]') && tooltip.textContent === row.dataset.tooltip;
+      row.dispatchEvent(new PointerEvent('pointerout', { bubbles: true }));
+      return !!shown && !tooltip.matches(':popover-open');
+    })()`));
     const switched = await js<boolean>(`(() => {
       document.querySelector('[role="tab"][data-tab="system-prompts"]').click();
       const mode = document.getElementById('system-prompt-mode');
@@ -228,14 +252,59 @@ async function main(): Promise<void> {
     }, 5000);
     check('system-prompts-saved', saved);
   }
-  await js(`document.getElementById('usage-indicator').dispatchEvent(new MouseEvent('mouseenter'))`);
-  check('usage-ring-tooltip', await js<boolean>(`!document.getElementById('usage-tooltip').hidden`));
+  await js(`document.getElementById('usage-indicator').dispatchEvent(new PointerEvent('pointerover', { bubbles: true }))`);
+  check('usage-ring-tooltip', await js<boolean>(`document.getElementById('app-tooltip').matches(':popover-open')`));
   await js(`document.getElementById('usage-indicator').click()`);
-  check('usage-ring-popup', await js<boolean>(`!document.getElementById('usage-popup').hidden && document.getElementById('usage-tooltip').hidden`));
+  check('usage-ring-popup', await js<boolean>(`!document.getElementById('usage-popup').hidden && !document.getElementById('app-tooltip').matches(':popover-open')`));
   await js(`document.querySelector('.usage-manage').click()`);
   const manageOpened = await waitFor(async () => await js<boolean>(`document.querySelector('dialog.settings[open] [role="tab"][data-tab="usage"]')?.getAttribute('aria-selected') === 'true'`), 5000);
   check('usage-manage-opens-settings', manageOpened);
   await js(`document.querySelector('dialog.settings[open] .dialog-header button')?.click()`);
+  check('tooltip-window-bounds', await js<boolean>(`(() => {
+    const target = document.createElement('span');
+    target.dataset.tooltip = 'A longer tooltip that needs room to wrap inside the viewport.';
+    target.style.position = 'fixed';
+    document.body.appendChild(target);
+    const fits = (x, y, width, height) => {
+      Object.assign(target.style, { left: x + 'px', top: y + 'px', width: width + 'px', height: height + 'px' });
+      target.dispatchEvent(new PointerEvent('pointerover', { bubbles: true }));
+      const tooltip = document.getElementById('app-tooltip');
+      const r = tooltip.getBoundingClientRect();
+      const a = target.getBoundingClientRect();
+      const visible = tooltip.matches(':popover-open');
+      target.dispatchEvent(new PointerEvent('pointerout', { bubbles: true }));
+      return visible && r.left >= 0 && r.top >= 0 && r.right <= innerWidth && r.bottom <= innerHeight &&
+        (r.right <= a.left || r.left >= a.right || r.bottom <= a.top || r.top >= a.bottom);
+    };
+    const ok = fits(0, 0, 24, 24) && fits(innerWidth - 24, 0, 24, 24) &&
+      fits(0, innerHeight - 24, 24, 24) && fits(innerWidth - 24, innerHeight - 24, 24, 24) &&
+      fits(0, 0, 24, innerHeight);
+    target.remove();
+    return ok;
+  })()`));
+  check('tooltip-dismissed-on-click', await js<boolean>(`(() => {
+    const target = document.createElement('button');
+    target.dataset.tooltip = 'Click me';
+    document.body.appendChild(target);
+    const hover = () => target.dispatchEvent(new PointerEvent('pointerover', { bubbles: true }));
+    const leave = () => target.dispatchEvent(new PointerEvent('pointerout', { bubbles: true }));
+    const shown = () => document.getElementById('app-tooltip')?.matches(':popover-open');
+    hover();
+    const initiallyVisible = shown();
+    target.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true }));
+    target.focus();
+    const hiddenOnPress = !shown();
+    target.click();
+    const hiddenOnClick = !shown();
+    leave();
+    hover();
+    const visibleAgain = shown();
+    target.click();
+    const hiddenOnSyntheticClick = !shown();
+    leave();
+    target.remove();
+    return !!initiallyVisible && hiddenOnPress && hiddenOnClick && !!visibleAgain && hiddenOnSyntheticClick;
+  })()`));
 
   // --- title bar: no system frame; the KDE decoration's buttons, from its
   // Aurorae theme, in kwinrc's order (XM left, IA right; M is not offered).
@@ -348,7 +417,7 @@ async function main(): Promise<void> {
   check('runtime-running', runtimeUp && alive(serverPid), { server: serverPid, runtime: processesIn(project) });
   // The layout: an empty chat puts the composer in the middle of the
   // conversation area, and the Controls panel starts hidden.
-  await waitFor(async () => js<boolean>(`document.querySelector('.composer-status')?.textContent.includes('Ready') ?? false`), 10000);
+  await waitFor(async () => js<boolean>(`!!document.querySelector('#composer button.send:not(:disabled)')`), 10000);
   const empty = await js<{ empty: boolean; transcript: string; offset: number; composer: boolean }>(`(() => {
     const main = document.getElementById('main').getBoundingClientRect();
     const box = document.querySelector('#composer .composer-box')?.getBoundingClientRect();
@@ -357,6 +426,40 @@ async function main(): Promise<void> {
              offset: box ? Math.round((box.top + box.height / 2 - (main.top + main.height / 2)) / main.height * 100) : 999 };
   })()`);
   check('empty-chat-centred', empty.empty && empty.composer && empty.transcript === 'none' && Math.abs(empty.offset) < 20, empty);
+  const completion = await js<{ offered: boolean; completed: boolean; highlighted: boolean; closed: boolean }>(`(() => {
+    const input = document.getElementById('composer-input');
+    input.focus();
+    input.value = '/pla';
+    input.dispatchEvent(new Event('input'));
+    const menu = document.getElementById('composer-input-commands');
+    const offered = !menu.hidden && menu.querySelector('[aria-selected="true"]')?.textContent.startsWith('/plan');
+    input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Tab', bubbles: true, cancelable: true }));
+    const highlighted = document.querySelector('.command-accent')?.textContent === '/plan' && input.classList.contains('has-command');
+    const result = { offered, completed: input.value === '/plan ', highlighted, closed: menu.hidden };
+    input.value = '';
+    input.dispatchEvent(new Event('input'));
+    return result;
+  })()`);
+  check('prompt-command-completion', completion.offered && completion.completed && completion.highlighted && completion.closed, completion);
+
+  const launchBeforeSend = await js<boolean>(`(() => {
+    const launch = document.querySelector('#composer .launch-mode');
+    if (!launch || document.querySelector('.composer-status')) return false;
+    launch.click();
+    return launch.nextElementSibling?.matches('.composer-right:has(button.send)') ?? false;
+  })()`);
+  const launchMenu = await waitFor(async () => js<boolean>(`(() => {
+    const menu = document.getElementById('menu');
+    const trust = [...menu.querySelectorAll('button:not(:disabled)')].find((b) => b.textContent.includes('Trust project'));
+    if (menu.hidden || !menu.querySelector('[aria-checked="true"]') || !trust) return false;
+    trust.click();
+    return true;
+  })()`), 5000);
+  await js(`document.querySelector('#dialog button.primary')?.click()`);
+  const trusted = await waitFor(async () => js<boolean>(`document.querySelector('.launch-mode')?.textContent === 'Trusted' && !!document.querySelector('#composer button.send:not(:disabled)')`), 10000);
+  await js(`document.querySelector('.launch-mode').click(); [...document.querySelectorAll('#menu button')].find(b => b.textContent === 'Restricted')?.click(); document.querySelector('#dialog button.primary')?.click()`);
+  const restricted = await waitFor(async () => js<boolean>(`document.querySelector('.launch-mode')?.textContent === 'Restricted' && !!document.querySelector('#composer button.send:not(:disabled)')`), 10000);
+  check('composer-launch-mode', launchBeforeSend && launchMenu && trusted && restricted);
   const panel = async () => js<{ shown: boolean; visibility: string; pressed: string | null }>(`({ shown: document.body.classList.contains('show-details'),
     visibility: getComputedStyle(document.getElementById('details')).visibility, pressed: document.getElementById('toggle-details').getAttribute('aria-pressed') })`);
   const panelBefore = await panel();
@@ -365,22 +468,55 @@ async function main(): Promise<void> {
   await js(`document.getElementById('toggle-details').click()`);
   check('controls-hidden-by-default', !panelBefore.shown && panelBefore.visibility === 'hidden' && panelBefore.pressed === 'false' &&
     panelOpen.shown && panelOpen.visibility === 'visible' && panelOpen.pressed === 'true', { panelBefore, panelOpen });
-  // The model picker in the title bar: a menu of the models Claude Code
+  // The model picker in the composer: a menu of the models Claude Code
   // offers, the one in use checked; model icons are images, never markup.
+  check('titlebar-session-name', await js<boolean>(`document.querySelector('.titlebar-session-name')?.textContent === document.querySelector('.session-item.active .session-name')?.textContent && !document.querySelector('.titlebar-title button')`));
   const picker = await js<{ open: boolean; heading: string; items: number; checked: number; icon: string; svgs: number }>(`(() => {
-    document.querySelector('#titlebar .model-button').click();
+    const button = document.querySelector('#composer .composer-model');
+    button.dispatchEvent(new PointerEvent('pointerover', { bubbles: true }));
+    button.click();
     const menu = document.getElementById('menu');
     return { open: !menu.hidden, heading: menu.querySelector('.menu-heading')?.textContent ?? '',
              items: menu.querySelectorAll('[role="menuitemcheckbox"]').length, checked: menu.querySelectorAll('[aria-checked="true"]').length,
-             icon: (document.querySelector('#titlebar .model-button img.model-icon')?.getAttribute('src') ?? '').slice(0, 18),
+             icon: (document.querySelector('#composer .composer-model img.model-icon')?.getAttribute('src') ?? '').slice(0, 18),
              svgs: document.querySelectorAll('svg:not(.icon)').length };
   })()`);
+  check('tooltip-dismissed-on-menu-open', await js<boolean>(`!document.getElementById('app-tooltip').matches(':popover-open')`));
   await js(`document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }))`);
   check('model-picker-menu', picker.open && picker.heading === 'Model' && picker.items >= 2 && picker.checked >= 1 &&
     picker.icon === 'data:image/svg+xml' && picker.svgs === 0, picker);
+  // A click outside a popup closes it, also on the title bar's drag region
+  // (which swallows clicks unless a popup is open) and on a dialog's backdrop.
+  const click = async (x: number, y: number) => {
+    wc.sendInputEvent({ type: 'mouseDown', x, y, button: 'left', clickCount: 1 });
+    wc.sendInputEvent({ type: 'mouseUp', x, y, button: 'left', clickCount: 1 });
+    await sleep(100);
+  };
+  const regionOf = () => js<string>(`getComputedStyle(document.getElementById('titlebar')).getPropertyValue('-webkit-app-region')`);
+  const dragIdle = await regionOf();
+  await js(`document.querySelector('#composer .composer-model').click()`);
+  const dragWithMenu = await regionOf();
+  const spot = await js<{ x: number; y: number }>(`(() => { const r = document.querySelector('#titlebar .titlebar-tools.end').getBoundingClientRect(); return { x: Math.round(r.left - 40), y: Math.round(r.top + r.height / 2) }; })()`);
+  await click(spot.x, spot.y);
+  const menuClosed = await js<boolean>(`document.getElementById('menu').hidden`);
+  await js(`document.getElementById('search-sessions').click()`);
+  const dialogOpened = await waitFor(() => js<boolean>(`document.getElementById('dialog').open`), 3000);
+  await click(3, 200);
+  const dialogClosed = await waitFor(() => js<boolean>(`!document.getElementById('dialog').open`), 2000);
+  check('popups-close-on-outside-click', dragIdle === 'drag' && dragWithMenu === 'no-drag' && menuClosed && dialogOpened && dialogClosed,
+    { dragIdle, dragWithMenu, spot, menuClosed, dialogOpened, dialogClosed });
   // Compact through the actual session menu; the boundary reaches the transcript.
   const compactClicked = await js<boolean>(`(() => {
-    document.querySelector('#titlebar .caption-menu button[aria-label="Session actions"]').click();
+    const row = document.querySelector('.session-item.active');
+    const menu = document.getElementById('menu');
+    row.querySelector('.session-menu').click();
+    if (menu.hidden) return false;
+    document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }));
+    if (!menu.hidden) return false;
+    const rect = row.getBoundingClientRect();
+    const event = new MouseEvent('contextmenu', { bubbles: true, cancelable: true, clientX: rect.left + 10, clientY: rect.top + 10 });
+    row.dispatchEvent(event);
+    if (menu.hidden || !event.defaultPrevented) return false;
     const action = [...document.querySelectorAll('#menu button')].find((b) => b.textContent.includes('Compact context'));
     if (!action || action.disabled) return false;
     action.click();
@@ -389,11 +525,100 @@ async function main(): Promise<void> {
   const compactVisible = await waitFor(async () =>
     js<boolean>(`document.querySelector('.transcript')?.textContent.includes('Context compacted (manual)') ?? false`), 10000);
   check('compact-context', compactClicked && compactVisible);
+
+  // Pasted and dropped files become removable chips in the composer; a
+  // binary file that is neither text nor a picture is refused.
+  const PIXEL = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==';
+  await js(`(() => {
+    const input = document.getElementById('composer-input');
+    input.focus();
+    const paste = new DataTransfer();
+    paste.items.add(new File([Uint8Array.from(atob('${PIXEL}'), (c) => c.charCodeAt(0))], 'pixel.png', { type: 'image/png' }));
+    input.dispatchEvent(new ClipboardEvent('paste', { clipboardData: paste, bubbles: true, cancelable: true }));
+    const box = document.querySelector('#composer .composer-box');
+    const drop = new DataTransfer();
+    drop.items.add(new File(['line one\\n'], 'notes.txt', { type: 'text/plain' }));
+    drop.items.add(new File([new Uint8Array([0, 1, 2, 255])], 'blob.bin'));
+    box.dispatchEvent(new DragEvent('dragover', { dataTransfer: drop, bubbles: true, cancelable: true }));
+    box.dispatchEvent(new DragEvent('drop', { dataTransfer: drop, bubbles: true, cancelable: true }));
+  })()`);
+  const chips = () => js<{ names: string[]; thumb: string; hidden: boolean }>(`(() => {
+    const tray = document.getElementById('composer-attachments');
+    return { names: Array.from(tray.querySelectorAll('.attachment-name'), (n) => n.textContent), hidden: tray.hidden,
+             thumb: (tray.querySelector('img.attachment-thumb')?.getAttribute('src') ?? '').slice(0, 22) };
+  })()`);
+  const attachedOk = await waitFor(async () => (await chips()).names.length === 2, 5000);
+  const attached = await chips();
+  const refusedBinary = await waitFor(async () =>
+    js<boolean>(`Array.from(document.querySelectorAll('.transcript .notice.error'), (el) => el.textContent).some((m) => m.includes('blob.bin'))`), 5000);
+  await js(`(() => { for (let i = 0; i < 10; i++) document.querySelector('#composer-attachments .attachment-remove')?.click(); })()`);
+  const removed = await chips();
+  check('composer-attachments', attachedOk && [...attached.names].sort().join() === 'notes.txt,pixel.png' && attached.thumb === 'data:image/png;base64,' &&
+    !attached.hidden && refusedBinary && removed.names.length === 0 && removed.hidden, { attached, refusedBinary, removed });
+
+  // The runtime can report the same error in an event and the turn outcome.
+  const activeSessions = await req('session/list', {});
+  const sessionId = activeSessions.result.sessions.find((s: any) => s.project.launch_dir === real).session_id;
+  const followupTurn = await req('turn/start', { session_id: sessionId, text: 'Edit hello.txt' });
+  const denied = followupTurn.ok && await waitFor(() => js<boolean>(`(() => {
+    const deny = document.querySelector('#approval-area button[data-key]:not(.primary)');
+    if (!deny) return false;
+    deny.click();
+    return true;
+  })()`), 5000);
+  const offeredFollowup = denied && await waitFor(() => js<boolean>(`(() => {
+    const input = document.getElementById('composer-input');
+    return input.value === '' && input.placeholder.startsWith('Show me what changed.');
+  })()`), 5000);
+  const insertedFollowup = offeredFollowup && await js<boolean>(`(() => {
+    const input = document.getElementById('composer-input');
+    const before = document.querySelectorAll('.transcript .msg.user').length;
+    input.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true, cancelable: true }));
+    const inserted = input.value === 'Show me what changed.' && input.selectionStart === input.value.length;
+    return inserted && document.querySelectorAll('.transcript .msg.user').length === before;
+  })()`);
+  check('prompt-suggestion-inserts-draft', offeredFollowup && insertedFollowup);
+  const reportTurnError = (message: string) => {
+    wc.send('licode:notification', { method: 'session/event', params: { session_id: sessionId, type: 'error', message } });
+    wc.send('licode:notification', { method: 'turn/finished', params: { session_id: sessionId, status: 'error', error_message: message } });
+  };
+  const cancellation = 'folder was not chosen by the person';
+  const failure = 'Test runtime failure';
+  reportTurnError(cancellation);
+  reportTurnError(failure);
+  const errorNotices = () => js<string[]>(`Array.from(document.querySelectorAll('.transcript .notice.error'), el => el.textContent)`);
+  const failureVisible = await waitFor(async () => (await errorNotices()).includes(failure), 5000);
+  const notices = await errorNotices();
+  check('folder-cancellation-silent', failureVisible && !notices.includes(cancellation), notices);
+  check('turn-error-displayed-once', notices.filter((message) => message === failure).length === 1, notices);
+  wc.send('licode:notification', { method: 'session/event', params: { session_id: sessionId, type: 'turn_started', text: 'Another turn' } });
+  reportTurnError(failure);
+  check('turn-error-can-repeat-next-turn', await waitFor(async () => (await errorNotices()).filter((message) => message === failure).length === 2, 5000));
+  // A sent message shows its attachments by name; events carry no contents.
+  wc.send('licode:notification', { method: 'session/event', params: { session_id: sessionId, type: 'turn_started', text: '',
+    attachments: [{ type: 'image', name: 'shot.png', media_type: 'image/png', bytes: 1234 }, { type: 'text', name: 'notes.txt', bytes: 10 }] } });
+  check('sent-attachments-shown', await waitFor(async () => js<boolean>(`(() => {
+    const msgs = document.querySelectorAll('.transcript .msg.user');
+    const last = msgs[msgs.length - 1];
+    const names = Array.from(last?.querySelectorAll('.attachment-name') ?? [], (n) => n.textContent).join();
+    return names === 'shot.png,notes.txt' && !last.querySelector('.msg-body') && !last.querySelector('img');
+  })()`), 5000));
+
   // Copy goes through the bridge, with a size limit.
   const tooLong = await js<boolean>(`window.licode.copyText('x'.repeat(1024 * 1024 + 1))`);
   const copied = await js<boolean>(`window.licode.copyText('licode-e18-copy')`);
   const clip = await clipboard.readText();
   check('copy-to-clipboard', copied && !tooLong && clip === 'licode-e18-copy', { copied, tooLong, clip: clip.slice(0, 40) });
+  // Files copied in a file manager: the main process reads the clipboard's
+  // file URLs (regular files only), and only while the window has focus.
+  const copiedFile = path.join(process.env.E18_SCRATCH ?? '/tmp', 'e18 paste.txt');
+  fs.writeFileSync(copiedFile, 'pasted file');
+  clipboard.writeBuffer('text/uri-list', Buffer.from(`file:///etc\r\n${pathToFileURL(copiedFile).href}\r\n`));
+  win.focus();
+  await sleep(200);
+  const focused = win.isFocused();
+  const pasted = await js<{ name: string; size: number }[]>(`window.licode.clipboardFiles().then((f) => f.map((x) => ({ name: x.name, size: x.data.length })))`);
+  check('clipboard-files', focused ? pasted.length === 1 && pasted[0]!.name === 'e18 paste.txt' && pasted[0]!.size === 11 : pasted.length === 0, { focused, pasted });
   const t0 = Date.now();
   await desktop.stopServer();
   const stopped = await waitFor(() => !alive(serverPid) && processesIn(project).length === 0, 8000);

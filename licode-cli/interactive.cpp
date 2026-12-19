@@ -1318,8 +1318,14 @@ private:
             out = s("pattern") + (in.contains(QStringLiteral("path")) ? QStringLiteral(" in ") + rel(s("path")) : QString());
         else if (in.contains(QStringLiteral("url")))
             out = s("url");
-        else if (in.contains(QStringLiteral("query")))
+        else if (in.contains(QStringLiteral("query")) && (tool != QLatin1String("web_search") || !s("query").isEmpty()))
             out = s("query");
+        else if (tool == QLatin1String("web_search") && in.value(QStringLiteral("queries")).isArray()) {
+            QStringList queries;
+            for (const QJsonValue &query : in.value(QStringLiteral("queries")).toArray())
+                queries << query.toString();
+            out = queries.join(QStringLiteral(", "));
+        }
         else if (in.contains(QStringLiteral("description")))
             out = s("description");
         return elide(sanitizeForTerminal(out), qMax(20, m_screen.contentWidth() - displayWidth(tool) - 3));
@@ -1378,6 +1384,11 @@ private:
     void printToolResult(const QJsonObject &d)
     {
         flushPartial();
+        if (d.value(QStringLiteral("input")).isObject()) {
+            const QString summary = toolSummary(d.value(QStringLiteral("tool")).toString(), d.value(QStringLiteral("input")).toObject());
+            if (!summary.isEmpty())
+                printRows({sgr(style::dim) + QStringLiteral("  ") + summary});
+        }
         const bool isError = d.value(QStringLiteral("is_error")).toBool();
         const QString content = d.value(QStringLiteral("content")).toString();
         QStringList lines = sanitizeForTerminal(content).split(QLatin1Char('\n'));

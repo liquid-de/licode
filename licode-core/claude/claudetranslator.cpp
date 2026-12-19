@@ -206,6 +206,10 @@ ClaudeTranslation ClaudeTranslator::translate(const QJsonObject &m)
         t.controlResponse = m;
     } else if (type == QLatin1String("result")) {
         translateResult(m, t);
+    } else if (type == QLatin1String("prompt_suggestion")) {
+        const QString suggestion = Redactor::redact(str(m, "suggestion")).simplified();
+        if (!suggestion.isEmpty())
+            t.events.append({EventType::PromptSuggestion, {{QStringLiteral("text"), suggestion}}});
     } else {
         t.events.append({EventType::Raw, rawEvent(type.isEmpty() ? QStringLiteral("unknown") : type, m)});
     }

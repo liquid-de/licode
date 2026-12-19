@@ -20,6 +20,7 @@ QString usageText()
         "                                    List your Claude Code and Codex history and skills\n"
         "  licode import show RUNTIME:ID [--json]  Show an imported transcript (redacted)\n"
         "  licode app-server                 JSON-RPC over stdio for graphical clients (licode-desktop)\n"
+        "  licode session JSON               Launch, inspect or message sessions during an active desktop turn\n"
         "  licode --desktop [DIR]            Open the desktop app for DIR (default: current folder)\n"
         "  licode --help | --version\n"
         "\n"

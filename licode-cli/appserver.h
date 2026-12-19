@@ -18,5 +18,6 @@ inline constexpr int kAppServerProtocolVersion = 1;
 // `shutdown`, on SIGTERM/SIGINT/SIGHUP, or when its parent process dies.
 // Returns 0 after a normal shutdown, 1 when stdout fails.
 int runAppServer(const Request &request);
+int runSessionCommand(const QStringList &arguments);
 
 } // namespace licode::cli

@@ -54,7 +54,7 @@ public:
     Runtime runtime() const override { return Runtime::Claude; }
     void start() override;
     // Idle only. Returns false (and does nothing) otherwise.
-    bool sendPrompt(const QString &text) override;
+    bool sendPrompt(const QString &text, const QList<PromptAttachment> &attachments = {}) override;
     bool requestCompact(QString *error) override;
     // Answers an open approval. `mode` is used with AllowAndSwitchMode.
     // Answers for a request that is no longer open are dropped.
@@ -81,6 +81,7 @@ public:
     QList<ReasoningEffort> supportedEfforts() const override;
     QList<ModelInfo> models() const override { return m_models; }
     bool modelsReported() const override { return m_modelsReported; }
+    QJsonArray commands() const override { return m_commands; }
     QString runtimeVersion() const override { return m_runtimeVersion; }
     QString runtimeSessionId() const override { return m_runtimeSessionId; }
     QList<Approval> openApprovals() const override { return m_open.values(); }
@@ -137,6 +138,7 @@ private:
     QString m_requestedModel;
     std::optional<ReasoningEffort> m_effort;
     QList<ClaudeModelInfo> m_models;
+    QJsonArray m_commands;
     bool m_modelsReported = false;
     bool m_effortCapabilitiesReported = false;
     bool m_usageDetachedSupported = false;
@@ -151,6 +153,7 @@ private:
     int m_turnDenials = 0;
     bool m_interruptRequested = false;
     bool m_compactionRequested = false;
+    bool m_acceptPromptSuggestion = false;
     bool m_compactionSeen = false;
     bool m_inputClosed = false;
     bool m_endedEmitted = false;

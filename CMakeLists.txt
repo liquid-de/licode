@@ -16,7 +16,7 @@ set(CMAKE_AUTOMOC ON)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 # KDECMakeSettings puts executables in build/bin and enables testing (BUILD_TESTING).
 
-find_package(Qt6 6.5 REQUIRED COMPONENTS Core)
+find_package(Qt6 6.5 REQUIRED COMPONENTS Core Network)
 
 option(BUILD_DESKTOP "Build the licode-desktop Electron app (needs npm and Electron)" ON)
 

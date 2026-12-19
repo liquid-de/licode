@@ -1,0 +1,14 @@
+{"fixture": "synthetic-auto-between-turns", "runtime": "claude", "version": "2.1.346", "synthetic": true, "note": "switch to Auto after a turn"}
+{"seq": 1, "dir": "in", "msg": {"type": "control_request", "request_id": "init-1", "request": {"subtype": "initialize"}}}
+{"seq": 2, "dir": "out", "msg": {"type": "control_response", "response": {"subtype": "success", "request_id": "init-1", "response": {}}}}
+{"seq": 3, "dir": "in", "msg": {"type": "user", "message": {"role": "user", "content": "prompt"}}}
+{"seq": 4, "dir": "out", "msg": {"type": "system", "subtype": "init", "session_id": "00000000-0000-4000-8000-000000000001", "model": "claude-haiku-5-5", "permissionMode": "default", "claude_code_version": "2.1.346", "cwd": "$PROJECT", "tools": ["Read", "Edit", "Bash"]}}
+{"seq": 5, "dir": "out", "msg": {"type": "assistant", "message": {"id": "msg_t_toolu_auto", "role": "assistant", "content": [{"type": "tool_use", "id": "toolu_auto", "name": "Edit", "input": {"file_path": "$PROJECT/hello.txt", "old_string": "hello", "new_string": "hi", "replace_all": false}}]}, "session_id": "00000000-0000-4000-8000-000000000001"}}
+{"seq": 6, "dir": "out", "msg": {"type": "control_request", "request_id": "perm-auto", "request": {"subtype": "can_use_tool", "tool_name": "Edit", "display_name": "Edit", "input": {"file_path": "$PROJECT/hello.txt", "old_string": "hello", "new_string": "hi", "replace_all": false}, "description": "Edit", "tool_use_id": "toolu_auto", "permission_suggestions": [{"type": "setMode", "mode": "acceptEdits", "destination": "session"}, {"type": "addRules", "rules": [{"toolName": "Edit", "ruleContent": "hello.txt"}], "behavior": "allow", "destination": "localSettings"}]}}}
+{"seq": 7, "dir": "in", "msg": {"type": "control_response"}}
+{"seq": 8, "dir": "out", "msg": {"type": "user", "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_auto", "content": "Done.", "is_error": false}]}}}
+{"seq": 9, "dir": "out", "msg": {"type": "result", "subtype": "success", "is_error": false, "num_turns": 1, "duration_ms": 10, "session_id": "00000000-0000-4000-8000-000000000001", "permission_denials": [], "terminal_reason": "completed", "stop_reason": "end_turn", "total_cost_usd": 0.001, "usage": {"input_tokens": 3, "output_tokens": 4}, "api_error_status": null, "result": "Done."}}
+{"seq": 10, "dir": "in", "msg": {"type": "control_request", "request": {"subtype": "set_permission_mode", "mode": "auto"}}}
+{"seq": 11, "dir": "out", "msg": {"type": "system", "subtype": "status", "status": null, "permissionMode": "auto", "session_id": "00000000-0000-4000-8000-000000000001"}}
+{"seq": 12, "dir": "out", "msg": {"type": "control_response", "response": {"subtype": "success", "request_id": "mode-1", "response": {"mode": "auto"}}}}
+{"exit": 0}

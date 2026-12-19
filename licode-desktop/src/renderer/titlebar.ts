@@ -501,7 +501,7 @@ export class TitleBar {
 
     this.buttons.forEach((b, i) => {
       const label = b.kind === 'maximize' && maximized ? 'Restore' : LABELS[b.kind];
-      b.button.title = label;
+      b.button.dataset.tooltip = label;
       b.button.setAttribute('aria-label', label);
       b.button.style.width = `${m.button_widths[b.kind] * f}px`;
       b.button.style.height = `${buttonH}px`;

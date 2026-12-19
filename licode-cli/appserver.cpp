@@ -30,6 +30,10 @@
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QLocalServer>
+#include <QLocalSocket>
+#include <QMap>
+#include <QUuid>
 #include <QProcessEnvironment>
 #include <QRegularExpression>
 #include <QSocketNotifier>
@@ -42,6 +46,7 @@
 #include <map>
 #include <memory>
 #include <unistd.h>
+#include <utility>
 #if defined(Q_OS_LINUX)
 #include <sys/prctl.h>
 #endif
@@ -148,10 +153,6 @@ QJsonArray sourcesToJson(const QList<ProjectSource> &sources)
                                {QStringLiteral("executable"), s.executable}});
     return out;
 }
-
-const QString kTrustProjectUnavailable = QStringLiteral(
-    "Trust project is not available yet: it waits for a check of how project instructions can be loaded "
-    "without their executable entries. Open restricted keeps all of this configuration inactive.");
 
 // A JSON-RPC failure raised while handling a request.
 struct RpcFailure {
@@ -269,6 +270,81 @@ std::optional<ReasoningEffort> effortParam(const Params &p, const char *key, boo
     return e;
 }
 
+// turn/start "attachments": pictures (base64, a known image type whose bytes
+// match it) and text files (UTF-8 text). Claude's limit for one picture is
+// 5 MiB of base64; the total keeps a request well under kMaxLineBytes.
+constexpr qsizetype kMaxAttachments = 10;
+constexpr qsizetype kMaxImageBase64Chars = 5 * 1024 * 1024;
+constexpr qsizetype kMaxAttachmentTextChars = 512 * 1024;
+constexpr qsizetype kMaxAttachmentTotalChars = 8 * 1024 * 1024;
+
+bool imageBytesMatch(const QString &mediaType, const QByteArray &b)
+{
+    if (mediaType == QLatin1String("image/png"))
+        return b.startsWith("\x89PNG\r\n\x1a\n");
+    if (mediaType == QLatin1String("image/jpeg"))
+        return b.startsWith("\xff\xd8\xff");
+    if (mediaType == QLatin1String("image/gif"))
+        return b.startsWith("GIF87a") || b.startsWith("GIF89a");
+    if (mediaType == QLatin1String("image/webp"))
+        return b.size() >= 12 && b.startsWith("RIFF") && b.mid(8, 4) == "WEBP";
+    return false;
+}
+
+QList<PromptAttachment> attachmentsParam(const Params &p)
+{
+    const QJsonValue v = p.o.value(QStringLiteral("attachments"));
+    if (v.isUndefined() || v.isNull())
+        return {};
+    if (!v.isArray())
+        Params::bad(QStringLiteral("\"attachments\" must be a list"));
+    const QJsonArray list = v.toArray();
+    if (list.size() > kMaxAttachments)
+        Params::bad(QStringLiteral("at most %1 attachments per prompt").arg(kMaxAttachments));
+    QList<PromptAttachment> out;
+    qsizetype total = 0;
+    for (qsizetype i = 0; i < list.size(); ++i) {
+        if (!list.at(i).isObject())
+            Params::bad(QStringLiteral("attachment %1 must be an object").arg(i + 1));
+        const Params a{list.at(i).toObject()};
+        PromptAttachment item;
+        // The name reaches the model inside a tag: one line, no quotes.
+        QString name = a.string("name", false, 255);
+        for (QChar &c : name) {
+            if (c.category() == QChar::Other_Control || c.category() == QChar::Other_Format
+                || c == QLatin1Char('"') || c == QLatin1Char('<') || c == QLatin1Char('>'))
+                c = QLatin1Char('_');
+        }
+        const QString type = a.string("type", true, 16);
+        if (type == QLatin1String("image")) {
+            item.kind = PromptAttachment::Kind::Image;
+            item.mediaType = a.string("media_type", true, 32);
+            item.data = a.string("data", true, kMaxImageBase64Chars);
+            const auto decoded = QByteArray::fromBase64Encoding(item.data.toLatin1(), QByteArray::AbortOnBase64DecodingErrors);
+            if (!decoded || (*decoded).isEmpty())
+                Params::bad(QStringLiteral("attachment %1 is not valid base64").arg(i + 1));
+            if (!imageBytesMatch(item.mediaType, *decoded))
+                Params::bad(QStringLiteral("attachment %1 is not a PNG, JPEG, GIF or WebP picture of its media_type").arg(i + 1));
+            item.bytes = (*decoded).size();
+            item.name = name.isEmpty() ? QStringLiteral("image") : name;
+        } else if (type == QLatin1String("text")) {
+            item.kind = PromptAttachment::Kind::Text;
+            item.data = a.string("text", true, kMaxAttachmentTextChars);
+            if (item.data.contains(QChar(0)))
+                Params::bad(QStringLiteral("attachment %1 is not text").arg(i + 1));
+            item.bytes = item.data.toUtf8().size();
+            item.name = name.isEmpty() ? QStringLiteral("file.txt") : name;
+        } else {
+            Params::bad(QStringLiteral("attachment %1 has unknown type \"%2\" (expected image or text)").arg(i + 1).arg(type));
+        }
+        total += item.data.size();
+        if (total > kMaxAttachmentTotalChars)
+            Params::bad(QStringLiteral("the attachments are too large together (at most %1 MiB)").arg(kMaxAttachmentTotalChars / (1024 * 1024)));
+        out.append(item);
+    }
+    return out;
+}
+
 // HOME, the XDG folders and Licode's config folder must be absolute before
 // Licode reads its configuration (the check `licode doctor` and every run
 // make first). With no project open, nothing is "inside the project".
@@ -288,13 +364,28 @@ class AppServer;
 // One desktop session: a project (or private scratch folder), its diff
 // baseline and the current conversation's runtime process (Claude Code or
 // Codex; one runtime per session).
+struct SessionMailbox {
+    QString label;
+    QList<QJsonObject> inbox;
+};
+
 struct ServerSession {
     QString id;
     QString label;
+    QString parentId;
+    QString creatorId;
+    QString capability;
+    QString initialPrompt;
+    QString lastResult;
+    QString lastStatus;
+    QList<QJsonObject> inbox;
+    QMap<QString, SessionMailbox> subagents;
     RuntimeLaunch launch;
     std::unique_ptr<QTemporaryDir> scratch; // a chat without a project folder
     WorkspaceSnapshot baseline;
     std::unique_ptr<AgentSession> agent;
+    bool trusted = false;
+    QString trustedInstructions;
     QString resumeId; // an imported session the first conversation continues
     PermissionMode mode = PermissionMode::Manual;
     QString model;
@@ -333,12 +424,200 @@ public:
         ::fcntl(STDIN_FILENO, F_SETFL, ::fcntl(STDIN_FILENO, F_GETFL) | O_NONBLOCK);
         m_input = std::make_unique<QSocketNotifier>(STDIN_FILENO, QSocketNotifier::Read);
         connect(m_input.get(), &QSocketNotifier::activated, this, [this] { onInput(); });
+        startSessionBridge();
         m_loop.exec();
         return m_exitCode;
     }
 
 private:
     // ------------------------------------------------------------ transport
+
+    void startSessionBridge()
+    {
+        m_bridge.setSocketOptions(QLocalServer::UserAccessOption);
+        if (!m_bridge.listen(QStringLiteral("licode-") + QUuid::createUuid().toString(QUuid::WithoutBraces)))
+            return;
+        connect(&m_bridge, &QLocalServer::newConnection, this, [this] {
+            while (QLocalSocket *socket = m_bridge.nextPendingConnection()) {
+                socket->setReadBufferSize(kMaxLineBytes + 1);
+                connect(socket, &QLocalSocket::disconnected, socket, &QObject::deleteLater);
+                QTimer::singleShot(30000, socket, &QLocalSocket::disconnectFromServer);
+                auto receive = [this, socket] {
+                    if (!socket->canReadLine()) {
+                        if (socket->bytesAvailable() > kMaxLineBytes)
+                            socket->disconnectFromServer();
+                        return;
+                    }
+                    QJsonObject reply;
+                    try {
+                        const auto doc = QJsonDocument::fromJson(socket->readLine(kMaxLineBytes + 1));
+                        if (!doc.isObject())
+                            Params::bad(QStringLiteral("expected a JSON object"));
+                        reply = {{QStringLiteral("result"), agentSessionCommand({doc.object()})}};
+                    } catch (const RpcFailure &failure) {
+                        reply = {{QStringLiteral("error"), failure.message}};
+                    }
+                    socket->write(QJsonDocument(reply).toJson(QJsonDocument::Compact) + '\n');
+                    socket->disconnectFromServer();
+                };
+                connect(socket, &QLocalSocket::readyRead, this, receive);
+                receive();
+            }
+        });
+    }
+
+    QJsonValue agentSessionCommand(const Params &p)
+    {
+        const QString capability = p.string("capability", true, 64);
+        ServerSession *source = nullptr;
+        for (const auto &[id, s] : m_sessions) {
+            if (!s->capability.isEmpty() && s->capability == capability) {
+                source = s.get();
+                break;
+            }
+        }
+        const QString action = p.string("action", true, 32);
+        const QString agentId = p.string("agent_id", false, 64);
+        if (m_quitting || !source || !source->agent)
+            throw RpcFailure{InvalidRequest, QStringLiteral("session command requires an active Licode session")};
+        const auto state = source->agent->state();
+        const bool backgroundSubagent = state == AgentSession::State::Idle
+            && (action == QLatin1String("register") || (source->subagents.contains(agentId)
+                && (action == QLatin1String("list") || action == QLatin1String("send")
+                    || action == QLatin1String("receive") || action == QLatin1String("unregister"))));
+        if (state != AgentSession::State::Busy && !backgroundSubagent)
+            throw RpcFailure{InvalidRequest, QStringLiteral("session command requires an active Licode turn")};
+        if (!agentId.isEmpty() && !source->subagents.contains(agentId))
+            Params::bad(QStringLiteral("unknown agent_id for this session"));
+        if (action == QLatin1String("register")) {
+            if (source->subagents.size() >= 64)
+                throw wrongState(QStringLiteral("too_many_subagents"), QStringLiteral("too many registered subagents"));
+            const QString label = p.string("label", false, 128);
+            const QString id = QUuid::createUuid().toString(QUuid::WithoutBraces);
+            source->subagents.insert(id, {label, {}});
+            return QJsonObject{{QStringLiteral("session_id"), source->id}, {QStringLiteral("agent_id"), id}};
+        }
+        if (action == QLatin1String("unregister")) {
+            if (agentId.isEmpty())
+                Params::bad(QStringLiteral("agent_id is required"));
+            source->subagents.remove(agentId);
+            return QJsonObject{{QStringLiteral("unregistered"), true}};
+        }
+        if (action == QLatin1String("list")) {
+            QJsonArray sessions;
+            for (const auto &[id, s] : m_sessions) {
+                QJsonArray subagents;
+                for (auto it = s->subagents.cbegin(); it != s->subagents.cend(); ++it) {
+                    subagents.append(QJsonObject{{QStringLiteral("agent_id"), it.key()},
+                                                 {QStringLiteral("label"), it->label}});
+                }
+                sessions.append(QJsonObject{{QStringLiteral("session_id"), id},
+                                            {QStringLiteral("subagents"), subagents},
+                                            {QStringLiteral("parent_session_id"), s->parentId},
+                                            {QStringLiteral("self"), id == source->id},
+                                            {QStringLiteral("label"), s->label},
+                                            {QStringLiteral("runtime"), runtimeName(s->launch.runtime)},
+                                            {QStringLiteral("directory"), s->scratch ? QString() : s->launch.project.launchDir},
+                                            {QStringLiteral("state"), sessionStateName(s->agent->state())}});
+            }
+            return sessions;
+        }
+        if (action == QLatin1String("receive")) {
+            auto &inbox = agentId.isEmpty() ? source->inbox : source->subagents[agentId].inbox;
+            if (inbox.isEmpty())
+                return QJsonValue::Null;
+            return inbox.takeFirst();
+        }
+        if (action == QLatin1String("send")) {
+            if (source->agent->mode() == PermissionMode::Plan)
+                throw RpcFailure{InvalidRequest, QStringLiteral("messaging is unavailable in plan mode")};
+            ServerSession &target = session(p);
+            AgentSession &agent = liveAgent(target);
+            const auto attachments = attachmentsParam(p);
+            const QString text = p.string("text", attachments.isEmpty(), kMaxPromptChars);
+            if (text.trimmed().isEmpty() && attachments.isEmpty())
+                Params::bad(QStringLiteral("\"text\" is empty"));
+            QJsonObject message{{QStringLiteral("sender_session_id"), source->id},
+                                      {QStringLiteral("text"), text},
+                                      {QStringLiteral("attachments"), p.o.value(QStringLiteral("attachments")).toArray()}};
+            if (!agentId.isEmpty())
+                message.insert(QStringLiteral("sender_agent_id"), agentId);
+            const QString recipientAgentId = p.string("recipient_agent_id", false, 64);
+            if (!recipientAgentId.isEmpty()) {
+                auto recipient = target.subagents.find(recipientAgentId);
+                if (recipient == target.subagents.end())
+                    Params::bad(QStringLiteral("unknown recipient_agent_id for this session"));
+                if (recipient->inbox.size() >= 16)
+                    throw wrongState(QStringLiteral("inbox_full"), QStringLiteral("the recipient's inbox is full"));
+                recipient->inbox.append(message);
+                return QJsonObject{{QStringLiteral("queued"), true}};
+            }
+            if (agent.state() == AgentSession::State::Idle && target.inbox.isEmpty()
+                && agent.sendPrompt(sessionMessagePrompt(message), attachments)) {
+                return QJsonObject{{QStringLiteral("turn"), agent.turnCount()}, {QStringLiteral("queued"), false}};
+            }
+            if (target.inbox.size() >= 16)
+                throw wrongState(QStringLiteral("inbox_full"), QStringLiteral("the recipient's inbox is full"));
+            target.inbox.append(message);
+            return QJsonObject{{QStringLiteral("queued"), true}};
+        }
+        if (action == QLatin1String("status")) {
+            ServerSession &target = session(p);
+            if (target.creatorId != source->id && target.parentId != source->id)
+                throw RpcFailure{InvalidRequest, QStringLiteral("only sessions you launched or direct children can be accessed")};
+            return QJsonObject{{QStringLiteral("session_id"), target.id},
+                               {QStringLiteral("state"), sessionStateName(target.agent->state())},
+                               {QStringLiteral("status"), target.lastStatus},
+                               {QStringLiteral("pending_approvals"), int(target.agent->openApprovals().size())},
+                               {QStringLiteral("result"), target.lastResult},
+                               {QStringLiteral("ended"), snapshot(target).value(QStringLiteral("ended"))}};
+        }
+        if (action != QLatin1String("start"))
+            Params::bad(QStringLiteral("action must be start, list, status, send, receive, register or unregister"));
+        if (source->agent->mode() == PermissionMode::Plan)
+            throw RpcFailure{InvalidRequest, QStringLiteral("session launching is unavailable in plan mode")};
+        QJsonObject options;
+        for (const char *key : {"directory", "scratch", "runtime", "model", "effort", "parent_session_id", "prompt"}) {
+            const auto value = p.o.value(QLatin1StringView(key));
+            if (!value.isUndefined())
+                options.insert(QLatin1StringView(key), value);
+        }
+        if (!options.contains(QStringLiteral("directory")) && !options.contains(QStringLiteral("scratch"))) {
+            if (source->scratch)
+                options.insert(QStringLiteral("scratch"), true);
+            else
+                options.insert(QStringLiteral("directory"), source->launch.project.launchDir);
+        }
+        if (!options.contains(QStringLiteral("runtime")) && !splitQualifiedModel(p.model("model", false)).runtime)
+            options.insert(QStringLiteral("runtime"), runtimeName(source->launch.runtime));
+        if (!options.contains(QStringLiteral("parent_session_id")))
+            options.insert(QStringLiteral("parent_session_id"), source->id);
+        options.insert(QStringLiteral("trust"), QStringLiteral("open_restricted"));
+        options.insert(QStringLiteral("mode"), QStringLiteral("manual"));
+        ServerSession &created = prepareSession({options}, source->id);
+        publishState(created);
+        created.agent->start();
+        return QJsonObject{{QStringLiteral("session_id"), created.id}};
+    }
+
+    QString sessionMessagePrompt(const QJsonObject &message) const
+    {
+        QString sender = message.value(QStringLiteral("sender_session_id")).toString();
+        const QString agentId = message.value(QStringLiteral("sender_agent_id")).toString();
+        if (!agentId.isEmpty())
+            sender += QStringLiteral(" (subagent %1)").arg(agentId);
+        return QStringLiteral("Message from Licode session %1:\n%2")
+            .arg(sender, message.value(QStringLiteral("text")).toString());
+    }
+
+    void deliverSessionMessage(ServerSession &s)
+    {
+        if (m_quitting || s.inbox.isEmpty() || s.agent->state() != AgentSession::State::Idle)
+            return;
+        const QJsonObject message = s.inbox.first();
+        if (s.agent->sendPrompt(sessionMessagePrompt(message), attachmentsParam({message})))
+            s.inbox.removeFirst();
+    }
 
     void onInput()
     {
@@ -497,6 +776,8 @@ private:
             return sessionList();
         if (m == QLatin1String("session/close"))
             return sessionClose(p);
+        if (m == QLatin1String("session/setTrust"))
+            return sessionSetTrust(p);
         if (m == QLatin1String("session/clear"))
             return sessionClear(p);
         if (m == QLatin1String("session/events"))
@@ -791,10 +1072,10 @@ private:
 
     static QJsonObject trustJson(const RuntimeLaunch &l)
     {
-        return {{QStringLiteral("required"), !l.sources.isEmpty()},
-                {QStringLiteral("options"), QJsonArray{QStringLiteral("open_restricted")}},
-                {QStringLiteral("trust_project_available"), false},
-                {QStringLiteral("trust_project_unavailable_reason"), kTrustProjectUnavailable}};
+        return {{QStringLiteral("required"), !l.sources.isEmpty() && !isProjectAlwaysTrusted(l.project.launchDir, l.config.directory)},
+                {QStringLiteral("options"), QJsonArray{QStringLiteral("open_restricted"), QStringLiteral("trust_project")}},
+                {QStringLiteral("trust_project_available"), true},
+                {QStringLiteral("trust_project_unavailable_reason"), QString()}};
     }
 
     // The checks before a start, without starting anything: what the
@@ -857,7 +1138,10 @@ private:
         QJsonObject out{
             {QStringLiteral("session_id"), s.id},
             {QStringLiteral("label"), s.label},
+            {QStringLiteral("parent_session_id"), s.parentId.isEmpty() ? QJsonValue(QJsonValue::Null) : QJsonValue(s.parentId)},
+            {QStringLiteral("creator_session_id"), s.creatorId.isEmpty() ? QJsonValue(QJsonValue::Null) : QJsonValue(s.creatorId)},
             {QStringLiteral("scratch"), bool(s.scratch)},
+            {QStringLiteral("trusted"), s.trusted},
             {QStringLiteral("project"), projectJson(s.launch)},
             {QStringLiteral("sources"), sourcesToJson(s.launch.sources)},
             {QStringLiteral("runtime"), QJsonObject{{QStringLiteral("name"), runtimeName(s.launch.runtime)},
@@ -872,6 +1156,7 @@ private:
             {QStringLiteral("modes"), modes},
             {QStringLiteral("model"), c && !c->model().isEmpty() ? c->model() : s.model},
             {QStringLiteral("models"), models},
+            {QStringLiteral("commands"), c ? c->commands() : QJsonArray{}},
             {QStringLiteral("models_reported"), c && c->modelsReported()},
             {QStringLiteral("effort"), effort ? QJsonValue(reasoningEffortName(*effort)) : QJsonValue(QJsonValue::Null)},
             {QStringLiteral("supported_efforts"), efforts},
@@ -893,6 +1178,14 @@ private:
     }
 
     std::optional<QJsonValue> sessionStart(const Params &p, const QJsonValue &id)
+    {
+        ServerSession &ref = prepareSession(p);
+        respond(id, QJsonObject{{QStringLiteral("session"), snapshot(ref)}});
+        ref.agent->start();
+        return std::nullopt;
+    }
+
+    ServerSession &prepareSession(const Params &p, const QString &creator = {})
     {
         const bool scratch = p.boolean("scratch").value_or(false);
         const PermissionMode mode = p.mode("mode", PermissionMode::Manual);
@@ -921,11 +1214,19 @@ private:
         const Runtime runtime = runtimeChoice.value_or(Runtime::Claude);
         bool effortGiven = false;
         const std::optional<ReasoningEffort> effort = effortParam(p, "effort", &effortGiven);
-        const QString trust = p.string("trust", false, 64);
+        QString trust = p.string("trust", false, 64);
+        const bool alwaysTrust = p.boolean("always_trust").value_or(false);
+        if (alwaysTrust && trust != QLatin1String("trust_project"))
+            Params::bad(QStringLiteral("always_trust requires trust_project"));
         if (!trust.isEmpty() && trust != QLatin1String("open_restricted") && trust != QLatin1String("trust_project"))
-            Params::bad(QStringLiteral("unknown trust decision \"%1\" (expected open_restricted)").arg(trust));
+            Params::bad(QStringLiteral("unknown trust decision \"%1\" (expected open_restricted or trust_project)").arg(trust));
 
         auto s = std::make_unique<ServerSession>();
+        s->parentId = p.string("parent_session_id", false, 64);
+        if (!s->parentId.isEmpty() && !m_sessions.contains(s->parentId))
+            throw RpcFailure{UnknownSession, QStringLiteral("parent session does not exist")};
+        s->creatorId = creator;
+        s->initialPrompt = p.string("prompt", false, kMaxPromptChars);
         QString directory;
         if (scratch) {
             if (p.o.contains(QStringLiteral("directory")))
@@ -954,6 +1255,8 @@ private:
                 throw RpcFailure{InvalidParams, error};
             s->resumeId = resumeId;
         }
+        if (!scratch && trust.isEmpty() && isProjectAlwaysTrusted(s->launch.project.launchDir, s->launch.config.directory))
+            trust = QStringLiteral("trust_project");
         // Project configuration Claude Code would load: the person decides,
         // as at the terminal's prompt, before anything starts.
         if (!s->launch.sources.isEmpty()) {
@@ -962,11 +1265,19 @@ private:
             if (trust.isEmpty())
                 throw refusal(LaunchRefused, ExitTrustUnmet, QStringLiteral("trust_required"),
                               QStringLiteral("This folder has configuration %1 would load; choose Open "
-                                             "restricted to keep it inactive.").arg(runtimeTitle(runtime)),
+                                             "restricted or trust project instructions.").arg(runtimeTitle(runtime)),
                               extra);
-            if (trust == QLatin1String("trust_project"))
-                throw refusal(LaunchRefused, ExitTrustUnmet, QStringLiteral("trust_unavailable"),
-                              kTrustProjectUnavailable, extra);
+        }
+
+        if (trust == QLatin1String("trust_project")) {
+            if (scratch)
+                Params::bad(QStringLiteral("private chats have no project to trust"));
+            QString error;
+            if (!readProjectInstructions(s->launch.project, s->launch.sources, &s->trustedInstructions, &error))
+                throw refusal(LaunchRefused, ExitTrustUnmet, QStringLiteral("trust_unavailable"), error);
+            if (alwaysTrust && !setProjectAlwaysTrusted(s->launch.project.launchDir, true, &error, s->launch.config.directory))
+                throw refusal(Refused, ExitFailure, QStringLiteral("config_error"), error);
+            s->trusted = true;
         }
 
         s->id = QStringLiteral("s%1").arg(m_nextSession++);
@@ -994,10 +1305,7 @@ private:
         ServerSession &ref = *s;
         m_sessions.emplace(s->id, std::move(s));
         createAgent(ref);
-        // The client learns the session before any of its events.
-        respond(id, QJsonObject{{QStringLiteral("session"), snapshot(ref)}});
-        ref.agent->start();
-        return std::nullopt;
+        return ref;
     }
 
     void constructAgent(ServerSession &s, bool usageOnly = false)
@@ -1006,7 +1314,29 @@ private:
         // session/clear starts a new one.
         const QString resume = s.conversation == 0 ? s.resumeId : QString();
         s.ended.reset();
+        s.lastResult.clear();
+        s.lastStatus.clear();
+        s.inbox.clear();
+        s.subagents.clear();
         ++s.conversation;
+        QString systemPrompt = s.launch.systemPrompt();
+        if (s.trusted && !s.trustedInstructions.isEmpty()) {
+            if (!systemPrompt.isEmpty())
+                systemPrompt += QStringLiteral("\n\n");
+            systemPrompt += s.trustedInstructions;
+        }
+        QProcessEnvironment environment = s.launch.environment.environment;
+        if (!usageOnly && m_bridge.isListening()) {
+            s.capability = QUuid::createUuid().toString(QUuid::WithoutBraces);
+            environment.insert(QStringLiteral("LICODE_SESSION_SOCKET"), m_bridge.fullServerName());
+            environment.insert(QStringLiteral("LICODE_SESSION_CAPABILITY"), s.capability);
+            QString executable = QCoreApplication::applicationFilePath();
+            executable.replace(QLatin1Char('\''), QStringLiteral("'\\''"));
+            systemPrompt += QStringLiteral("\n\nLicode sessions: use '%1' session '<JSON object>' to launch, inspect or message sessions. Pass these instructions to runtime subagents that need to communicate with Licode sessions. "
+                "Actions: {\"action\":\"start\",\"prompt\":\"task\"} launches a nested session in your project; optional directory (absolute), scratch, runtime, model, effort, parent_session_id (empty for top-level). "
+                "{\"action\":\"list\"} lists sessions including your own (self=true); {\"action\":\"status\",\"session_id\":\"s2\"} returns your worker's state and latest result; {\"action\":\"send\",\"session_id\":\"s2\",\"text\":\"follow-up\"} messages any session, including parents, siblings and other workers. Messages start a turn when idle or queue while busy. {\"action\":\"receive\"} reads and removes the oldest queued message during your turn (null when empty). Unread messages start a turn when you become idle. Runtime subagents can register a separate inbox with {\"action\":\"register\",\"label\":\"your name\"}; pass its returned agent_id on send and receive. To address a registered subagent, use its session_id and recipient_agent_id from list. Poll receive for your inbox; unregister with your agent_id when finished. "
+                "Workers start in Manual mode with restricted project configuration. Launch workers only when the user requests delegation.").arg(executable);
+        }
         if (s.launch.runtime == Runtime::Codex) {
             CodexRunOptions o;
             o.usageOnly = usageOnly;
@@ -1016,21 +1346,22 @@ private:
             o.extraSkillRoots = s.launch.codexExtraSkillRoots;
             o.mode = s.mode;
             o.model = s.model;
-            o.systemPrompt = s.launch.systemPrompt();
+            o.systemPrompt = systemPrompt;
             o.effort = s.effort;
             o.forkThreadId = resume;
-            o.environment = s.launch.environment.environment;
+            o.environment = environment;
             s.agent = std::make_unique<CodexSession>(o);
         } else {
             ClaudeRunOptions o;
+            o.includePromptSuggestions = !usageOnly;
             o.executable = s.launch.executable;
             o.workingDirectory = s.launch.project.launchDir;
             o.mode = s.mode;
             o.model = s.model;
-            o.systemPrompt = s.launch.systemPrompt();
+            o.systemPrompt = systemPrompt;
             o.effort = s.effort;
             o.resumeSessionId = resume;
-            o.environment = s.launch.environment.environment;
+            o.environment = environment;
             s.agent = std::make_unique<ClaudeSession>(o);
         }
     }
@@ -1055,11 +1386,19 @@ private:
             if (ServerSession *s = find()) {
                 s->everReady = true;
                 publishState(*s);
+                if (!s->initialPrompt.trimmed().isEmpty()) {
+                    const QString prompt = std::exchange(s->initialPrompt, QString());
+                    s->agent->sendPrompt(prompt);
+                }
+                deliverSessionMessage(*s);
             }
         });
         connect(c, &AgentSession::turnStarted, this, [this, find] {
-            if (ServerSession *s = find())
+            if (ServerSession *s = find()) {
+                s->lastResult.clear();
+                s->lastStatus.clear();
                 publishState(*s);
+            }
         });
         connect(c, &AgentSession::turnFinished, this, [this, find, id](const TurnOutcome &o) {
             notify(QStringLiteral("turn/finished"),
@@ -1069,8 +1408,15 @@ private:
                     {QStringLiteral("error_message"), o.errorMessage},
                     {QStringLiteral("usage"), o.usage},
                     {QStringLiteral("denials"), o.denials}});
-            if (ServerSession *s = find())
+            if (ServerSession *s = find()) {
+                s->lastResult = o.resultText;
+                s->lastStatus = o.status;
                 publishState(*s);
+                QTimer::singleShot(0, s->agent.get(), [this, find] {
+                    if (ServerSession *recipient = find())
+                        deliverSessionMessage(*recipient);
+                });
+            }
         });
         connect(c, &AgentSession::approvalRequested, this, [this, find, id](const Approval &a) {
             notify(QStringLiteral("approval/requested"),
@@ -1181,6 +1527,38 @@ private:
                                                    {QStringLiteral("conversation"), s.conversation}});
         s.agent->start();
         return QJsonObject{{QStringLiteral("session"), snapshot(s)}};
+    }
+
+    QJsonValue sessionSetTrust(const Params &p)
+    {
+        ServerSession &s = session(p);
+        const QString decision = p.string("trust", true, 64);
+        if (decision != QLatin1String("trust_project") && decision != QLatin1String("open_restricted"))
+            Params::bad(QStringLiteral("unknown trust decision"));
+        if (s.scratch)
+            Params::bad(QStringLiteral("private chats have no project to trust"));
+        if (s.agent && s.agent->state() != AgentSession::State::Idle && s.agent->state() != AgentSession::State::Ended)
+            throw wrongState(QStringLiteral("turn_active"), QStringLiteral("wait until the conversation is idle"));
+        const bool trusted = decision == QLatin1String("trust_project");
+        if (trusted == s.trusted)
+            return QJsonObject{{QStringLiteral("session"), snapshot(s)}};
+        const PermissionMode mode = s.agent && s.agent->state() != AgentSession::State::Ended ? s.agent->mode() : s.mode;
+        RuntimeLaunch launch = prepareLaunch(s.launch.runtime, s.launch.project.launchDir, mode, true);
+        if (!launch.ok())
+            throw refusal(LaunchRefused, launch.code, launch.kind, launch.message);
+        QString instructions;
+        QString error;
+        if (trusted && !readProjectInstructions(launch.project, launch.sources, &instructions, &error))
+            throw refusal(LaunchRefused, ExitTrustUnmet, QStringLiteral("trust_unavailable"), error);
+        if (!trusted && isProjectAlwaysTrusted(launch.project.launchDir, launch.config.directory)
+            && !setProjectAlwaysTrusted(launch.project.launchDir, false, &error, launch.config.directory))
+            throw refusal(Refused, ExitFailure, QStringLiteral("config_error"), error);
+        if (s.agent && !s.agent->model().isEmpty())
+            s.model = s.agent->model();
+        s.launch = std::move(launch);
+        s.trusted = trusted;
+        s.trustedInstructions = instructions;
+        return sessionClear(p);
     }
 
     QJsonValue sessionEvents(const Params &p)
@@ -1334,15 +1712,16 @@ private:
     QJsonValue turnStart(const Params &p)
     {
         ServerSession &s = session(p);
-        const QString text = p.string("text", true, kMaxPromptChars);
-        if (text.trimmed().isEmpty())
+        const QList<PromptAttachment> attachments = attachmentsParam(p);
+        const QString text = p.string("text", attachments.isEmpty(), kMaxPromptChars);
+        if (text.trimmed().isEmpty() && attachments.isEmpty())
             Params::bad(QStringLiteral("\"text\" is empty"));
         AgentSession &c = liveAgent(s);
         if (c.state() != AgentSession::State::Idle)
             throw wrongState(QStringLiteral("not_idle"),
                              QStringLiteral("%1 is %2; send the prompt when it is idle")
                                  .arg(runtimeTitle(c.runtime()), sessionStateName(c.state())));
-        if (!c.sendPrompt(text))
+        if (!c.sendPrompt(text, attachments))
             throw wrongState(QStringLiteral("not_idle"), QStringLiteral("the prompt was not accepted"));
         return QJsonObject{{QStringLiteral("turn"), c.turnCount()}};
     }
@@ -1458,6 +1837,7 @@ private:
         m_loop.quit();
     }
 
+    QLocalServer m_bridge;
     QEventLoop m_loop;
     std::unique_ptr<QSocketNotifier> m_input;
     std::unique_ptr<QSocketNotifier> m_signals;
@@ -1475,6 +1855,44 @@ private:
 };
 
 } // namespace
+
+int runSessionCommand(const QStringList &arguments)
+{
+    if (arguments.size() != 1) {
+        diagnostic(QStringLiteral("Usage: licode session '<JSON object with action start, list, status, send, receive, register or unregister>'"));
+        return ExitInvalidArguments;
+    }
+    const auto doc = QJsonDocument::fromJson(arguments.first().toUtf8());
+    if (!doc.isObject()) {
+        diagnostic(QStringLiteral("Expected a JSON object"));
+        return ExitInvalidArguments;
+    }
+    const QString path = qEnvironmentVariable("LICODE_SESSION_SOCKET");
+    const QString capability = qEnvironmentVariable("LICODE_SESSION_CAPABILITY");
+    if (path.isEmpty() || capability.isEmpty()) {
+        diagnostic(QStringLiteral("No active Licode session connection"));
+        return ExitFailure;
+    }
+    QLocalSocket socket;
+    socket.connectToServer(path);
+    if (!socket.waitForConnected(5000)) {
+        diagnostic(socket.errorString());
+        return ExitFailure;
+    }
+    QJsonObject request = doc.object();
+    request.insert(QStringLiteral("capability"), capability);
+    socket.write(QJsonDocument(request).toJson(QJsonDocument::Compact) + '\n');
+    while (socket.bytesToWrite() && socket.waitForBytesWritten(5000)) {}
+    while (!socket.canReadLine() && socket.waitForReadyRead(120000)) {}
+    const QByteArray line = socket.readLine();
+    const auto reply = QJsonDocument::fromJson(line);
+    if (!reply.isObject()) {
+        diagnostic(QStringLiteral("No valid response from Licode"));
+        return ExitFailure;
+    }
+    writeStdout(line);
+    return reply.object().contains(QStringLiteral("error")) ? ExitFailure : ExitSuccess;
+}
 
 int runAppServer(const Request &)
 {

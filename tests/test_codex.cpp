@@ -418,6 +418,43 @@ private Q_SLOTS:
         QVERIFY(waitFor([&] { return s.state() == AgentSession::State::Ended; }));
     }
 
+    void completedWebSearches()
+    {
+        Sandbox sb;
+        CodexSession s(fakeOptions(sb, synthetic("synthetic-web-search-codex.jsonl")));
+        std::optional<TurnOutcome> outcome;
+        connect(&s, &AgentSession::turnFinished, this, [&](const TurnOutcome &o) { outcome = o; });
+        s.start();
+        QVERIFY(waitFor([&] { return s.state() == AgentSession::State::Idle; }));
+        QVERIFY(s.sendPrompt(QStringLiteral("search")));
+        QVERIFY(waitFor([&] { return outcome.has_value(); }));
+        QCOMPARE(outcome->status, QStringLiteral("success"));
+
+        QList<QJsonObject> calls, results;
+        for (const Event &e : s.record().events()) {
+            if (e.type == EventType::ToolCall)
+                calls << e.data;
+            if (e.type == EventType::ToolResult)
+                results << e.data;
+        }
+        QCOMPARE(calls.size(), 3);
+        QCOMPARE(results.size(), 3);
+        for (qsizetype i = 0; i < results.size(); ++i) {
+            QCOMPARE(results[i].value(QStringLiteral("tool_use_id")), calls[i].value(QStringLiteral("tool_use_id")));
+            QCOMPARE(results[i].value(QStringLiteral("status")).toString(), QStringLiteral("completed"));
+            QCOMPARE(results[i].value(QStringLiteral("is_error")), QJsonValue(false));
+            QVERIFY(!results[i].value(QStringLiteral("content")).toString().isEmpty());
+        }
+        QCOMPARE(results[0].value(QStringLiteral("input")).toObject().value(QStringLiteral("query")).toString(), QStringLiteral("Qt documentation"));
+        const QString content = results[0].value(QStringLiteral("content")).toString();
+        QVERIFY(content.contains(QStringLiteral("https://doc.qt.io/")));
+        QVERIFY(content.contains(QStringLiteral("[REDACTED]")));
+        QVERIFY(!content.contains(QStringLiteral("fixture-secret")));
+        QCOMPARE(results[1].value(QStringLiteral("input")).toObject().value(QStringLiteral("queries")).toArray().size(), 2);
+        QCOMPARE(results[2].value(QStringLiteral("input")).toObject().value(QStringLiteral("url")).toString(), QStringLiteral("https://doc.qt.io/"));
+        QCOMPARE(results[2].value(QStringLiteral("content")).toString(), QStringLiteral("No result details reported by Codex."));
+    }
+
     void recordedApprovalAccept()
     {
         Sandbox sb;

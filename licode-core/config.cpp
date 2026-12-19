@@ -8,6 +8,7 @@
 
 #include <QDir>
 #include <QJsonObject>
+#include <QLockFile>
 #include <QStandardPaths>
 
 namespace licode {
@@ -15,6 +16,35 @@ namespace licode {
 QString configDirectory()
 {
     return QStandardPaths::writableLocation(QStandardPaths::GenericConfigLocation) + QStringLiteral("/licode");
+}
+
+bool isProjectAlwaysTrusted(const QString &projectDirectory, const QString &directory)
+{
+    const auto saved = PrivateFiles::readJson(directory + QStringLiteral("/trusted-folders.json"));
+    return saved.ok && saved.object.value(projectDirectory).toBool();
+}
+
+bool setProjectAlwaysTrusted(const QString &projectDirectory, bool trusted, QString *error, const QString &directory)
+{
+    if (!PrivateFiles::ensureDirectory(directory, error))
+        return false;
+    const QString path = directory + QStringLiteral("/trusted-folders.json");
+    QLockFile lock(path + QStringLiteral(".lock"));
+    if (!lock.tryLock(1000)) {
+        *error = QStringLiteral("could not lock trusted-folders.json");
+        return false;
+    }
+    const auto saved = PrivateFiles::readJson(path);
+    if (saved.exists && !saved.ok) {
+        *error = QStringLiteral("trusted-folders.json %1").arg(saved.problem);
+        return false;
+    }
+    QJsonObject folders = saved.object;
+    if (trusted)
+        folders.insert(projectDirectory, true);
+    else
+        folders.remove(projectDirectory);
+    return PrivateFiles::writeJson(path, folders, error);
 }
 
 QString configDirectoryProblem(const QStringList &projectRoots, const QString &directory)

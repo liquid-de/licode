@@ -9,6 +9,7 @@
 import type {
   Approval,
   ApprovalOption,
+  AttachmentSummary,
   ImportedSession,
   ImportedTranscript,
   ModelInfo,
@@ -19,6 +20,8 @@ import type {
   LicodeBridge,
   Notification,
   ProjectSource,
+  PromptAttachment,
+  PromptCommand,
   RpcError,
   RuntimeCheck,
   SessionEvent,
@@ -27,11 +30,14 @@ import type {
   UsageReport,
   UserConfig,
 } from '../shared/protocol';
+import { acceptFiles, addFiles, renderTray, sentChips } from './attachments';
 import { $, append, Child, clear, h, visibleText } from './dom';
 import { copyButton, renderMarkdown } from './markdown';
 import { icon } from './icons';
 import { modelIcon, runtimeIcon } from './modelicons';
 import { TitleBar } from './titlebar';
+import { commandInput } from './promptcommands';
+import { hideTooltip, initTooltips } from './tooltip';
 
 declare global {
   interface Window {
@@ -46,10 +52,12 @@ interface SessionUI {
   snap: SessionSnapshot;
   transcript: HTMLElement;
   events: SessionEvent[]; // Developer mode view, memory only
+  turnErrors: Set<string>;
   approvals: Approval[];
   stream: { el: HTMLElement; text: string } | null;
   tools: Map<string, HTMLElement>;
   draft: string;
+  promptSuggestion: string;
   usage: UsageReport | null;
   // The first prompt's first line: the session's name in the sidebar.
   title: string;
@@ -59,12 +67,19 @@ interface SessionUI {
   responseText: string[];
   // A prompt typed before the session was ready, sent once it is.
   pending: string | null;
+  // Pasted pictures and files waiting in the composer.
+  attachments: PromptAttachment[];
+  // Attachments of prompts sent but not yet seen as turn_started: their
+  // pictures become the sent message's thumbnails.
+  outgoing: PromptAttachment[][];
 }
 
 const sessions = new Map<string, SessionUI>();
+// Pictures and files pasted on the welcome screen, sent with the first prompt.
+const welcomeAttachments: PromptAttachment[] = [];
 // The runtime and model a new chat or project starts with (picked on the
 // welcome screen's model button), and the models Codex offers.
-let preferred: { runtime: RuntimeName; model: string } = { runtime: 'claude', model: '' };
+let preferred: { runtime: RuntimeName; model: string; effort: string } = { runtime: 'claude', model: '', effort: '' };
 let codexModels: ModelInfo[] = [];
 let codexUsable = false;
 // The user's own Claude Code and Codex history (import/list).
@@ -194,7 +209,7 @@ function showDialog<T>(
       'header',
       { class: 'dialog-header' },
       h('h2', { id: titleId }, title),
-      h('button', { class: 'tool-button', title: 'Close', 'aria-label': 'Close', onclick: () => close(fallback) }, icon('close')),
+      h('button', { class: 'tool-button', tooltip: 'Close', 'aria-label': 'Close', onclick: () => close(fallback) }, icon('close')),
     );
     append(dialogEl, header, body);
     const extra = build(body, close);
@@ -209,6 +224,7 @@ function showDialog<T>(
       { once: true },
     );
     dialogEl.showModal();
+    hideTooltip();
   });
 }
 
@@ -251,12 +267,15 @@ function sourceList(sources: ProjectSource[]): HTMLElement {
 }
 
 // The trust prompt: what the runtime would load from this folder.
-function trustPrompt(directory: string, sources: ProjectSource[], trust: TrustInfo, runtime: RuntimeName = preferred.runtime): Promise<'open_restricted' | null> {
+type TrustDecision = { trust: 'open_restricted' | 'trust_project'; always_trust?: boolean };
+
+function trustPrompt(directory: string, sources: ProjectSource[], trust: TrustInfo, runtime: RuntimeName = preferred.runtime): Promise<TrustDecision | null> {
   const name = runtimeTitle(runtime);
-  return showDialog<'open_restricted' | null>(
+  return showDialog<TrustDecision | null>(
     `This folder has configuration ${name} would load`,
     (_body, close) => {
-      const openBtn = h('button', { class: 'primary', onclick: () => close('open_restricted') }, 'Open restricted');
+      const alwaysTrust = h('input', { type: 'checkbox', disabled: !trust.trust_project_available });
+      const openBtn = h('button', { class: 'primary', onclick: () => close({ trust: 'open_restricted' }) }, 'Open restricted');
       queueMicrotask(() => openBtn.focus());
       return [
         h('p', null, h('code', null, visibleText(directory))),
@@ -266,14 +285,18 @@ function trustPrompt(directory: string, sources: ProjectSource[], trust: TrustIn
           null,
           `Open restricted keeps all of it inactive: ${name} starts without the project’s instructions, settings, hooks, MCP servers or helpers.`,
         ),
-        trust.trust_project_available ? null : h('p', { class: 'muted' }, trust.trust_project_unavailable_reason),
+        trust.trust_project_available
+          ? h('p', null, 'Trust project loads the project instruction files. Project hooks, MCP servers, skills, rules and settings stay inactive.')
+          : h('p', { class: 'muted' }, trust.trust_project_unavailable_reason),
+        h('label', { class: 'toggle' }, alwaysTrust, 'Always trust this folder on any model'),
         buttonRow(
           h('button', { onclick: () => close(null) }, 'Cancel'),
           h(
             'button',
             {
               disabled: !trust.trust_project_available,
-              title: trust.trust_project_available ? '' : trust.trust_project_unavailable_reason,
+              onclick: () => close({ trust: 'trust_project', always_trust: alwaysTrust.checked }),
+              tooltip: trust.trust_project_available ? '' : trust.trust_project_unavailable_reason,
             },
             'Trust project',
           ),
@@ -294,11 +317,12 @@ function startChoice(extra: Record<string, unknown> = {}): Record<string, unknow
   if (!out.runtime && !out.resume) {
     out.runtime = preferred.runtime;
     if (preferred.model && !out.model) out.model = preferred.model;
+    if (preferred.effort && out.effort === undefined) out.effort = preferred.effort;
   }
   return out;
 }
 
-async function openProject(directory?: string | null, prompt?: string, extra: Record<string, unknown> = {}): Promise<void> {
+async function openProject(directory?: string | null, prompt?: string, extra: Record<string, unknown> = {}, attachments: PromptAttachment[] = []): Promise<void> {
   if (serverDown) return;
   const dir = directory ?? (await bridge.chooseDirectory());
   if (!dir) return;
@@ -318,17 +342,17 @@ async function openProject(directory?: string | null, prompt?: string, extra: Re
   if (info.trust.required) {
     const decision = await trustPrompt(info.project.launch_dir, info.sources, info.trust, runtime);
     if (!decision) return;
-    params.trust = decision;
+    Object.assign(params, decision);
   }
-  await startSession(params, prompt);
+  await startSession(params, prompt, attachments);
 }
 
-async function newChat(prompt?: string, extra: Record<string, unknown> = {}): Promise<void> {
+async function newChat(prompt?: string, extra: Record<string, unknown> = {}, attachments: PromptAttachment[] = []): Promise<void> {
   if (serverDown) return;
-  await startSession({ scratch: true, ...startChoice(extra) }, prompt);
+  await startSession({ scratch: true, ...startChoice(extra) }, prompt, attachments);
 }
 
-async function startSession(params: Record<string, unknown>, prompt?: string): Promise<void> {
+async function startSession(params: Record<string, unknown>, prompt?: string, attachments: PromptAttachment[] = []): Promise<void> {
   setBusyCursor(true);
   const r = await call<{ session: SessionSnapshot }>('session/start', params);
   setBusyCursor(false);
@@ -336,28 +360,43 @@ async function startSession(params: Record<string, unknown>, prompt?: string): P
     if (r.error.data?.kind === 'trust_required' && r.error.data.sources && r.error.data.trust) {
       // The folder changed since it was inspected: ask again.
       const decision = await trustPrompt(String(params.directory), r.error.data.sources, r.error.data.trust, (params.runtime as RuntimeName) ?? 'claude');
-      if (decision) await startSession({ ...params, trust: decision }, prompt);
+      if (decision) await startSession({ ...params, ...decision }, prompt, attachments);
       return;
     }
     await showLaunchError(r.error);
     return;
   }
   const snap = r.result.session;
+  const ui = registerSession(snap);
+  if (prompt?.trim() || attachments.length) {
+    ui.pending = prompt ?? '';
+    ui.draft = prompt ?? '';
+    ui.attachments.push(...attachments);
+  }
+  selectSession(snap.session_id);
+  sendPending(ui);
+}
+
+function registerSession(snap: SessionSnapshot): SessionUI {
   if (!sessions.has(snap.session_id)) {
     sessions.set(snap.session_id, {
       snap,
       transcript: h('div', { class: 'transcript', role: 'log', 'aria-live': 'polite', 'aria-label': 'Transcript' }),
       events: [],
+      turnErrors: new Set(),
       approvals: [],
       stream: null,
       tools: new Map(),
       draft: '',
+      promptSuggestion: '',
       usage: null,
       title: '',
       changes: null,
       response: null,
       responseText: [],
       pending: null,
+      attachments: [],
+      outgoing: [],
     });
     const ui = sessions.get(snap.session_id)!;
     for (const note of snap.capture_notes) notice(ui, 'info', `Diff baseline: ${note}`);
@@ -365,26 +404,24 @@ async function startSession(params: Record<string, unknown>, prompt?: string): P
     void refreshChanges(ui);
   }
   const ui = sessions.get(snap.session_id)!;
-  if (prompt?.trim()) {
-    ui.pending = prompt;
-    ui.draft = prompt;
-  }
-  selectSession(snap.session_id);
-  sendPending(ui);
+  return ui;
 }
 
 // Sends the prompt typed on the welcome screen once the runtime is ready.
 function sendPending(ui: SessionUI): void {
-  if (!ui.pending || ui.snap.state !== 'idle') return;
+  if (ui.pending === null || ui.snap.state !== 'idle') return;
   const text = ui.pending;
+  const files = ui.attachments.slice();
   ui.pending = null;
   ui.draft = '';
   const input = ui.snap.session_id === current ? document.querySelector<HTMLTextAreaElement>('#composer-input') : null;
-  if (input) input.value = '';
-  void call('turn/start', { session_id: ui.snap.session_id, text }).then((r) => {
-    if (!r.ok) {
+  if (input) { input.value = ''; input.dispatchEvent(new Event('input')); }
+  void submitPrompt(ui, text, files).then((r) => {
+    if (r.ok) {
+      dropAttachments(ui, files);
+    } else {
       ui.draft = text;
-      if (input) input.value = text;
+      if (input) { input.value = text; input.dispatchEvent(new Event('input')); }
       notice(ui, 'error', errorText(r.error));
     }
   });
@@ -442,12 +479,26 @@ function folderName(dir: string): string {
 function renderSidebar(): void {
   const list = $('#session-groups');
   clear(list);
-  const groups = new Map<string, { label: string; dir: string | null; items: [string, SessionUI][] }>();
+  type SessionRow = [string, SessionUI, number];
+  const groups = new Map<string, { label: string; dir: string | null; items: SessionRow[] }>();
+  const children = new Map<string, [string, SessionUI][]>();
+  for (const [id, ui] of sessions) {
+    const parent = ui.snap.parent_session_id;
+    if (parent && sessions.has(parent)) {
+      if (!children.has(parent)) children.set(parent, []);
+      children.get(parent)!.push([id, ui]);
+    }
+  }
+  function appendBranch(rows: SessionRow[], id: string, ui: SessionUI, depth: number): void {
+    rows.push([id, ui, depth]);
+    for (const [childId, child] of children.get(id) ?? []) appendBranch(rows, childId, child, depth + 1);
+  }
   for (const [id, ui] of sessions) {
     const s = ui.snap;
+    if (s.parent_session_id && sessions.has(s.parent_session_id)) continue;
     const key = s.scratch ? '\u0000chats' : s.project.launch_dir;
     if (!groups.has(key)) groups.set(key, { label: s.scratch ? 'Chats' : folderName(s.project.launch_dir), dir: s.scratch ? null : s.project.launch_dir, items: [] });
-    groups.get(key)!.items.push([id, ui]);
+    appendBranch(groups.get(key)!.items, id, ui, 0);
   }
   const ordered = [...groups.entries()].sort(([a], [b]) => (a.startsWith('\u0000') ? 1 : 0) - (b.startsWith('\u0000') ? 1 : 0));
   for (const [key, g] of ordered) {
@@ -460,7 +511,7 @@ function renderSidebar(): void {
         {
           class: 'group-toggle',
           'aria-expanded': String(!collapsed),
-          title: g.dir ?? 'Chats in private, empty folders',
+          tooltip: g.dir ?? 'Chats in private, empty folders',
           onclick: () => {
             if (collapsed) collapsedGroups.delete(key);
             else collapsedGroups.add(key);
@@ -474,7 +525,7 @@ function renderSidebar(): void {
         'button',
         {
           class: 'tool-button small-icon',
-          title: g.dir ? `New session in ${g.dir}` : 'New chat',
+          tooltip: g.dir ? `New session in ${g.dir}` : 'New chat',
           'aria-label': g.dir ? `New session in ${g.label}` : 'New chat',
           onclick: () => void (g.dir ? openProject(g.dir) : newChat()),
         },
@@ -482,27 +533,27 @@ function renderSidebar(): void {
       ),
     );
     const items = h('div', { class: 'group-items', role: 'group', hidden: collapsed });
-    for (const [id, ui] of g.items) {
+    for (const [id, ui, depth] of g.items) {
       const s = ui.snap;
       const waiting = ui.approvals.length > 0;
-      items.appendChild(
+      const row = h(
+        'div',
+        { class: `session-item${id === current ? ' active' : ''}`, role: 'listitem' },
         h(
-          'div',
-          { class: `session-item${id === current ? ' active' : ''}`, role: 'listitem' },
-          h(
-            'button',
-            {
-              class: 'session-open',
-              'aria-current': id === current ? 'page' : undefined,
-              title: `${sessionTitle(ui)} · ${stateLabel(s, ui)}`,
-              onclick: () => selectSession(id),
-            },
-            h('span', { class: 'session-name' }, visibleText(sessionTitle(ui))),
-            h('span', { class: `dot state-${waiting ? 'waiting' : s.state}`, 'aria-label': stateLabel(s, ui) }),
-          ),
-          h('button', { class: 'tool-button small-icon session-close', title: 'Close session', 'aria-label': 'Close session', onclick: () => void closeSession(id) }, icon('close')),
+          'button',
+          {
+            class: 'session-open',
+            'aria-current': id === current ? 'page' : undefined,
+            tooltip: `${sessionTitle(ui)} · ${stateLabel(s, ui)}${s.scratch ? '' : ` · ${s.project.launch_dir}`}${s.parent_session_id ? ` · Parent ${sessions.get(s.parent_session_id) ? sessionTitle(sessions.get(s.parent_session_id)!) : s.parent_session_id}` : ''}`,
+            onclick: () => selectSession(id),
+          },
+          h('span', { class: 'session-name' }, visibleText(`${s.parent_session_id ? '↳ ' : ''}${sessionTitle(ui)}`)),
+          h('span', { class: `dot state-${waiting ? 'waiting' : s.state}`, 'aria-label': stateLabel(s, ui) }),
         ),
       );
+      if (depth) row.style.marginInlineStart = `${Math.min(depth, 8) * 12}px`;
+      addSessionMenu(row, () => sessionActions(ui));
+      items.appendChild(row);
     }
     list.appendChild(h('div', { class: 'session-group', role: 'listitem' }, header, items));
   }
@@ -523,7 +574,7 @@ function renderImported(list: HTMLElement): void {
       {
         class: 'group-toggle',
         'aria-expanded': String(!collapsed),
-        title: 'Sessions from your Claude Code and Codex history (read only)',
+        tooltip: 'Sessions from your Claude Code and Codex history (read only)',
         onclick: () => {
           if (collapsed) collapsedGroups.add(key + ':open');
           else collapsedGroups.delete(key + ':open');
@@ -533,27 +584,27 @@ function renderImported(list: HTMLElement): void {
       h('span', { class: 'group-name' }, `History (${importedTotal})`),
       icon('chevron'),
     ),
-    h('button', { class: 'tool-button small-icon', title: 'Reload your history', 'aria-label': 'Reload your history', onclick: () => void refreshImported() }, icon('search')),
+    h('button', { class: 'tool-button small-icon', tooltip: 'Reload your history', 'aria-label': 'Reload your history', onclick: () => void refreshImported() }, icon('search')),
   );
   const items = h('div', { class: 'group-items', role: 'group', hidden: collapsed });
   for (const se of imported) {
     const when = (se.updated_at || se.started_at).slice(0, 10);
-    items.appendChild(
+    const row = h(
+      'div',
+      { class: 'session-item', role: 'listitem' },
       h(
-        'div',
-        { class: 'session-item', role: 'listitem' },
-        h(
-          'button',
-          {
-            class: 'session-open',
-            title: `${runtimeTitle(se.runtime)} · ${when} · ${se.project || 'unknown folder'}`,
-            onclick: () => void openImported(se),
-          },
-          h('span', { class: 'session-icon' }, se.runtime === 'codex' ? modelIcon('codex', 'model-icon tiny') : runtimeIcon('claude-code', 'model-icon tiny')),
-          h('span', { class: 'session-name' }, visibleText(se.title || '(untitled)')),
-        ),
+        'button',
+        {
+          class: 'session-open',
+          tooltip: `${runtimeTitle(se.runtime)} · ${when} · ${se.project || 'unknown folder'}`,
+          onclick: () => void openImported(se),
+        },
+        h('span', { class: 'session-icon' }, se.runtime === 'codex' ? modelIcon('codex', 'model-icon tiny') : runtimeIcon('claude-code', 'model-icon tiny')),
+        h('span', { class: 'session-name' }, visibleText(se.title || '(untitled)')),
       ),
     );
+    addSessionMenu(row, () => [{ label: 'Open session…', run: () => void openImported(se) }]);
+    items.appendChild(row);
   }
   list.appendChild(h('div', { class: 'session-group imported', role: 'listitem' }, header, items));
 }
@@ -657,45 +708,18 @@ function updateEmpty(ui: SessionUI): void {
   document.body.classList.toggle('empty-chat', empty);
 }
 
-// The title bar: the model picker where the conversation starts, and the
-// session's actions on the right.
+// The session name and its actions in the title bar.
 function renderTitlebar(ui: SessionUI | undefined): void {
   const title = $('#titlebar .titlebar-title');
   const menuBox = $('#titlebar .caption-menu');
   clear(title);
   clear(menuBox);
-  if (!ui) {
-    const label = preferred.runtime === 'codex' ? codexModels.find((m) => m.value === preferred.model)?.display_name || preferred.model || 'Codex' : 'Claude Code';
-    const button = h(
-      'button',
-      { class: 'model-button', 'aria-haspopup': 'menu', title: 'The runtime and model new chats and projects start with' },
-      preferred.runtime === 'codex' ? modelIcon(`codex ${label}`) : runtimeIcon('claude-code'),
-      h('span', { class: 'model-name' }, visibleText(label)),
-      icon('chevron'),
-    );
-    button.addEventListener('click', () => showMenu(button, startMenu()));
-    title.appendChild(button);
-    return;
-  }
+  title.appendChild(h('span', { class: 'titlebar-session-name' }, visibleText(ui ? sessionTitle(ui) : 'Licode')));
+  if (!ui) return;
   const s = ui.snap;
-  const between = s.state === 'idle';
-  const picker = h(
-    'button',
-    {
-      class: 'model-button',
-      'aria-haspopup': 'menu',
-      title: between ? 'Model and reasoning effort' : 'Model and reasoning effort: change between turns',
-    },
-    modelIcon(`${s.model} ${modelLabel(s)}`),
-    h('span', { class: 'model-name' }, visibleText(modelLabel(s))),
-    s.effort ? h('span', { class: 'muted' }, ` · ${s.effort}`) : null,
-    icon('chevron'),
-  );
-  picker.addEventListener('click', () => showMenu(picker, modelMenu(ui)));
-  title.appendChild(picker);
   if (s.runtime.version_status === 'unverified')
-    title.appendChild(h('span', { class: 'badge warn', title: `${rt(ui)} ${s.runtime.version} is not verified with this Licode` }, 'not verified'));
-  const button = h('button', { class: 'tool-button', title: 'Session actions', 'aria-label': 'Session actions', 'aria-haspopup': 'menu' }, icon('more'));
+    title.appendChild(h('span', { class: 'badge warn', tooltip: `${rt(ui)} ${s.runtime.version} is not verified with this Licode` }, 'not verified'));
+  const button = h('button', { class: 'tool-button', tooltip: 'Session actions', 'aria-label': 'Session actions', 'aria-haspopup': 'menu' }, icon('more'));
   button.addEventListener('click', () => showMenu(button, sessionActions(ui), 'end'));
   menuBox.appendChild(button);
 }
@@ -740,26 +764,46 @@ function modelMenu(ui: SessionUI): MenuItem[] {
     items.push({ separator: true, label: '' }, { heading: true, label: 'Claude Code (new chat)' });
     items.push({ label: 'Claude Code', image: runtimeIcon('claude-code'), run: () => void startElsewhere({ runtime: 'claude' }) });
   }
-  items.push({ separator: true, label: '' }, { heading: true, label: 'Reasoning effort' });
-  const efforts = ['', ...s.supported_efforts];
-  for (const e of efforts) {
-    items.push({
-      label: e ? e[0]!.toUpperCase() + e.slice(1) : 'Default',
-      checked: (s.effort ?? '') === e,
-      disabled: !between || s.supported_efforts.length === 0,
-      run: async () => {
-        const r = await call('session/setEffort', { session_id: id, effort: e === '' ? null : e });
-        if (!r.ok) notice(ui, 'error', `Reasoning effort: ${errorText(r.error)}`);
-      },
-    });
-  }
   return items;
+}
+
+function effortMenu(ui?: SessionUI): MenuItem[] {
+  const s = ui?.snap;
+  const supported = s ? s.supported_efforts : preferredEfforts();
+  const selected = s ? s.effort ?? '' : preferred.effort;
+  return [
+    { heading: true, label: 'Reasoning effort' },
+    ...['', ...supported].map((e) => ({
+      label: effortLabel(e),
+      checked: selected === e,
+      disabled: (s && s.state !== 'idle') || supported.length === 0,
+      run: async () => {
+        if (ui) {
+          const r = await call('session/setEffort', { session_id: ui.snap.session_id, effort: e || null });
+          if (!r.ok) notice(ui, 'error', `Reasoning effort: ${errorText(r.error)}`);
+        } else {
+          preferred.effort = e;
+          renderWelcome();
+        }
+      },
+    })),
+  ];
+}
+
+function effortLabel(e: string): string {
+  return e ? e[0]!.toUpperCase() + e.slice(1) : 'Default';
+}
+
+function preferredEfforts(): string[] {
+  if (preferred.runtime === 'claude') return ['low', 'medium', 'high', 'xhigh', 'max'];
+  return codexModels.find((m) => preferred.model ? m.value === preferred.model : m.is_default)?.supported_efforts ?? [];
 }
 
 // The welcome screen's picker: which runtime and model new chats use.
 function startMenu(): MenuItem[] {
   const pick = (runtime: RuntimeName, model: string) => {
-    preferred = { runtime, model };
+    preferred = { runtime, model, effort: preferred.effort };
+    if (!preferredEfforts().includes(preferred.effort)) preferred.effort = '';
     renderMain();
   };
   const items: MenuItem[] = [
@@ -797,12 +841,28 @@ interface MenuItem {
   run?: () => void;
 }
 
+function addSessionMenu(row: HTMLElement, actions: () => MenuItem[]): void {
+  const button = h('button', { class: 'tool-button small-icon session-menu', tooltip: 'Session actions', 'aria-label': 'Session actions', 'aria-haspopup': 'menu' }, icon('more'));
+  button.addEventListener('click', () => showMenu(button, actions()));
+  row.addEventListener('contextmenu', (e) => {
+    e.preventDefault();
+    const point = e.clientX || e.clientY ? { x: e.clientX, y: e.clientY } : undefined;
+    showMenu(button, actions(), 'start', point);
+  });
+  row.appendChild(button);
+}
+
 function sessionActions(ui: SessionUI): MenuItem[] {
   const s = ui.snap;
   const items: MenuItem[] = [
+    { label: 'New child session…', icon: 'plus', run: () => void openProject(undefined, undefined, { parent_session_id: s.session_id, runtime: s.runtime.name }) },
     { label: 'Changes…', icon: 'diff', run: () => void openDiff(ui, 'session') },
     { label: 'Usage limits…', icon: 'gauge', run: () => void openSettings('usage') },
   ];
+  if (s.parent_session_id && sessions.has(s.parent_session_id)) {
+    const parent = s.parent_session_id;
+    items.unshift({ label: 'Open parent session', run: () => selectSession(parent) });
+  }
   if (developerMode) items.push({ label: 'Events…', icon: 'events', run: () => openDebug(ui) });
   items.push(
     { separator: true, label: '' },
@@ -824,7 +884,7 @@ function hideMenu(): void {
 }
 
 // A menu under (or above) its button; `align` 'end' lines up right edges.
-function showMenu(anchor: HTMLElement, items: MenuItem[], align: 'start' | 'end' = 'start'): void {
+function showMenu(anchor: HTMLElement, items: MenuItem[], align: 'start' | 'end' = 'start', point?: { x: number; y: number }): void {
   hideMenu();
   const hasChecks = items.some((i) => i.checked !== undefined);
   for (const item of items) {
@@ -845,7 +905,7 @@ function showMenu(anchor: HTMLElement, items: MenuItem[], align: 'start' | 'end'
         'aria-checked': item.checked === undefined ? undefined : String(item.checked),
         class: item.danger ? 'menu-item danger-text' : 'menu-item',
         disabled: item.disabled || !item.run,
-        title: item.detail,
+        tooltip: item.detail,
       },
       item.image ?? (item.icon ? icon(item.icon) : null),
       h('span', { class: 'menu-label' }, visibleText(item.label), item.detail && !item.run ? h('span', { class: 'menu-detail' }, visibleText(item.detail)) : null),
@@ -860,11 +920,12 @@ function showMenu(anchor: HTMLElement, items: MenuItem[], align: 'start' | 'end'
   menuEl.hidden = false;
   const r = anchor.getBoundingClientRect();
   const m = menuEl.getBoundingClientRect();
-  const left = align === 'end' ? r.right - m.width : r.left;
+  const left = point?.x ?? (align === 'end' ? r.right - m.width : r.left);
   menuEl.style.left = `${Math.max(6, Math.min(left, window.innerWidth - m.width - 6))}px`;
-  const below = r.bottom + 4;
-  menuEl.style.top = `${below + m.height > window.innerHeight - 6 ? Math.max(6, r.top - m.height - 4) : below}px`;
+  const below = point?.y ?? r.bottom + 4;
+  menuEl.style.top = `${below + m.height > window.innerHeight - 6 ? Math.max(6, (point?.y ?? r.top - 4) - m.height) : Math.max(6, below)}px`;
   (menuEl.querySelector<HTMLElement>('button[aria-checked="true"]:not(:disabled)') ?? menuEl.querySelector<HTMLElement>('button:not(:disabled)'))?.focus();
+  hideTooltip();
   const onDown = (e: MouseEvent) => {
     if (!menuEl.contains(e.target as Node)) hideMenu();
   };
@@ -880,7 +941,7 @@ function showMenu(anchor: HTMLElement, items: MenuItem[], align: 'start' | 'end'
       next?.focus();
     }
   };
-  setTimeout(() => document.addEventListener('mousedown', onDown), 0);
+  document.addEventListener('mousedown', onDown);
   document.addEventListener('keydown', onKey);
   window.addEventListener('blur', hideMenu);
   menuCleanup = () => {
@@ -890,8 +951,7 @@ function showMenu(anchor: HTMLElement, items: MenuItem[], align: 'start' | 'end'
   };
 }
 
-// The permission mode: a pill in the composer, as Claude Code applies it
-// between turns. The model and effort are in the title bar.
+// The permission mode: a pill in the composer.
 function renderControls(ui: SessionUI): void {
   if (ui.snap.session_id !== current) return;
   renderTitlebar(ui);
@@ -907,7 +967,7 @@ function renderControls(ui: SessionUI): void {
       class: 'pill',
       'aria-haspopup': 'menu',
       'aria-label': `Permission mode: ${currentMode?.title ?? s.mode}`,
-      title: changeable ? 'Permission mode: changes apply between turns' : 'Permission mode: change between turns',
+      tooltip: changeable ? 'Permission mode: changes apply between turns' : 'Permission mode: change between turns',
     },
     icon('shield'),
     h('span', null, visibleText(currentMode?.title ?? s.mode)),
@@ -930,6 +990,9 @@ function renderControls(ui: SessionUI): void {
     ]),
   );
   box.append(pill);
+  if (s.state !== 'idle' || ui.approvals.length || ui.pending !== null) {
+    box.append(h('span', { class: 'composer-status', 'aria-live': 'polite' }, ui.pending !== null ? `Starting ${rt(ui)}…` : stateLabel(s, ui)));
+  }
 }
 
 // ------------------------------------------------------------------ controls panel
@@ -951,13 +1014,13 @@ function renderDetails(ui: SessionUI | undefined): void {
       'div',
       { class: 'details-top' },
       h('h2', null, 'Controls'),
-      h('button', { class: 'tool-button', title: 'Close (Ctrl+Shift+B)', 'aria-label': 'Close controls', onclick: () => togglePanel('details') }, icon('close')),
+      h('button', { class: 'tool-button', tooltip: 'Close (Ctrl+Shift+B)', 'aria-label': 'Close controls', onclick: () => togglePanel('details') }, icon('close')),
     ),
     h('h3', { class: 'details-heading' }, 'Session'),
     group(
       detailRow('folder', visibleText(s.scratch ? 'Private chat folder' : folderName(s.project.launch_dir)), visibleText(s.scratch ? 'Removed when the chat closes' : s.project.launch_dir)),
       detailRow('runtime', `${rt(ui)} ${s.runtime.version}${s.runtime.version_status === "unverified" ? " (not verified)" : ""}`, `${modelLabel(s)}${s.effort ? ` · ${s.effort} effort` : ''}`),
-      detailRow('shield', 'Restricted launch', restricted),
+      detailRow('shield', s.trusted ? 'Trusted launch' : 'Restricted launch', s.trusted ? 'Project instruction files loaded; other configuration inactive' : restricted),
       detailRow('state', h('span', null, h('span', { class: `dot inline state-${ui.approvals.length ? 'waiting' : s.state}` }), stateLabel(s, ui)), plural(s.turn_count, 'turn')),
     ),
     h('h3', { class: 'details-heading' }, 'Changes'),
@@ -984,7 +1047,7 @@ function renderDetails(ui: SessionUI | undefined): void {
       'div',
       { class: 'details-actions' },
       h('button', { disabled: s.state !== 'idle', onclick: () => void compactContext(ui) }, 'Compact context'),
-      h('button', { disabled: s.state === 'busy' || s.state === 'interrupting', title: 'The Session diff keeps its start', onclick: () => void clearConversation(ui) }, 'New conversation'),
+      h('button', { disabled: s.state === 'busy' || s.state === 'interrupting', tooltip: 'The Session diff keeps its start', onclick: () => void clearConversation(ui) }, 'New conversation'),
       h('button', { class: 'danger-outline', onclick: () => void closeSession(s.session_id) }, 'Close session'),
     ),
   );
@@ -1008,9 +1071,88 @@ async function clearConversation(ui: SessionUI): Promise<void> {
   if (!r.ok) notice(ui, 'error', errorText(r.error));
 }
 
-// The rounded composer box: a growing text field over a row with the
-// controls on the left and the send or stop button on the right.
-function composerBox(input: HTMLTextAreaElement, controls: HTMLElement, button: HTMLElement): HTMLElement {
+function promptCommands(runtime: RuntimeName, snap?: SessionSnapshot): PromptCommand[] {
+  const commands: PromptCommand[] = [
+    { name: 'compact', description: 'Compact the current context' },
+    { name: 'clear', description: 'Start a new conversation' },
+  ];
+  if (snap ? snap.modes.some((mode) => mode.mode === 'plan' && mode.available) : runtime === 'claude') {
+    commands.unshift({ name: 'plan', description: 'Switch to Plan mode' });
+  }
+  for (const command of snap?.commands ?? []) {
+    const name = command.name.replace(/^\//, '');
+    if (/^[\w:.-]+$/.test(name) && !commands.some((c) => c.name === name)) commands.push({ ...command, name });
+  }
+  return commands;
+}
+
+async function submitPrompt(ui: SessionUI, text: string, attachments: PromptAttachment[] = []): Promise<BridgeResult> {
+  const session_id = ui.snap.session_id;
+  if (attachments.length) {
+    // Queued before the call: turn_started may arrive before the answer.
+    ui.outgoing.push(attachments);
+    const r = await call('turn/start', { session_id, text, attachments });
+    if (!r.ok) ui.outgoing.splice(ui.outgoing.indexOf(attachments), 1);
+    return r;
+  }
+  switch (text.trim()) {
+    case '/plan': return call('session/setMode', { session_id, mode: 'plan' });
+    case '/compact': return call('session/compact', { session_id });
+    case '/clear': return call('session/clear', { session_id });
+    default: return call('turn/start', { session_id, text });
+  }
+}
+
+// Removes sent attachments from the composer.
+function dropAttachments(ui: SessionUI, sent: PromptAttachment[]): void {
+  if (!sent.length) return;
+  ui.attachments = ui.attachments.filter((a) => !sent.includes(a));
+  updateTray(ui);
+}
+
+function updateTray(ui: SessionUI): void {
+  if (ui.snap.session_id === current) showTray('composer-attachments', () => ui.attachments);
+}
+
+// Draws the attachment row with this id, when it is on screen.
+function showTray(id: string, list: () => PromptAttachment[], tray = document.getElementById(id)): void {
+  if (tray) renderTray(tray, list(), (i) => { list().splice(i, 1); showTray(id, list); });
+}
+
+// The composer's attachment row and its paste and drop handling. `refresh`
+// redraws the row on screen: reading files takes a moment, and the composer
+// may have been drawn again meanwhile.
+function attachmentTray(input: HTMLTextAreaElement, id: string, list: () => PromptAttachment[], refresh: () => void, onError: (message: string) => void): { tray: HTMLElement; wire: (box: HTMLElement) => void } {
+  const tray = h('div', { id, class: 'attachment-list composer-attachments' });
+  showTray(id, list, tray);
+  const add = async (files: File[]) => {
+    const errors = await addFiles(list(), files);
+    refresh();
+    for (const e of errors) onError(e);
+  };
+  return { tray, wire: (box) => acceptFiles(box, input, (files) => void add(files), () => bridge.clipboardFiles()) };
+}
+
+function composerPickers(ui?: SessionUI): HTMLElement {
+  const s = ui?.snap;
+  const label = s ? modelLabel(s) : preferred.runtime === 'codex'
+    ? codexModels.find((m) => m.value === preferred.model)?.display_name || preferred.model || 'Codex'
+    : 'Claude Code';
+  const model = h('button', { class: 'pill composer-model', 'aria-haspopup': 'menu', 'aria-label': `Model: ${label}`, tooltip: 'Model' },
+    s ? modelIcon(`${s.model} ${label}`) : preferred.runtime === 'codex' ? modelIcon(`codex ${label}`) : runtimeIcon('claude-code'),
+    h('span', null, visibleText(label)), icon('chevron'));
+  model.addEventListener('click', () => showMenu(model, ui ? modelMenu(ui) : startMenu(), 'end'));
+  const effort = effortLabel(s ? s.effort ?? '' : preferred.effort);
+  const supported = s ? s.supported_efforts : preferredEfforts();
+  const reasoning = h('button', { class: 'pill composer-effort', 'aria-haspopup': 'menu', 'aria-label': `Reasoning effort: ${effort}`,
+    tooltip: supported.length ? 'Reasoning effort' : 'Reasoning effort is unavailable for this model',
+    disabled: supported.length === 0 || (!!s && s.state !== 'idle') }, effort, icon('chevron'));
+  reasoning.addEventListener('click', () => showMenu(reasoning, effortMenu(ui), 'end'));
+  return h('div', { class: 'composer-pickers' }, model, reasoning);
+}
+
+// The rounded composer box: a growing text field over a row of controls.
+function composerBox(input: HTMLTextAreaElement, controls: HTMLElement, button: HTMLElement, commands: PromptCommand[], pickers: HTMLElement, launch?: HTMLElement, tray?: HTMLElement): HTMLElement {
   input.rows = 1;
   // Grows with its text, up to a third of the window.
   const fit = () => {
@@ -1019,11 +1161,22 @@ function composerBox(input: HTMLTextAreaElement, controls: HTMLElement, button: 
   };
   input.addEventListener('input', fit);
   requestAnimationFrame(fit);
-  return h('div', { class: 'composer-box' }, input, h('div', { class: 'composer-tools' }, controls, button));
+  return h('div', { class: 'composer-box' }, tray ?? null, commandInput(input, commands), h('div', { class: 'composer-tools' }, controls, launch ?? null, h('div', { class: 'composer-right' }, pickers, button)));
 }
 
 function sendButton(disabled: boolean, send: () => void): HTMLElement {
-  return h('button', { class: 'round-button send', title: 'Send (Enter; Shift+Enter for a new line)', 'aria-label': 'Send', disabled, onclick: () => void send() }, icon('send'));
+  return h('button', { class: 'round-button send', tooltip: 'Send (Enter; Shift+Enter for a new line)', 'aria-label': 'Send', disabled, onclick: () => void send() }, icon('send'));
+}
+
+function updateComposerPlaceholder(ui: SessionUI, input = document.querySelector<HTMLTextAreaElement>('#composer-input')): void {
+  if (!input || ui.snap.session_id !== current) return;
+  if (ui.snap.state === 'ended') {
+    input.placeholder = `${rt(ui)} has stopped. Start a new conversation to continue.`;
+  } else if (ui.snap.state === 'idle' && ui.promptSuggestion) {
+    input.placeholder = `${ui.promptSuggestion} · Tab or →`;
+  } else {
+    input.placeholder = 'How can I help you today?';
+  }
 }
 
 function renderComposer(ui: SessionUI): void {
@@ -1040,16 +1193,22 @@ function renderComposer(ui: SessionUI): void {
     'aria-label': `Message to ${rt(ui)}`,
     disabled: s.state === 'ended',
   }) as HTMLTextAreaElement;
-  input.placeholder = s.state === 'ended' ? `${rt(ui)} has stopped. Start a new conversation to continue.` : 'How can I help you today?';
+  updateComposerPlaceholder(ui, input);
   input.value = draft;
+  const attach = attachmentTray(input, 'composer-attachments', () => ui.attachments, () => updateTray(ui), (message) => notice(ui, 'error', message));
   const send = async () => {
     const text = input.value;
-    if (!text.trim() || ui.snap.state !== 'idle') return;
-    const r = await call('turn/start', { session_id: s.session_id, text });
+    const files = ui.attachments.slice();
+    if ((!text.trim() && !files.length) || ui.snap.state !== 'idle') return;
+    const r = await submitPrompt(ui, text, files);
     if (r.ok) {
-      input.value = '';
-      ui.draft = '';
-      input.dispatchEvent(new Event('input'));
+      const active = s.session_id === current ? document.querySelector<HTMLTextAreaElement>('#composer-input') : null;
+      if (active?.value === text) {
+        active.value = '';
+        active.dispatchEvent(new Event('input'));
+      }
+      if (ui.draft === text) ui.draft = '';
+      dropAttachments(ui, files);
     } else {
       notice(ui, 'error', errorText(r.error));
     }
@@ -1058,8 +1217,20 @@ function renderComposer(ui: SessionUI): void {
     const r = await call('turn/interrupt', { session_id: s.session_id });
     if (!r.ok) notice(ui, 'error', errorText(r.error));
   };
+  input.addEventListener('input', () => {
+    if (input.value && ui.promptSuggestion) {
+      ui.promptSuggestion = '';
+      updateComposerPlaceholder(ui, input);
+    }
+  });
   input.addEventListener('keydown', (e) => {
-    if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
+    if (e.isComposing) return;
+    if ((e.key === 'Tab' || e.key === 'ArrowRight') && !e.shiftKey && !e.ctrlKey && !e.altKey && !e.metaKey
+        && !input.value && ui.snap.state === 'idle' && ui.promptSuggestion) {
+      e.preventDefault();
+      input.setRangeText(ui.promptSuggestion, 0, 0, 'end');
+      input.dispatchEvent(new Event('input'));
+    } else if (e.key === 'Enter' && !e.shiftKey) {
       e.preventDefault();
       void send();
     } else if (e.key === 'Escape' && busy) {
@@ -1068,22 +1239,42 @@ function renderComposer(ui: SessionUI): void {
     }
   });
   const button = busy
-    ? h('button', { class: 'round-button stop', title: 'Interrupt the turn (Esc)', 'aria-label': 'Interrupt', disabled: s.state === 'interrupting', onclick: () => void interrupt() }, icon('stop'))
+    ? h('button', { class: 'round-button stop', tooltip: 'Interrupt the turn (Esc)', 'aria-label': 'Interrupt', disabled: s.state === 'interrupting', onclick: () => void interrupt() }, icon('stop'))
     : sendButton(s.state !== 'idle', () => void send());
-  box.append(
-    composerBox(input, h('div', { id: 'session-controls', class: 'session-controls' }), button),
-    h(
-      'div',
-      { class: 'composer-status', 'aria-live': 'polite' },
-      h('span', { class: `dot inline state-${ui.approvals.length ? 'waiting' : s.state}` }),
-      ui.pending ? `Starting ${rt(ui)}…` : stateLabel(s, ui),
-      h('span', { class: 'sep' }, '·'),
-      visibleText(s.scratch ? 'Private chat' : folderName(s.project.launch_dir)),
-      h('span', { class: 'sep' }, '·'),
-      'Restricted launch',
-      busy ? h('span', { class: 'hint' }, 'Esc interrupts') : null,
-    ),
+  const launch = s.scratch ? undefined : h(
+    'button',
+    { class: 'pill launch-mode', 'aria-haspopup': 'menu', tooltip: 'Project launch mode' },
+    h('span', null, s.trusted ? 'Trusted' : 'Restricted'),
+    icon('chevron'),
   );
+  const canSwitch = s.state === 'idle' || s.state === 'ended';
+  const switchTrust = async (trusted: boolean) => {
+    if (s.trusted === trusted) return;
+    const confirmed = await showDialog<boolean>(
+      trusted ? 'Trust this project?' : 'Switch to restricted launch?',
+      (_body, close) => [
+        h('p', null, trusted ? 'Project instruction files will be loaded. Hooks, MCP servers, skills, rules and settings stay inactive.' : 'Project configuration will stay inactive. Any saved trust for this folder will be removed.'),
+        trusted ? sourceList(s.sources.filter((source) => source.kind === 'instructions')) : null,
+        h('p', null, 'Changing launch mode starts a new conversation and clears the current conversation history.'),
+        buttonRow(
+          h('button', { onclick: () => close(false) }, 'Cancel'),
+          h('button', { class: 'primary', onclick: () => close(true) }, trusted ? 'Trust project' : 'Open restricted'),
+        ),
+      ],
+      false,
+    );
+    if (!confirmed) return;
+    const r = await call('session/setTrust', { session_id: s.session_id, trust: trusted ? 'trust_project' : 'open_restricted' });
+    if (!r.ok) notice(ui, 'error', errorText(r.error));
+  };
+  if (launch) launch.addEventListener('click', () => showMenu(launch, [
+    { heading: true, label: 'Project launch mode' },
+    { label: 'Restricted', checked: !s.trusted, disabled: s.trusted && !canSwitch, run: () => void switchTrust(false) },
+    { label: 'Trust project', checked: s.trusted, disabled: !s.trusted && !canSwitch, run: () => void switchTrust(true) },
+  ], 'end'));
+  const composer = composerBox(input, h('div', { id: 'session-controls', class: 'session-controls' }), button, promptCommands(s.runtime.name, s), composerPickers(ui), launch, attach.tray);
+  attach.wire(composer);
+  box.append(composer);
   renderControls(ui);
   if (hadFocus || (s.state !== 'ended' && !ui.approvals.length && !dialogEl.open)) input.focus();
 }
@@ -1099,11 +1290,12 @@ function renderWelcome(): void {
   const input = h('textarea', { id: 'welcome-input', 'aria-label': `Message to ${runtimeTitle(preferred.runtime)}`, disabled: serverDown }) as HTMLTextAreaElement;
   input.placeholder = 'How can I help you today?';
   input.value = draft;
+  const attach = attachmentTray(input, 'welcome-attachments', () => welcomeAttachments, () => showTray('welcome-attachments', () => welcomeAttachments), (message) => void showDialog<void>('Not attached', (_b, close) => [h('p', null, message), buttonRow(h('button', { class: 'primary', onclick: () => close() }, 'OK'))], undefined));
   const send = () => {
     const text = input.value;
-    if (!text.trim() || serverDown) return;
+    if ((!text.trim() && !welcomeAttachments.length) || serverDown) return;
     input.value = '';
-    void newChat(text);
+    void newChat(text, {}, takeWelcomeAttachments());
   };
   input.addEventListener('keydown', (e) => {
     if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
@@ -1111,16 +1303,25 @@ function renderWelcome(): void {
       send();
     }
   });
-  const place = h('div', { class: 'session-controls' }, h('span', { class: 'pill', title: 'Sending starts a chat in a private, empty folder' }, icon('chat'), h('span', null, 'Private chat')));
-  box.append(composerBox(input, place, sendButton(serverDown, send)));
+  const place = h('div', { class: 'session-controls' }, h('span', { class: 'pill', tooltip: 'Chat without a project. Uses an empty temporary folder that is deleted when the chat closes. Messages go to the selected AI provider.' }, icon('chat'), h('span', null, 'Private chat')));
+  const composer = composerBox(input, place, sendButton(serverDown, send), promptCommands(preferred.runtime), composerPickers(), undefined, attach.tray);
+  attach.wire(composer);
+  box.append(composer);
   if (!dialogEl.open) input.focus();
 }
 
 function welcomeDraft(): string {
   const input = document.getElementById('welcome-input') as HTMLTextAreaElement | null;
   const text = input?.value ?? '';
-  if (input) input.value = '';
+  if (input) { input.value = ''; input.dispatchEvent(new Event('input')); }
   return text;
+}
+
+// The welcome screen's attachments, moved to the chat being started.
+function takeWelcomeAttachments(): PromptAttachment[] {
+  const taken = welcomeAttachments.splice(0);
+  showTray('welcome-attachments', () => welcomeAttachments);
+  return taken;
 }
 
 // ------------------------------------------------------------------ transcript
@@ -1133,9 +1334,30 @@ function stickToBottom(ui: SessionUI, fn: () => void): void {
 
 function notice(ui: SessionUI, level: 'info' | 'warn' | 'error', text: string, ...extra: Child[]): void {
   stickToBottom(ui, () => {
-    ui.transcript.appendChild(h('div', { class: `notice ${level}`, role: level === 'error' ? 'alert' : undefined }, visibleText(text), ...extra));
+    const el = h('div', { class: `notice ${level}`, role: level === 'error' ? 'alert' : undefined });
+    if (level === 'error') {
+      const dismiss = h('button', {
+        class: 'tool-button small-icon', tooltip: 'Dismiss error', 'aria-label': 'Dismiss error',
+        onclick: () => {
+          el.remove();
+          updateEmpty(ui);
+        },
+      }, icon('close'));
+      el.append(h('div', { class: 'notice-header' }, h('span', null, visibleText(text)), dismiss));
+    } else {
+      append(el, visibleText(text));
+    }
+    append(el, ...extra);
+    ui.transcript.appendChild(el);
   });
   updateEmpty(ui);
+}
+
+function noticeTurnError(ui: SessionUI, message: string): void {
+  // The runtime reports a dismissed folder picker as an error. Cancellation is silent.
+  if (message === 'folder was not chosen by the person' || ui.turnErrors.has(message)) return;
+  ui.turnErrors.add(message);
+  notice(ui, 'error', message);
 }
 
 function toolSummary(ui: SessionUI, tool: string, input: Record<string, unknown>): string {
@@ -1148,6 +1370,7 @@ function toolSummary(ui: SessionUI, tool: string, input: Record<string, unknown>
   if (s('pattern')) return s('pattern') + (s('path') ? ` in ${relativeTo(base, s('path'))}` : '');
   if (s('url')) return s('url');
   if (s('query')) return s('query');
+  if (tool === 'web_search' && Array.isArray(input.queries)) return input.queries.join(', ');
   if (s('description')) return s('description');
   return '';
 }
@@ -1190,13 +1413,22 @@ function onEvent(ui: SessionUI, e: SessionEvent): void {
       notice(ui, 'info', `${rt(ui)} ${String(e.runtime_version ?? '')} started · model ${String(e.model ?? '')}`);
       break;
     case 'turn_started': {
+      ui.promptSuggestion = '';
+      updateComposerPlaceholder(ui);
       finishStream(ui);
+      ui.turnErrors.clear();
       ui.response = null;
+      const attached = Array.isArray(e.attachments) ? (e.attachments as AttachmentSummary[]) : [];
+      // This window's own prompt: its pictures are still in memory.
+      const sent = attached.length ? ui.outgoing.shift() : undefined;
       if (!ui.title) {
-        const first = String(e.text ?? '').trim().split('\n')[0] ?? '';
+        const first = String(e.text ?? '').trim().split('\n')[0] || String(attached[0]?.name ?? '');
         ui.title = first.length > 80 ? `${first.slice(0, 79)}…` : first;
         renderSidebar();
-        if (ui.snap.session_id === current) document.title = `${visibleText(sessionTitle(ui))} — Licode`;
+        if (ui.snap.session_id === current) {
+          document.title = `${visibleText(sessionTitle(ui))} — Licode`;
+          renderTitlebar(ui);
+        }
       }
       const text = String(e.text ?? '');
       stickToBottom(ui, () =>
@@ -1204,12 +1436,21 @@ function onEvent(ui: SessionUI, e: SessionEvent): void {
           h(
             'div',
             { class: 'msg user' },
-            h('div', { class: 'msg-body' }, visibleText(text)),
+            attached.length ? sentChips(attached, sent?.length === attached.length ? sent : undefined) : null,
+            text.trim() || !attached.length ? h('div', { class: 'msg-body' }, visibleText(text)) : null,
             h('div', { class: 'msg-actions' }, copyButton('tool-button', () => text, copyText, false)),
           ),
         ),
       );
       t.scrollTop = t.scrollHeight;
+      break;
+    }
+    case 'prompt_suggestion': {
+      const input = ui.snap.session_id === current ? document.querySelector<HTMLTextAreaElement>('#composer-input') : null;
+      if (!(input?.value ?? ui.draft) && typeof e.text === 'string') {
+        ui.promptSuggestion = visibleText(e.text);
+        updateComposerPlaceholder(ui, input);
+      }
       break;
     }
     case 'text_delta': {
@@ -1273,6 +1514,11 @@ function onEvent(ui: SessionUI, e: SessionEvent): void {
           responseBody(ui).appendChild(h('div', { class: `tool${e.is_error ? ' error' : ''}` }, ...result));
           return;
         }
+        if (e.input && typeof e.input === 'object') {
+          const input = e.input as Record<string, unknown>;
+          card.querySelector('.tool-panel .json')?.replaceWith(jsonBlock(input));
+          card.querySelector('.tool-summary')!.textContent = visibleText(toolSummary(ui, String(e.tool ?? ''), input));
+        }
         card.querySelector('.tool-panel')!.append(...result);
         card.querySelector('.tool-state')!.textContent = e.is_error ? '· error' : `· ${plural(lines.length, 'line')}`;
         if (e.is_error) {
@@ -1335,7 +1581,7 @@ function onEvent(ui: SessionUI, e: SessionEvent): void {
       break;
     }
     case 'error':
-      notice(ui, 'error', String(e.message ?? 'Error'));
+      noticeTurnError(ui, String(e.message ?? 'Error'));
       break;
     case 'runtime_exited':
       finishStream(ui);
@@ -1397,7 +1643,7 @@ function renderApproval(ui: SessionUI): void {
       {
         class: o.decision === 'deny' ? '' : 'primary',
         'data-key': o.key,
-        title: `Shortcut: ${o.key}`,
+        tooltip: `Shortcut: ${o.key}`,
         onclick: () => void answer(o),
       },
       h('kbd', null, o.key),
@@ -1408,10 +1654,11 @@ function renderApproval(ui: SessionUI): void {
   const card = h(
     'section',
     { class: 'approval', role: 'alertdialog', 'aria-label': `${rt(ui)} asks to use ${a.tool}`, tabindex: -1 },
-    h('div', { class: 'approval-title' }, icon('shield'), h('span', null, `${rt(ui)} asks to use `, h('strong', null, visibleText(a.tool))), a.description ? h('span', { class: 'muted' }, visibleText(a.description)) : null),
+    h('div', { class: 'approval-title' }, icon('shield'), h('span', null, `${rt(ui)} asks to use `, h('strong', null, visibleText(a.tool)))),
     h(
       'div',
       { class: 'approval-body' },
+      a.description ? h('div', { class: 'muted' }, visibleText(a.description)) : null,
       ...approvalDetails(ui, a),
       a.decision_reason ? h('div', { class: 'muted small' }, visibleText(`Reason: ${a.decision_reason}`)) : null,
       ...a.other_suggestions.map((sug) => h('div', { class: 'muted small' }, visibleText(`Not offered (Licode does not change Claude’s settings): ${sug}`))),
@@ -1456,7 +1703,7 @@ async function openDiff(ui: SessionUI, view: 'session' | 'working_tree'): Promis
                 class: key === active ? 'active' : '',
                 'aria-selected': String(key === active),
                 disabled: unavailable,
-                title: unavailable ? ui.snap.working_tree_unavailable_reason : key === 'session' ? 'Net changes since this session started, by anyone' : 'All current Git changes: staged, unstaged and untracked',
+                tooltip: unavailable ? ui.snap.working_tree_unavailable_reason : key === 'session' ? 'Net changes since this session started, by anyone' : 'All current Git changes: staged, unstaged and untracked',
                 onclick: () => {
                   active = key;
                   void load();
@@ -1621,11 +1868,10 @@ function usageStatus(state: ProviderUsage): string {
 }
 
 function usageRow(l: UsageLimit, meter = false): HTMLElement {
-  const reset = h('span', { class: 'reset-tooltip', role: 'tooltip' }, resetLabel(l.resets_at));
-  const row = h('div', { class: 'usage-limit-row', tabindex: 0, 'aria-label': `${limitLabel(l)}, ${remaining(l)}% left, ${resetLabel(l.resets_at)}` },
-    h('span', null, limitLabel(l)), h('span', null, `${remaining(l)}% left`), reset);
-  row.addEventListener('mouseenter', () => { reset.textContent = resetLabel(l.resets_at); });
-  row.addEventListener('focus', () => { reset.textContent = resetLabel(l.resets_at); });
+  const row = h('div', { class: 'usage-limit-row', tabindex: 0, tooltip: resetLabel(l.resets_at), 'aria-label': `${limitLabel(l)}, ${remaining(l)}% left, ${resetLabel(l.resets_at)}` },
+    h('span', null, limitLabel(l)), h('span', null, `${remaining(l)}% left`));
+  row.addEventListener('pointerover', () => { row.dataset.tooltip = resetLabel(l.resets_at); });
+  row.addEventListener('focusin', () => { row.dataset.tooltip = resetLabel(l.resets_at); });
   if (!meter) return row;
   const fill = h('div', { class: 'meter-fill' });
   fill.style.width = `${remaining(l)}%`;
@@ -1635,15 +1881,16 @@ function usageRow(l: UsageLimit, meter = false): HTMLElement {
 }
 
 function creditsRow(u: UsageReport): HTMLElement | null {
-  if (u.credits) return h('div', { class: 'usage-limit-row' }, 'Credits', u.credits.unlimited ? 'Unlimited' : u.credits.balance ? `${u.credits.balance} credits` : u.credits.has_credits ? 'Available' : '0 credits');
+  if (u.credits) return h('div', { class: 'usage-limit-row' }, h('span', null, 'Credits'), h('span', null, u.credits.unlimited ? 'Unlimited' : u.credits.balance ? `${u.credits.balance} credits` : u.credits.has_credits ? 'Available' : '0 credits'));
   if (!u.extra_usage) return null;
   const extra = u.extra_usage;
   const amount = (n: number) => `${n.toFixed(2)}${extra.currency ? ` ${extra.currency}` : ''}`;
   const detail = !extra.enabled ? 'Disabled' : extra.used_amount !== null ? `${amount(extra.used_amount)}${extra.limit_amount !== null ? ` / ${amount(extra.limit_amount)}` : ''}` : 'Enabled';
-  return h('div', { class: 'usage-limit-row' }, 'Extra usage', detail);
+  return h('div', { class: 'usage-limit-row' }, h('span', null, 'Extra usage'), h('span', null, detail));
 }
 
 function renderUsageSettings(box: HTMLElement): void {
+  const expandedModels = new Set(Array.from(box.querySelectorAll<HTMLDetailsElement>('.usage-models[open]'), (el) => el.dataset.group));
   clear(box);
   for (const runtime of ['claude', 'codex'] as const) {
     const state = providerUsage[runtime];
@@ -1668,7 +1915,14 @@ function renderUsageSettings(box: HTMLElement): void {
         card.appendChild(h('h4', null, visibleText(name)));
         if (key === 'shared' || key === 'codex') {
           const sharedModels = state.models.filter((m) => !u.limits.some((l) => l.model && (l.model === m.value || l.model === m.resolved_model)));
-          if (sharedModels.length) card.appendChild(h('p', { class: 'muted small usage-models' }, visibleText(sharedModels.map((m) => m.display_name || m.value).join(' · '))));
+          if (sharedModels.length) {
+            const group = `${runtime}:${key}`;
+            const models = h('details', { class: 'usage-models muted small', 'data-group': group },
+              h('summary', null, `Shared by ${plural(sharedModels.length, 'model')}`),
+              h('ul', null, ...sharedModels.map((m) => h('li', null, visibleText(m.display_name || m.value)))));
+            models.open = expandedModels.has(group);
+            card.appendChild(models);
+          }
         }
         for (const l of limits) card.appendChild(usageRow(l, true));
       }
@@ -1691,22 +1945,18 @@ function placeUsageOverlay(el: HTMLElement): void {
 function renderUsageIndicator(): void {
   const active = activeUsage();
   const button = $('#usage-indicator');
-  const tooltip = $('#usage-tooltip');
   const popup = $('#usage-popup');
-  const pct = active.limits.length ? Math.min(...active.limits.map(remaining)) : null;
+  const used = active.limits.length ? Math.max(0, Math.min(100, Math.max(...active.limits.map((l) => l.used_percent)))) : null;
   clear(button);
   const ring = h('span', { class: 'usage-ring', 'aria-hidden': 'true' });
-  ring.style.setProperty('--remaining', `${pct ?? 0}%`);
-  ring.classList.toggle('unknown', pct === null);
-  ring.classList.toggle('low', pct !== null && pct <= 20);
+  ring.style.setProperty('--used', `${used ?? 0}%`);
+  ring.classList.toggle('critical', used !== null && used >= 90);
+  ring.classList.toggle('warning', used !== null && used >= 75 && used < 90);
   button.appendChild(ring);
-  button.setAttribute('aria-label', `${active.label} usage${pct === null ? '' : `, ${pct}% remaining`}`);
-  clear(tooltip);
-  if (active.limits.length) {
-    for (const l of active.limits) tooltip.appendChild(h('div', null, `${limitLabel(l)} · ${remaining(l)}% remaining`));
-    if (active.state.error) tooltip.appendChild(h('div', { class: 'muted small' }, 'Refresh failed · last reported usage'));
-  } else tooltip.appendChild(h('div', null, visibleText(usageStatus(active.state))));
-  if (!tooltip.hidden) placeUsageOverlay(tooltip);
+  button.setAttribute('aria-label', `${active.label} usage${used === null ? '' : `, ${Number(used.toFixed(1))}% used`}`);
+  const hints = active.limits.length ? active.limits.map((l) => `${limitLabel(l)} · ${remaining(l)}% remaining`) : [visibleText(usageStatus(active.state))];
+  if (active.limits.length && active.state.error) hints.push('Refresh failed · last reported usage');
+  button.dataset.tooltip = popup.hidden ? hints.join('\n') : '';
   if (popup.hidden) return;
   clear(popup);
   const u = active.state.report;
@@ -1725,26 +1975,21 @@ function updateUsageViews(): void {
 }
 
 function closeUsagePopup(): void {
-  $('#usage-popup').hidden = true;
+  const popup = $('#usage-popup');
+  if (popup.hidden) return;
+  popup.hidden = true;
   $('#usage-indicator').setAttribute('aria-expanded', 'false');
+  renderUsageIndicator();
 }
 
 function initUsageIndicator(): void {
   const button = $('#usage-indicator');
-  const tooltip = $('#usage-tooltip');
   const popup = $('#usage-popup');
-  const showTooltip = () => {
-    if (!popup.hidden) return;
-    tooltip.hidden = false;
-    renderUsageIndicator();
-    void refreshUsage(activeUsage().runtime);
-  };
-  button.addEventListener('mouseenter', showTooltip);
-  button.addEventListener('focus', showTooltip);
-  button.addEventListener('mouseleave', () => { tooltip.hidden = true; });
-  button.addEventListener('blur', () => { tooltip.hidden = true; });
+  const refresh = () => { if (popup.hidden) void refreshUsage(activeUsage().runtime); };
+  button.addEventListener('mouseenter', refresh);
+  button.addEventListener('focus', refresh);
   button.addEventListener('click', () => {
-    tooltip.hidden = true;
+    hideTooltip();
     if (!popup.hidden) { closeUsagePopup(); return; }
     popup.hidden = false;
     button.setAttribute('aria-expanded', 'true');
@@ -1758,7 +2003,8 @@ function initUsageIndicator(): void {
     if (e.key === 'Escape' && !popup.hidden) { closeUsagePopup(); button.focus(); }
   });
   window.addEventListener('resize', () => { if (!popup.hidden) placeUsageOverlay(popup); });
-  window.addEventListener('blur', () => { closeUsagePopup(); tooltip.hidden = true; });
+  window.addEventListener('blur', closeUsagePopup);
+  renderUsageIndicator();
   setInterval(() => { if (!document.hidden) void refreshUsage(activeUsage().runtime); }, usageRefreshMs);
 }
 
@@ -2021,7 +2267,7 @@ async function refreshCodex(): Promise<void> {
   if (!r.ok) return;
   codexUsable = !!(r.result.found && (r.result.version_status === 'verified' || r.result.version_status === 'unverified') && r.result.auth?.logged_in);
   codexModels = r.result.models ?? [];
-  if (!current) renderTitlebar(undefined);
+  if (!current) renderWelcome();
 }
 
 async function refreshWelcome(): Promise<void> {
@@ -2065,6 +2311,9 @@ function onNotification(n: Notification): void {
     void openPending();
     return;
   }
+  if (n.method === 'session/updated' && p.session?.creator_session_id && !sessions.has(p.session.session_id)) {
+    registerSession(p.session as SessionSnapshot);
+  }
   const ui = typeof p.session_id === 'string' ? sessions.get(p.session_id) : p.session ? sessions.get(p.session.session_id) : undefined;
   if (!ui) return;
   switch (n.method) {
@@ -2104,10 +2353,14 @@ function onNotification(n: Notification): void {
     case 'turn/finished':
       finishStream(ui);
       ui.response?.classList.add('done');
+      if (p.status === 'success' && ui.snap.runtime.name === 'codex' && ui.response?.querySelector('.msg-body')) {
+        const input = ui.snap.session_id === current ? document.querySelector<HTMLTextAreaElement>('#composer-input') : null;
+        if (!(input?.value ?? ui.draft)) ui.promptSuggestion = 'What would you do next?';
+      }
       void refreshChanges(ui);
       void refreshUsage(ui.snap.runtime.name, true);
       if (p.status === 'interrupted') notice(ui, 'warn', 'Interrupted.');
-      else if (p.status !== 'success') notice(ui, 'error', p.error_message || 'The turn ended with an error.');
+      else if (p.status !== 'success') noticeTurnError(ui, p.error_message || 'The turn ended with an error.');
       break;
     case 'session/ended': {
       ui.approvals = [];
@@ -2125,6 +2378,7 @@ function onNotification(n: Notification): void {
     }
     case 'session/cleared':
       ui.title = '';
+      ui.promptSuggestion = '';
       renderSidebar();
       if (ui.snap.session_id === current) renderMain();
       clear(ui.transcript);
@@ -2134,6 +2388,7 @@ function onNotification(n: Notification): void {
       ui.responseText = [];
       ui.approvals = [];
       ui.events = [];
+      ui.turnErrors.clear();
       ui.usage = null;
       notice(ui, 'info', 'New conversation. The Session diff still compares with the start of this session.');
       break;
@@ -2186,7 +2441,7 @@ function togglePanel(which: 'sidebar' | 'details'): void {
   if (which === 'sidebar') {
     document.body.classList.toggle('hide-sidebar');
     closeUsagePopup();
-    $('#usage-tooltip').hidden = true;
+    hideTooltip();
   }
   else document.body.classList.toggle('show-details');
   updatePanelButtons();
@@ -2309,6 +2564,7 @@ function initSidebarResize(): void {
 
 function init(): void {
   bridge.onNotification(onNotification);
+  initTooltips();
   void titleBar.start();
   $('#toggle-sidebar').append(icon('sidebar'));
   $('#toggle-details').append(icon('sliders'));
@@ -2327,7 +2583,7 @@ function init(): void {
   initSidebarResize();
   initUsageIndicator();
   $('#open-project').addEventListener('click', () => void openProject());
-  $('#welcome-place').addEventListener('click', () => void openProject(undefined, welcomeDraft()));
+  $('#welcome-place').addEventListener('click', () => void openProject(undefined, welcomeDraft(), {}, takeWelcomeAttachments()));
   $('#new-chat').addEventListener('click', () => void newChat());
   $('#search-sessions').addEventListener('click', () => openSearch());
   $('#user-menu').addEventListener('click', (e) => userMenu(e.currentTarget as HTMLElement));

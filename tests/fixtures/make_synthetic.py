@@ -146,10 +146,11 @@ MODELS = [
 ]
 
 
-def init_response(mode="default", models=None):
+def init_response(mode="default", models=None, commands=None):
     return {"type": "control_response", "response": {"subtype": "success", "request_id": "init-1", "response": {
         "models": MODELS if models is None else models, "current_permission_mode": mode,
-        "claude_code_version": "2.1.346", "account": "[ACCOUNT]"}}}
+        "claude_code_version": "2.1.346", "account": "[ACCOUNT]",
+        **({"commands": commands} if commands is not None else {})}}}
 
 
 def delta(text):
@@ -184,7 +185,7 @@ SUGGESTIONS = [{"type": "setMode", "mode": "acceptEdits", "destination": "sessio
 
 write("synthetic-interactive", "two turns: streamed wide text, an Edit approval, then set_model and set_permission_mode", [
     ("in", {"type": "control_request", "request_id": "init-1", "request": {"subtype": "initialize"}}),
-    ("out", init_response()),
+    ("out", init_response(commands=[{"name": "review", "description": "Review changes", "argumentHint": "[path]"}])),
     USER,
     ("out", init()),
     ("out", delta("Hello 世界, ")),
@@ -208,6 +209,19 @@ write("synthetic-interactive", "two turns: streamed wide text, an Edit approval,
     ("out", {"type": "system", "subtype": "status", "status": None, "permissionMode": "acceptEdits", "session_id": SESSION}),
     ("out", {"type": "control_response", "response": {"subtype": "success", "request_id": "mode-1",
                                                       "response": {"mode": "acceptEdits"}}}),
+], 0)
+
+# Auto mode can change only after the active turn completes.
+write("synthetic-auto-between-turns", "switch to Auto after a turn", handshake() + [
+    ("out", init()),
+    ("out", tool_use("toolu_auto", "Edit", edit_input)),
+    ("out", can_use_tool("perm-auto", "toolu_auto", "Edit", edit_input, SUGGESTIONS)),
+    ("in", {"type": "control_response"}),
+    ("out", tool_result("toolu_auto", "Done.")),
+    ("out", result(result="Done.")),
+    ("in", {"type": "control_request", "request": {"subtype": "set_permission_mode", "mode": "auto"}}),
+    ("out", {"type": "system", "subtype": "status", "status": None, "permissionMode": "auto", "session_id": SESSION}),
+    ("out", {"type": "control_response", "response": {"subtype": "success", "request_id": "mode-1", "response": {"mode": "auto"}}}),
 ], 0)
 
 # An approval whose "allow, then Accept edits" choice switches the mode when
@@ -317,4 +331,12 @@ write("synthetic-effort", "per-model effort capabilities and apply_flag_settings
     ("in", {"type": "control_request", "request": {"subtype": "set_model"}}),
     ("out", {"type": "control_response", "response": {"subtype": "success", "request_id": "m-2",
                                                       "response": {"model": "claude-haiku-4-5-20251001"}}}),
+], 0)
+
+# A prompt with a pasted picture and text file: the user line carries content
+# blocks (the test reads them from the fake's stdin log).
+write("synthetic-attachments", "one turn whose prompt has image and text attachments", handshake() + [
+    ("out", init()),
+    ("out", assistant_text("I see a picture and a file.")),
+    ("out", result(result="I see a picture and a file.")),
 ], 0)

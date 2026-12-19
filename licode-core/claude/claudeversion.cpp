@@ -68,8 +68,9 @@ ClaudeModeSupport claudeInteractiveModeSupport(PermissionMode mode)
     ClaudeModeSupport s = claudeHeadlessModeSupport(mode);
     switch (mode) {
     case PermissionMode::Auto:
-        s.reason = QStringLiteral("Auto is not verified yet: only an allowed action was observed, never one its "
-                                  "reviewer blocks (docs/capabilities.md, E05)");
+        // Interactive users can select Claude’s reviewer and answer host approvals.
+        s.supported = true;
+        s.reason.clear();
         break;
     default:
         break;

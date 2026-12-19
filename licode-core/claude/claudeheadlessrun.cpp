@@ -71,6 +71,8 @@ QStringList ClaudeHeadlessRun::claudeArguments(const ClaudeRunOptions &o)
     // Text deltas, as in the recorded streaming case (e05-interrupt-stream).
     if (o.includePartialMessages)
         args << QStringLiteral("--include-partial-messages");
+    if (o.includePromptSuggestions)
+        args << QStringLiteral("--prompt-suggestions");
     if (!o.model.isEmpty())
         args << QStringLiteral("--model") << o.model;
     if (o.effort)

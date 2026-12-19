@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: 2026 Licode contributors
 
 #include "agentsession.h"
+#include "redactor.h"
 
 namespace licode {
 
@@ -37,6 +38,29 @@ QualifiedModel splitQualifiedModel(const QString &value)
             return {r, value.mid(colon + 1)};
     }
     return {std::nullopt, value};
+}
+
+QJsonObject attachmentSummary(const PromptAttachment &attachment)
+{
+    QJsonObject o{{QStringLiteral("type"), attachment.kind == PromptAttachment::Kind::Image ? QStringLiteral("image") : QStringLiteral("text")},
+                  {QStringLiteral("name"), Redactor::redact(attachment.name)},
+                  {QStringLiteral("bytes"), attachment.bytes}};
+    if (!attachment.mediaType.isEmpty())
+        o.insert(QStringLiteral("media_type"), attachment.mediaType);
+    return o;
+}
+
+QJsonArray attachmentSummaries(const QList<PromptAttachment> &attachments)
+{
+    QJsonArray out;
+    for (const PromptAttachment &a : attachments)
+        out.append(attachmentSummary(a));
+    return out;
+}
+
+QString attachmentText(const PromptAttachment &attachment)
+{
+    return QStringLiteral("<attached_file name=\"%1\">\n%2\n</attached_file>").arg(attachment.name, attachment.data);
 }
 
 } // namespace licode

@@ -36,6 +36,8 @@ const PATHS: Record<string, string[]> = {
   user: ['M12 12a3.5 3.5 0 1 0 0-7 3.5 3.5 0 0 0 0 7z', 'M5.5 19.5c.8-3.2 3.4-5 6.5-5s5.7 1.8 6.5 5'],
   sparkle: ['M12 3.5c.6 4.4 3.6 7.6 8 8.5-4.4.9-7.4 4.1-8 8.5-.6-4.4-3.6-7.6-8-8.5 4.4-.9 7.4-4.1 8-8.5z'],
   'chevron-right': ['M10 8l4 4-4 4'],
+  file: ['M6.5 3.5h7.5l4 4v13h-11.5z', 'M13.5 3.5v4.5h4.5'],
+  image: ['M4.5 5.5h15v13h-15z', 'M4.5 15.5l4-4 3.5 3.5 2.5-2.5 5 4.5', 'M15 9.5h.01'],
 };
 
 export function icon(name: keyof typeof PATHS | string, label?: string): SVGSVGElement {

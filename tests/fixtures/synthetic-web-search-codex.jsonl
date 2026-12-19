@@ -1,0 +1,11 @@
+{"fixture":"synthetic-web-search-codex","runtime":"codex","synthetic":true}
+{"seq":1,"dir":"in","msg":{"id":1,"method":"turn/start","params":{"threadId":"fake-thread-1"}}}
+{"seq":2,"dir":"out","msg":{"id":1,"result":{"turn":{"id":"search-turn","status":"inProgress","items":[],"error":null}}}}
+{"seq":3,"dir":"out","msg":{"method":"turn/started","params":{"threadId":"fake-thread-1","turn":{"id":"search-turn","status":"inProgress","items":[],"error":null}}}}
+{"seq":4,"dir":"out","msg":{"method":"item/started","params":{"threadId":"fake-thread-1","turnId":"search-turn","item":{"type":"webSearch","id":"w1","query":"","action":null}}}}
+{"seq":5,"dir":"out","msg":{"method":"item/completed","params":{"threadId":"fake-thread-1","turnId":"search-turn","item":{"type":"webSearch","id":"w1","query":"Qt documentation","action":{"type":"search","query":"Qt documentation"},"results":[{"title":"Qt","url":"https://doc.qt.io/","api_key":"fixture-secret"}]}}}}
+{"seq":6,"dir":"out","msg":{"method":"item/started","params":{"threadId":"fake-thread-1","turnId":"search-turn","item":{"type":"webSearch","id":"w2","query":"","action":null}}}}
+{"seq":7,"dir":"out","msg":{"method":"item/completed","params":{"threadId":"fake-thread-1","turnId":"search-turn","item":{"type":"webSearch","id":"w2","query":"","action":{"type":"search","query":null,"queries":["QJsonObject","QJsonArray"]}}}}}
+{"seq":8,"dir":"out","msg":{"method":"item/started","params":{"threadId":"fake-thread-1","turnId":"search-turn","item":{"type":"webSearch","id":"w3","query":"","action":null}}}}
+{"seq":9,"dir":"out","msg":{"method":"item/completed","params":{"threadId":"fake-thread-1","turnId":"search-turn","item":{"type":"webSearch","id":"w3","query":"","action":{"type":"openPage","url":"https://doc.qt.io/"},"results":null}}}}
+{"seq":10,"dir":"out","msg":{"method":"turn/completed","params":{"threadId":"fake-thread-1","turn":{"id":"search-turn","status":"completed","items":[],"error":null}}}}

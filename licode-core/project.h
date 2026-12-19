@@ -47,6 +47,11 @@ QList<ProjectSource> inspectClaudeSources(const ProjectLocation &project);
 // the project root.
 QList<ProjectSource> inspectCodexSources(const ProjectLocation &project);
 
+// Read a bounded snapshot of the discovered project instruction files.
+// Executable configuration is never read here. On failure, returns false.
+bool readProjectInstructions(const ProjectLocation &project, const QList<ProjectSource> &sources,
+                             QString *instructions, QString *error);
+
 // Repository skill folders among the Codex sources. Codex loads them even
 // in an untrusted folder, with no switch to turn them off, so Licode cannot
 // open such a project restricted with Codex (docs/design.md).

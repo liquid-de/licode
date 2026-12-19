@@ -43,7 +43,9 @@ import {
   WindowState,
 } from '../shared/protocol';
 import { AppServerClient } from './appserver';
+import { readClipboardFiles } from './clipboardfiles';
 import { readDecoration } from './decoration';
+import { loadWindowState, trackWindowState } from './windowstate';
 import { BridgeRejection, validateRequest } from './validate';
 
 export const APP_ORIGIN = 'licode://app';
@@ -288,6 +290,11 @@ export class Desktop {
       clipboard.writeText(text);
       return true;
     });
+    // Only while the window has focus: a paste is the person's own action.
+    ipcMain.handle('licode:clipboardFiles', (event) => {
+      if (!this.senderAllowed(event) || !this.window?.isFocused()) return [];
+      return readClipboardFiles();
+    });
     ipcMain.handle('licode:decoration', (event) => {
       if (!this.senderAllowed(event)) return null;
       return this.currentDecoration();
@@ -406,9 +413,11 @@ export class Desktop {
       devTools: this.options.devTools === true,
     };
     this.webPreferences = webPreferences;
+    const saved = loadWindowState();
     const windowOptions: Electron.BrowserWindowConstructorOptions = {
-      width: 1180,
-      height: 820,
+      width: saved.width,
+      height: saved.height,
+      ...(saved.x !== undefined && saved.y !== undefined ? { x: saved.x, y: saved.y } : {}),
       minWidth: 720,
       minHeight: 480,
       show: false,
@@ -423,6 +432,7 @@ export class Desktop {
     this.windowOptions = windowOptions;
     const win = new BrowserWindow(windowOptions);
     this.window = win;
+    trackWindowState(win, saved);
     for (const e of ['focus', 'blur', 'maximize', 'unmaximize', 'enter-full-screen', 'leave-full-screen'] as const)
       win.on(e as 'focus', () => this.sendWindowState());
     win.on('focus', () => this.recheckDecoration());

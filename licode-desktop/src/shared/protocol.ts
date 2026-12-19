@@ -75,10 +75,19 @@ export interface Approval {
 
 export type SessionState = 'starting' | 'idle' | 'busy' | 'interrupting' | 'ended';
 
+export interface PromptCommand {
+  name: string;
+  description: string;
+  argument_hint?: string;
+}
+
 export interface SessionSnapshot {
   session_id: string;
+  parent_session_id?: string | null;
+  creator_session_id?: string | null;
   label: string;
   scratch: boolean;
+  trusted: boolean;
   project: { launch_dir: string; git_root: string };
   sources: ProjectSource[];
   runtime: { name: RuntimeName; version: string; version_status: VersionStatus; session_id?: string };
@@ -91,6 +100,7 @@ export interface SessionSnapshot {
   model: string;
   models: ModelInfo[];
   models_reported: boolean;
+  commands?: PromptCommand[];
   effort: string | null;
   supported_efforts: string[];
   open_approvals: Approval[];
@@ -113,6 +123,41 @@ export interface SessionEvent {
   tokens_after?: number;
   [key: string]: unknown;
 }
+
+// A picture or text file sent with `turn/start` (`attachments`): an image
+// carries base64 `data`, a text file its `text`. `turn_started` events list
+// only `{type, name, media_type?, bytes}`.
+export interface PromptAttachment {
+  type: 'image' | 'text';
+  name: string;
+  media_type?: string;
+  data?: string;
+  text?: string;
+}
+
+export interface AttachmentSummary {
+  type: 'image' | 'text';
+  name: string;
+  media_type?: string;
+  bytes: number;
+}
+
+// The server's limits (docs/app-server.md, turn/start), checked again by the
+// main process before a request leaves the app.
+export const ATTACHMENT_LIMITS = {
+  count: 10,
+  imageBase64Chars: 5 * 1024 * 1024,
+  textChars: 512 * 1024,
+  totalChars: 8 * 1024 * 1024,
+  imageTypes: ['image/png', 'image/jpeg', 'image/gif', 'image/webp'],
+} as const;
+
+// A file copied in a file manager, read by the main process for a paste.
+export interface ClipboardFile {
+  name: string;
+  data: Uint8Array;
+}
+export const MAX_CLIPBOARD_FILE_BYTES = 32 * 1024 * 1024;
 
 export interface DiffHunk {
   old_start: number;
@@ -259,6 +304,8 @@ export interface LicodeBridge {
   windowControl(action: WindowAction): Promise<boolean>;
   // Puts text on the clipboard (at most MAX_COPY_CHARS characters).
   copyText(text: string): Promise<boolean>;
+  // Files copied in a file manager (the clipboard's file URLs), for a paste.
+  clipboardFiles(): Promise<ClipboardFile[]>;
 }
 
 export const MAX_COPY_CHARS = 1024 * 1024;

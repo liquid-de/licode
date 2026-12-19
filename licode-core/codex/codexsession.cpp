@@ -116,8 +116,13 @@ QJsonObject toolInput(const QJsonObject &item)
         return {{QStringLiteral("server"), str(item, "server")},
                 {QStringLiteral("tool"), str(item, "tool")},
                 {QStringLiteral("arguments"), Redactor::redact(item.value(QStringLiteral("arguments")))}};
-    if (type == QLatin1String("webSearch"))
-        return {{QStringLiteral("query"), Redactor::redact(str(item, "query"))}};
+    if (type == QLatin1String("webSearch")) {
+        QJsonObject input = item.value(QStringLiteral("action")).toObject();
+        const QString query = str(item, "query");
+        if (str(input, "query").isEmpty() && !query.isEmpty())
+            input.insert(QStringLiteral("query"), query);
+        return Redactor::redact(input).toObject();
+    }
     return {};
 }
 
@@ -622,11 +627,20 @@ void CodexSession::handleItem(bool completed, const QJsonObject &item)
                                      {QStringLiteral("input"), toolInput(item)}});
         return;
     }
-    m_items.remove(id);
-    const QString status = str(item, "status");
+    const QJsonObject started = m_items.take(id);
+    const bool webSearch = type == QLatin1String("webSearch");
+    // WebSearchThreadItem has no status; item/completed is its completion signal.
+    const QString status = webSearch ? QStringLiteral("completed") : str(item, "status");
     QString output = str(item, "aggregatedOutput");
     if (type == QLatin1String("mcpToolCall") && item.value(QStringLiteral("result")).isObject())
         output = QString::fromUtf8(QJsonDocument(item.value(QStringLiteral("result")).toObject()).toJson(QJsonDocument::Compact));
+    if (webSearch) {
+        const QJsonValue results = item.value(QStringLiteral("results"));
+        if (results.isArray())
+            output = QString::fromUtf8(QJsonDocument(Redactor::redact(results).toArray()).toJson()).trimmed();
+        else
+            output = QStringLiteral("No result details reported by Codex.");
+    }
     const bool truncated = output.size() > kMaxToolOutputChars;
     if (truncated)
         output.truncate(kMaxToolOutputChars);
@@ -639,6 +653,11 @@ void CodexSession::handleItem(bool completed, const QJsonObject &item)
         data.insert(QStringLiteral("exit_code"), item.value(QStringLiteral("exitCode")));
     if (type == QLatin1String("fileChange"))
         data.insert(QStringLiteral("paths"), changedPaths(item));
+    if (webSearch) {
+        const QJsonObject input = toolInput(item);
+        if (!input.isEmpty() && input != toolInput(started))
+            data.insert(QStringLiteral("input"), input);
+    }
     if (truncated)
         data.insert(QStringLiteral("truncated"), true);
     if (status == QLatin1String("declined"))
@@ -766,7 +785,7 @@ void CodexSession::closeApprovals(const QString &reason)
     }
 }
 
-void CodexSession::beginTurn(const QString &text, bool compact)
+void CodexSession::beginTurn(const QString &text, bool compact, const QList<PromptAttachment> &attachments)
 {
     m_compactionRequested = compact;
     m_compactionSeen = false;
@@ -780,18 +799,31 @@ void CodexSession::beginTurn(const QString &text, bool compact)
     m_deltaSeen = false;
     m_interruptRequested = false;
     m_interruptPending = false;
-    record(EventType::TurnStarted, {{QStringLiteral("turn"), m_turns}, {QStringLiteral("text"), Redactor::redact(text)}});
+    QJsonObject started{{QStringLiteral("turn"), m_turns}, {QStringLiteral("text"), Redactor::redact(text)}};
+    if (!attachments.isEmpty())
+        started.insert(QStringLiteral("attachments"), attachmentSummaries(attachments));
+    record(EventType::TurnStarted, started);
 }
 
-bool CodexSession::sendPrompt(const QString &text)
+bool CodexSession::sendPrompt(const QString &text, const QList<PromptAttachment> &attachments)
 {
-    if (m_state != State::Idle || m_options.usageOnly || text.trimmed().isEmpty())
+    if (m_state != State::Idle || m_options.usageOnly || (text.trimmed().isEmpty() && attachments.isEmpty()))
         return false;
-    beginTurn(text, false);
+    beginTurn(text, false, attachments);
     const CodexModeSupport support = codexModeSupport(m_options.mode, !m_options.headless);
+    // Attachments first, then the text. Pictures go as data URLs (UserInput "image").
+    QJsonArray input;
+    for (const PromptAttachment &a : attachments) {
+        if (a.kind == PromptAttachment::Kind::Image)
+            input.append(QJsonObject{{QStringLiteral("type"), QStringLiteral("image")},
+                                     {QStringLiteral("url"), QStringLiteral("data:%1;base64,%2").arg(a.mediaType, a.data)}});
+        else
+            input.append(QJsonObject{{QStringLiteral("type"), QStringLiteral("text")}, {QStringLiteral("text"), attachmentText(a)}});
+    }
+    if (!text.trimmed().isEmpty() || attachments.isEmpty())
+        input.append(QJsonObject{{QStringLiteral("type"), QStringLiteral("text")}, {QStringLiteral("text"), text}});
     QJsonObject params{{QStringLiteral("threadId"), m_threadId},
-                       {QStringLiteral("input"), QJsonArray{QJsonObject{{QStringLiteral("type"), QStringLiteral("text")},
-                                                                        {QStringLiteral("text"), text}}}},
+                       {QStringLiteral("input"), input},
                        // Granted per turn, never at thread start (E04).
                        {QStringLiteral("approvalPolicy"), support.approvalPolicy},
                        {QStringLiteral("sandboxPolicy"), QJsonObject{{QStringLiteral("type"), support.sandbox}}}};

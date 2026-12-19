@@ -418,8 +418,6 @@ private Q_SLOTS:
         QVERIFY(pty.waitFor("not one of the models", 10000, mark));
         pty.type("/model sonnet\r");
         QVERIFY(pty.waitFor("Model: claude-sonnet-5-5", 10000, mark));
-        pty.type("/permissions auto\r");
-        QVERIFY(pty.waitFor("auto is unavailable", 10000, mark));
         pty.type("/permissions accept-edits\r");
         QVERIFY(pty.waitFor("Permission mode: Accept edits", 10000, mark));
         QVERIFY(pty.waitFor("· Accept edits ·", 10000, mark)); // status line follows
@@ -807,10 +805,6 @@ private Q_SLOTS:
         QVERIFY(pty.start({QStringLiteral("--permission-mode"), QStringLiteral("bypass")},
                           fixtureEnv(sb, synthetic("synthetic-interactive.jsonl")), sb.project));
         QCOMPARE(pty.waitExit(), 3);
-        Pty pty2;
-        QVERIFY(pty2.start({QStringLiteral("--permission-mode"), QStringLiteral("auto")},
-                           fixtureEnv(sb, synthetic("synthetic-interactive.jsonl")), sb.project));
-        QCOMPARE(pty2.waitExit(), 6);
     }
 
     // ---------------------------------------------- terminal restoration

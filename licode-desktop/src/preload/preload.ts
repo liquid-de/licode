@@ -25,6 +25,7 @@ const bridge: LicodeBridge = {
   windowState: () => ipcRenderer.invoke('licode:windowState'),
   windowControl: (action) => ipcRenderer.invoke('licode:windowControl', String(action)),
   copyText: (text) => ipcRenderer.invoke('licode:copyText', String(text)),
+  clipboardFiles: () => ipcRenderer.invoke('licode:clipboardFiles'),
 };
 
 contextBridge.exposeInMainWorld('licode', Object.freeze(bridge));
