@@ -10,6 +10,9 @@
 #include "diff/workspacesnapshot.h"
 #include "diffrender.h"
 #include "launch.h"
+
+#include "codex/codexsession.h"
+#include "import/runtimestores.h"
 #include "output.h"
 #include "redactor.h"
 #include "terminal/commandcompleter.h"
@@ -144,7 +147,7 @@ using Choice = ApprovalOption;
 class InteractiveApp : public QObject
 {
 public:
-    InteractiveApp(const Request &req, ClaudeLaunch launch)
+    InteractiveApp(const Request &req, RuntimeLaunch launch)
         : m_req(req)
         , m_launch(std::move(launch))
         , m_screen([](const QByteArray &b) { termio::write(b); }, termio::columns())
@@ -217,49 +220,73 @@ private:
 
     void startSession()
     {
-        ClaudeRunOptions opts;
-        opts.executable = m_launch.executable;
-        opts.workingDirectory = m_launch.project.launchDir;
-        opts.mode = m_mode;
-        opts.model = m_chosenModel.isEmpty() ? m_req.model : m_chosenModel;
-        opts.effort = m_effort;
-        opts.environment = m_launch.environment.environment;
-        m_session = std::make_unique<ClaudeSession>(opts);
-        ClaudeSession *s = m_session.get();
-        connect(s, &ClaudeSession::eventRecorded, this, [this](const Event &e) { onEvent(e); });
-        connect(s, &ClaudeSession::ready, this, [this] { onReady(); });
-        connect(s, &ClaudeSession::turnFinished, this, [this](const ClaudeTurnOutcome &o) { onTurnFinished(o); });
-        connect(s, &ClaudeSession::approvalRequested, this, [this](const ClaudeApproval &a) { onApproval(a); });
-        connect(s, &ClaudeSession::approvalClosed, this, [this](const QString &id, const QString &reason) {
+        // --resume continues the imported conversation once; /clear starts
+        // a new one.
+        const QString resume = m_resumeUsed ? QString() : m_req.resumeId;
+        m_resumeUsed = true;
+        const QString model = m_chosenModel.isEmpty() ? m_req.model : m_chosenModel;
+        if (m_launch.runtime == Runtime::Codex) {
+            CodexRunOptions opts;
+            opts.executable = m_launch.executable;
+            opts.workingDirectory = m_launch.project.launchDir;
+            opts.untrustedRoots = m_launch.codexUntrustedRoots;
+            opts.extraSkillRoots = m_launch.codexExtraSkillRoots;
+            opts.mode = m_mode;
+            opts.model = model;
+            opts.systemPrompt = m_launch.systemPrompt();
+            opts.effort = m_effort;
+            opts.forkThreadId = resume;
+            opts.environment = m_launch.environment.environment;
+            m_session = std::make_unique<CodexSession>(opts);
+        } else {
+            ClaudeRunOptions opts;
+            opts.executable = m_launch.executable;
+            opts.workingDirectory = m_launch.project.launchDir;
+            opts.mode = m_mode;
+            opts.model = model;
+            opts.systemPrompt = m_launch.systemPrompt();
+            opts.effort = m_effort;
+            opts.resumeSessionId = resume;
+            opts.environment = m_launch.environment.environment;
+            m_session = std::make_unique<ClaudeSession>(opts);
+        }
+        if (!resume.isEmpty())
+            note(QStringLiteral("Continuing %1 session %2 (a copy: the original stays as it is).").arg(rt(), resume));
+        AgentSession *s = m_session.get();
+        connect(s, &AgentSession::eventRecorded, this, [this](const Event &e) { onEvent(e); });
+        connect(s, &AgentSession::ready, this, [this] { onReady(); });
+        connect(s, &AgentSession::turnFinished, this, [this](const ClaudeTurnOutcome &o) { onTurnFinished(o); });
+        connect(s, &AgentSession::approvalRequested, this, [this](const ClaudeApproval &a) { onApproval(a); });
+        connect(s, &AgentSession::approvalClosed, this, [this](const QString &id, const QString &reason) {
             onApprovalClosed(id, reason);
         });
-        connect(s, &ClaudeSession::modelChanged, this, [this](const QString &model) {
+        connect(s, &AgentSession::modelChanged, this, [this](const QString &model) {
             note(QStringLiteral("Model: %1").arg(model));
             m_completer.update(m_editor.text(), m_editor.cursor());
             render();
         });
-        connect(s, &ClaudeSession::modeChanged, this, [this](PermissionMode mode) {
+        connect(s, &AgentSession::modeChanged, this, [this](PermissionMode mode) {
             m_mode = mode;
             note(QStringLiteral("Permission mode: %1").arg(modeTitle(mode)));
             m_completer.update(m_editor.text(), m_editor.cursor());
             render();
         });
-        connect(s, &ClaudeSession::effortChanged, this, [this](std::optional<ReasoningEffort> effort) {
+        connect(s, &AgentSession::effortChanged, this, [this](std::optional<ReasoningEffort> effort) {
             m_effort = effort;
             note(QStringLiteral("Reasoning effort: %1")
                      .arg(effort ? reasoningEffortName(*effort) : QStringLiteral("default")));
             m_completer.update(m_editor.text(), m_editor.cursor());
             render();
         });
-        connect(s, &ClaudeSession::usageReceived, this, [this](const ClaudeUsageReport &report) {
+        connect(s, &AgentSession::usageReceived, this, [this](const ClaudeUsageReport &report) {
             onUsageReceived(report);
         });
-        connect(s, &ClaudeSession::controlFailed, this, [this](const QString &message) {
+        connect(s, &AgentSession::controlFailed, this, [this](const QString &message) {
             error(message);
             render();
         });
-        connect(s, &ClaudeSession::ended, this, [this](int code, const QString &message) { onEnded(code, message); });
-        m_state = QStringLiteral("starting Claude Code…");
+        connect(s, &AgentSession::ended, this, [this](int code, const QString &message) { onEnded(code, message); });
+        m_state = QStringLiteral("starting %1…").arg(rt());
         render();
         s->start();
     }
@@ -273,13 +300,13 @@ private:
 
     void shutdown()
     {
-        if (m_session && m_session->state() != ClaudeSession::State::Ended) {
+        if (m_session && m_session->state() != AgentSession::State::Ended) {
             m_session->disconnect(this);
             QEventLoop wait;
-            connect(m_session.get(), &ClaudeSession::ended, &wait, &QEventLoop::quit);
+            connect(m_session.get(), &AgentSession::ended, &wait, &QEventLoop::quit);
             QTimer::singleShot(3000, &wait, &QEventLoop::quit);
             m_session->stop();
-            if (m_session->state() != ClaudeSession::State::Ended)
+            if (m_session->state() != AgentSession::State::Ended)
                 wait.exec();
         }
         m_session.reset();
@@ -363,7 +390,7 @@ private:
                 begin();
             } else if ((k.type == Key::Text && (k.text == QLatin1String("q") || k.text == QLatin1String("c")))
                        || k.type == Key::Escape || (k.type == Key::Control && (k.ctrl == 'c' || k.ctrl == 'd'))) {
-                note(QStringLiteral("Cancelled: Claude Code was not started."));
+                note(QStringLiteral("Cancelled: %1 was not started.").arg(rt()));
                 quit(ExitSuccess);
             }
             return;
@@ -552,6 +579,7 @@ private:
             {QStringLiteral("/diff"), QStringLiteral("show Session or Working tree diff"), true,
              [this](const QString &args) { return completeDiffArgs(args); }},
             {QStringLiteral("/usage"), QStringLiteral("show live usage limits and remaining quota"), false, {}},
+            {QStringLiteral("/compact"), QStringLiteral("compact the current context"), false, {}},
             {QStringLiteral("/clear"), QStringLiteral("start a new conversation"), false, {}},
             {QStringLiteral("/exit"), QStringLiteral("leave Licode"), false, {}},
             {QStringLiteral("/quit"), QStringLiteral("alias for /exit"), false, {}},
@@ -663,8 +691,8 @@ private:
     void ctrlC()
     {
         if (m_session && m_session->isTurnActive()) {
-            if (m_session->state() == ClaudeSession::State::Interrupting) {
-                note(QStringLiteral("Stopping Claude Code…"));
+            if (m_session->state() == AgentSession::State::Interrupting) {
+                note(QStringLiteral("Stopping %1…").arg(rt()));
             } else {
                 flushPartial();
                 printRows({sgr(style::yellow) + QStringLiteral("⏹ Interrupting…")});
@@ -680,7 +708,7 @@ private:
             m_session->interrupt();
             return;
         }
-        if (m_session && m_session->state() == ClaudeSession::State::Starting) {
+        if (m_session && m_session->state() == AgentSession::State::Starting) {
             m_session->interrupt();
             return;
         }
@@ -710,12 +738,12 @@ private:
             return;
         }
         const QString prompt = text.startsWith(QLatin1String("//")) ? text.mid(1) : text;
-        if (!m_session || m_session->state() == ClaudeSession::State::Ended) {
+        if (!m_session || m_session->state() == AgentSession::State::Ended) {
             m_editor.setText(text);
-            error(QStringLiteral("Claude Code is not running. /clear starts a new conversation."));
+            error(QStringLiteral("%1 is not running. /clear starts a new conversation.").arg(rt()));
             return;
         }
-        if (m_session->state() != ClaudeSession::State::Idle) {
+        if (m_session->state() != AgentSession::State::Idle) {
             m_queue << prompt;
             printUserPrompt(prompt, true);
             return;
@@ -747,6 +775,16 @@ private:
             commandDiff(args);
         } else if (cmd == QLatin1String("/usage")) {
             commandUsage(args);
+        } else if (cmd == QLatin1String("/compact")) {
+            QString why;
+            if (!args.isEmpty())
+                error(QStringLiteral("/compact takes no arguments."));
+            else if (!m_session || m_session->state() == AgentSession::State::Ended)
+                error(QStringLiteral("No runtime is running."));
+            else if (!m_session->requestCompact(&why))
+                error(why);
+            else
+                note(QStringLiteral("Compacting context…"));
         } else if (cmd == QLatin1String("/clear")) {
             commandClear();
         } else {
@@ -759,18 +797,19 @@ private:
     {
         const QStringList lines{
             QStringLiteral("Commands"),
-            QStringLiteral("  /model [NAME]              list the models Claude Code offers, or switch between turns"),
+            QStringLiteral("  /model [NAME]              list the models %1 offers, or switch between turns").arg(rt()),
             QStringLiteral("  /effort [LEVEL|default]    show or change reasoning effort between turns"),
             QStringLiteral("  /permissions [MODE]        show or change the permission mode between turns"),
             QStringLiteral("  /plan                      switch to Plan mode"),
             QStringLiteral("  /diff [tree] [N|PATH|all]  Session diff since start; tree: the Git working tree"),
             QStringLiteral("  /usage                     show live usage limits and how much is left"),
+            QStringLiteral("  /compact                   compact the current context between turns"),
             QStringLiteral("  /clear                     start a new conversation (the diff baseline stays)"),
             QStringLiteral("  /exit                      leave (also Ctrl+D on an empty prompt)"),
             QStringLiteral("Keys"),
             QStringLiteral("  Enter sends · Alt+Enter, Ctrl+J or a trailing \\ adds a line · Up/Down: history"),
             QStringLiteral("  Tab completes slash commands and arguments · Up/Down selects · Esc closes suggestions"),
-            QStringLiteral("  Ctrl+C interrupts a turn (twice: stop Claude), clears the prompt, or exits when pressed twice"),
+            QStringLiteral("  Ctrl+C interrupts a turn (twice: stop the runtime), clears the prompt, or exits when pressed twice"),
             QStringLiteral("  On an approval: y / n / a answer at once and keep what you typed"),
             QStringLiteral("Messages typed during a turn are sent when it ends."),
         };
@@ -825,7 +864,7 @@ private:
                 return;
             }
         }
-        if (!m_session || m_session->state() == ClaudeSession::State::Ended) {
+        if (!m_session || m_session->state() == AgentSession::State::Ended) {
             m_effort = target;
             note(QStringLiteral("Reasoning effort for the next conversation: %1")
                      .arg(m_effort ? reasoningEffortName(*m_effort) : QStringLiteral("default")));
@@ -838,8 +877,8 @@ private:
 
     void commandModel(const QStringList &args)
     {
-        if (!m_session || m_session->state() == ClaudeSession::State::Starting) {
-            error(QStringLiteral("Claude Code is still starting."));
+        if (!m_session || m_session->state() == AgentSession::State::Starting) {
+            error(QStringLiteral("%1 is still starting.").arg(rt()));
             return;
         }
         if (args.isEmpty()) {
@@ -847,7 +886,7 @@ private:
             rows << sgr(style::bold) + QStringLiteral("Model: ") + sgr(style::reset) + currentModel();
             if (!m_session->modelsReported() || m_session->models().isEmpty()) {
                 rows << sgr(style::dim)
-                            + QStringLiteral("Claude Code did not report which models it offers, so /model cannot change it in "
+                            + QStringLiteral("%1 did not report which models it offers, so /model cannot change it in ").arg(rt()) + QStringLiteral(""
                                              "this session. Start licode with --model NAME instead.");
             } else {
                 for (const ClaudeModelInfo &m : m_session->models()) {
@@ -870,7 +909,7 @@ private:
 
     QString modeAvailability(PermissionMode m) const
     {
-        return interactiveModeUnavailableReason(m, m_launch.config);
+        return interactiveModeUnavailableReason(m_launch.runtime, m, m_launch.config);
     }
 
     void commandPermissions(const QStringList &args)
@@ -900,7 +939,7 @@ private:
             error(QStringLiteral("/permissions: %1 is unavailable: %2").arg(permissionModeName(*mode), why));
             return;
         }
-        if (!m_session || m_session->state() == ClaudeSession::State::Ended) {
+        if (!m_session || m_session->state() == AgentSession::State::Ended) {
             // Applied when the next conversation starts.
             m_mode = *mode;
             note(QStringLiteral("Permission mode for the next conversation: %1").arg(modeTitle(m_mode)));
@@ -917,8 +956,8 @@ private:
             error(QStringLiteral("/usage takes no arguments."));
             return;
         }
-        if (!m_session || m_session->state() == ClaudeSession::State::Ended) {
-            error(QStringLiteral("Claude Code is not running. /clear starts a new conversation."));
+        if (!m_session || m_session->state() == AgentSession::State::Ended) {
+            error(QStringLiteral("%1 is not running. /clear starts a new conversation.").arg(rt()));
             return;
         }
         QString err;
@@ -1000,7 +1039,7 @@ private:
             rows << QStringLiteral("  %1  %2%3")
                         .arg(QStringLiteral("This session"), -18)
                         .arg(formatMoney(report.sessionCostUsd, QStringLiteral("USD")),
-                             sgr(style::dim) + QStringLiteral(" (estimated by Claude Code)"));
+                             sgr(style::dim) + QStringLiteral(" (estimated by %1)").arg(rt()));
         }
 
         printRows(rows);
@@ -1103,7 +1142,7 @@ private:
 
     void sendQueued()
     {
-        if (!m_queue.isEmpty() && m_session && m_session->state() == ClaudeSession::State::Idle) {
+        if (!m_queue.isEmpty() && m_session && m_session->state() == AgentSession::State::Idle) {
             const QString next = m_queue.takeFirst();
             m_session->sendPrompt(next);
         }
@@ -1123,6 +1162,15 @@ private:
                 printText(e.data.value(QStringLiteral("text")).toString());
             }
             break;
+        case EventType::Compaction: {
+            flushPartial();
+            QString message = QStringLiteral("Context compacted (%1)").arg(e.data.value(QStringLiteral("trigger")).toString());
+            if (e.data.contains(QStringLiteral("tokens_before")) && e.data.contains(QStringLiteral("tokens_after")))
+                message += QStringLiteral(" · %1 → %2 tokens").arg(e.data.value(QStringLiteral("tokens_before")).toInteger())
+                    .arg(e.data.value(QStringLiteral("tokens_after")).toInteger());
+            note(message);
+            break;
+        }
         case EventType::ToolCall: {
             flushPartial();
             const QString tool = e.data.value(QStringLiteral("tool")).toString();
@@ -1138,7 +1186,7 @@ private:
         case EventType::ApprovalDenied:
             if (e.data.value(QStringLiteral("decided_by")).toString() == QLatin1String("claude")) {
                 const QString reason = e.data.value(QStringLiteral("reason")).toString();
-                printRows({sgr(style::yellow) + QStringLiteral("  ⎿ denied by Claude Code")
+                printRows({sgr(style::yellow) + QStringLiteral("  ⎿ denied by %1").arg(rt())
                            + (reason.isEmpty() ? QString() : QStringLiteral(": ") + sanitizeForTerminal(reason))});
             }
             break;
@@ -1168,14 +1216,14 @@ private:
         m_approvals.clear();
         if (!m_everReady) {
             // Claude never became ready: leave with the headless exit code.
-            m_finalMessage = message.isEmpty() ? QStringLiteral("Claude Code stopped during startup") : message;
+            m_finalMessage = message.isEmpty() ? QStringLiteral("%1 stopped during startup").arg(rt()) : message;
             const QStringList tail = m_session ? m_session->stderrTail() : QStringList();
             for (const QString &l : tail)
                 m_finalMessage += QStringLiteral("\n  claude: ") + l;
             quit(code == 0 ? int(ExitBackendUnavailable) : code);
             return;
         }
-        error(QStringLiteral("Claude Code stopped: %1").arg(message.isEmpty() ? QStringLiteral("no reason given") : message));
+        error(QStringLiteral("%1 stopped: %2").arg(rt(), message.isEmpty() ? QStringLiteral("no reason given") : message));
         note(QStringLiteral("/clear starts a new conversation; /diff still works; /exit leaves."));
         render();
     }
@@ -1188,7 +1236,7 @@ private:
     {
         flushPartial();
         QStringList rows;
-        rows << sgr(style::yellow) + sgr(style::bold) + QStringLiteral("? ") + QStringLiteral("Claude Code asks to use ")
+        rows << sgr(style::yellow) + sgr(style::bold) + QStringLiteral("? ") + QStringLiteral("%1 asks to use ").arg(rt())
                     + sanitizeForTerminal(a.tool) + sgr(style::reset)
                     + (a.description.isEmpty() ? QString() : sgr(style::dim) + QStringLiteral(" · ") + sanitizeForTerminal(a.description));
         for (const QString &line : approvalDetails(a))
@@ -1219,7 +1267,7 @@ private:
                 m_approvals.removeAt(i);
                 if (reason != QLatin1String("turn_ended") && reason != QLatin1String("runtime_exited"))
                     printRows({sgr(style::dim) + QStringLiteral("  approval request cancelled")
-                               + (reason == QLatin1String("cancelled_by_runtime") ? QStringLiteral(" by Claude Code") : QString())});
+                               + (reason == QLatin1String("cancelled_by_runtime") ? QStringLiteral(" by %1").arg(rt()) : QString())});
                 else
                     printRows({sgr(style::dim) + QStringLiteral("  approval request closed")});
                 break;
@@ -1242,8 +1290,14 @@ private:
     {
         auto s = [&in](const char *k) { return in.value(QLatin1StringView(k)).toString(); };
         QString out;
-        if (tool == QLatin1String("Bash"))
+        if (tool == QLatin1String("Bash") || tool == QLatin1String("command"))
             out = s("command").section(QLatin1Char('\n'), 0, 0);
+        else if (in.value(QStringLiteral("paths")).isArray()) { // Codex file changes
+            QStringList paths;
+            for (const QJsonValue &p : in.value(QStringLiteral("paths")).toArray())
+                paths << rel(p.toString());
+            out = paths.join(QStringLiteral(", "));
+        }
         else if (in.contains(QStringLiteral("file_path")))
             out = rel(s("file_path"));
         else if (in.contains(QStringLiteral("notebook_path")))
@@ -1273,8 +1327,10 @@ private:
             if (lines.size() > maxLines)
                 rows << sgr(style::dim) + QStringLiteral("    … %1 more lines").arg(lines.size() - maxLines);
         };
-        if (a.tool == QLatin1String("Bash")) {
+        if (a.tool == QLatin1String("Bash") || a.tool == QLatin1String("command")) {
             block(s("command"), style::bold, QStringLiteral("$ "), 20);
+            if (a.runtime == Runtime::Codex && !a.decisionReason.isEmpty())
+                rows << sgr(style::dim) + QStringLiteral("    ") + sanitizeForTerminal(a.decisionReason);
         } else if (a.tool == QLatin1String("Edit")) {
             rows << QStringLiteral("    ") + sanitizeForTerminal(rel(s("file_path")))
                         + (in.value(QStringLiteral("replace_all")).toBool() ? sgr(style::dim) + QStringLiteral(" (every occurrence)")
@@ -1405,17 +1461,19 @@ private:
     {
         QStringList rows;
         rows << sgr(style::bold) + QStringLiteral("Licode ") + QStringLiteral(LICODE_VERSION) + sgr(style::reset)
-                    + sgr(style::dim) + QStringLiteral(" · Claude Code ") + m_launch.version + QStringLiteral(" · ")
+                    + sgr(style::dim) + QStringLiteral(" · %1 ").arg(rt()) + m_launch.version + QStringLiteral(" · ")
                     + sanitizeForTerminal(tildePath(m_launch.project.launchDir));
         rows << sgr(style::dim)
-                    + QStringLiteral("Restricted launch: the project's Claude configuration stays inactive. /help lists commands.");
+                    + QStringLiteral("Restricted launch: the project's %1 configuration stays inactive. /help lists commands.").arg(rt());
+        if (m_launch.versionStatus == VersionStatus::Unverified)
+            rows << sgr(style::yellow) + unverifiedVersionNotice(m_launch.runtime, m_launch.version, m_launch.verifiedVersions);
         printRows(rows);
     }
 
     void printSources()
     {
         QStringList rows;
-        rows << sgr(style::yellow) + sgr(style::bold) + QStringLiteral("This folder has configuration Claude Code would load:")
+        rows << sgr(style::yellow) + sgr(style::bold) + QStringLiteral("This folder has configuration %1 would load:").arg(rt())
                     + sgr(style::reset);
         for (const ProjectSource &s : m_launch.sources)
             rows << QStringLiteral("  ") + sanitizeForTerminal(s.path) + sgr(style::dim) + QStringLiteral("  ") + s.kind
@@ -1435,13 +1493,13 @@ private:
         if (!m_session)
             return m_state;
         switch (m_session->state()) {
-        case ClaudeSession::State::NotStarted:
-        case ClaudeSession::State::Starting: return QStringLiteral("starting…");
-        case ClaudeSession::State::Idle: return m_queue.isEmpty() ? QStringLiteral("ready") : QStringLiteral("sending…");
-        case ClaudeSession::State::Busy:
+        case AgentSession::State::NotStarted:
+        case AgentSession::State::Starting: return QStringLiteral("starting…");
+        case AgentSession::State::Idle: return m_queue.isEmpty() ? QStringLiteral("ready") : QStringLiteral("sending…");
+        case AgentSession::State::Busy:
             return m_approvals.isEmpty() ? QStringLiteral("working · Ctrl+C interrupts") : QStringLiteral("waiting for you");
-        case ClaudeSession::State::Interrupting: return QStringLiteral("interrupting…");
-        case ClaudeSession::State::Ended: return QStringLiteral("stopped · /clear restarts");
+        case AgentSession::State::Interrupting: return QStringLiteral("interrupting…");
+        case AgentSession::State::Ended: return QStringLiteral("stopped · /clear restarts");
         }
         return {};
     }
@@ -1507,8 +1565,11 @@ private:
         const QString modelLabel = m_effort
             ? QStringLiteral("%1 (%2)").arg(currentModel(), reasoningEffortName(*m_effort))
             : currentModel();
-        QString status = QStringLiteral(" %1 · claude %2 · %3 · %4 · %5 ")
-                             .arg(project.isEmpty() ? QStringLiteral("/") : project, m_launch.version, modelLabel,
+        QString version = m_launch.version;
+        if (m_launch.versionStatus == VersionStatus::Unverified)
+            version += QStringLiteral(" (not verified)");
+        QString status = QStringLiteral(" %1 · %2 %3 · %4 · %5 · %6 ")
+                             .arg(project.isEmpty() ? QStringLiteral("/") : project, runtimeName(m_launch.runtime), version, modelLabel,
                                   modeTitle(m_mode), stateText());
         status = elide(sanitizeForTerminal(status), width);
         live.rows << sgr(style::inverse) + status + QString(qMax(0, width - displayWidth(status)), QLatin1Char(' '));
@@ -1516,14 +1577,17 @@ private:
     }
 
     Request m_req;
-    ClaudeLaunch m_launch;
+    RuntimeLaunch m_launch;
+
+    QString rt() const { return runtimeTitle(m_launch.runtime); }
     Screen m_screen;
     LineEditor m_editor;
     CommandCompleter m_completer;
     InputDecoder m_decoder;
     QTimer m_escTimer;
     QEventLoop m_loop;
-    std::unique_ptr<ClaudeSession> m_session;
+    std::unique_ptr<AgentSession> m_session;
+    bool m_resumeUsed = false; // --resume applies to the first conversation only
     WorkspaceSnapshot m_baseline;
     DiffLimits m_limits;
     QString m_root;
@@ -1554,10 +1618,18 @@ int runInteractive(const Request &req)
         diagnostic(QStringLiteral("interactive use needs a terminal; use -p \"PROMPT\" for unattended runs"));
         return ExitInvalidArguments;
     }
-    ClaudeLaunch launch = prepareClaudeLaunch(req.directory, req.mode, true);
+    const Runtime runtime = chooseRuntime(req.runtime, req.model);
+    RuntimeLaunch launch = prepareLaunch(runtime, req.directory, req.mode, true);
     if (!launch.ok()) {
         diagnostic(launch.message);
         return launch.code;
+    }
+    if (!req.resumeId.isEmpty()) {
+        QString error;
+        if (!findImportedSession(RuntimeStores::fromEnvironment(launch.environment.environment), runtime, req.resumeId, &error)) {
+            diagnostic(error);
+            return ExitInvalidArguments;
+        }
     }
     InteractiveApp app(req, std::move(launch));
     return app.run();

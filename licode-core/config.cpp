@@ -57,6 +57,23 @@ UserConfig loadUserConfig(const QString &directory)
                 else
                     cfg.warnings << QStringLiteral("settings.json: desktopAppearance must be \"system\", \"light\" or \"dark\"; "
                                                    "following the system");
+            } else if (it.key() == QLatin1String("shareSystemPrompt")) {
+                if (it->isBool())
+                    cfg.shareSystemPrompt = it->toBool();
+                else
+                    cfg.problems.append({QStringLiteral("settings.json"), QStringLiteral("shareSystemPrompt must be true or false")});
+            } else if (it.key() == QLatin1String("sharedSystemPrompt") || it.key() == QLatin1String("claudeSystemPrompt")
+                       || it.key() == QLatin1String("codexSystemPrompt")) {
+                if (!it->isString() || it->toString().size() > kMaxSystemPromptChars) {
+                    cfg.problems.append({QStringLiteral("settings.json"),
+                                         QStringLiteral("%1 must be a string of at most %2 characters").arg(it.key()).arg(kMaxSystemPromptChars)});
+                } else if (it.key() == QLatin1String("sharedSystemPrompt")) {
+                    cfg.sharedSystemPrompt = it->toString();
+                } else if (it.key() == QLatin1String("claudeSystemPrompt")) {
+                    cfg.claudeSystemPrompt = it->toString();
+                } else {
+                    cfg.codexSystemPrompt = it->toString();
+                }
             } else {
                 cfg.warnings << QStringLiteral("settings.json: unknown key \"%1\" ignored").arg(it.key());
             }
@@ -68,20 +85,22 @@ UserConfig loadUserConfig(const QString &directory)
         cfg.problems.append({QStringLiteral("providers.json"), providers.problem});
     } else if (providers.ok) {
         for (auto it = providers.object.begin(); it != providers.object.end(); ++it) {
-            if (it.key() != QLatin1String("claude")) {
+            const bool claude = it.key() == QLatin1String("claude");
+            const bool codex = it.key() == QLatin1String("codex");
+            if (!claude && !codex) {
                 cfg.warnings << QStringLiteral("providers.json: \"%1\" is not used by this release").arg(it.key());
                 continue;
             }
-            const QJsonObject claude = it->toObject();
-            if (claude.contains(QStringLiteral("path"))) {
-                cfg.claudeOverrideSet = true;
-                const QJsonValue path = claude.value(QStringLiteral("path"));
-                if (path.isString())
-                    cfg.claudePathOverride = path.toString();
-                else
-                    cfg.problems.append({QStringLiteral("providers.json"),
-                                         QStringLiteral("claude.path must be a string")});
-            }
+            const QJsonObject entry = it->toObject();
+            if (!entry.contains(QStringLiteral("path")))
+                continue;
+            (claude ? cfg.claudeOverrideSet : cfg.codexOverrideSet) = true;
+            const QJsonValue path = entry.value(QStringLiteral("path"));
+            if (path.isString())
+                (claude ? cfg.claudePathOverride : cfg.codexPathOverride) = path.toString();
+            else
+                cfg.problems.append({QStringLiteral("providers.json"),
+                                     QStringLiteral("%1.path must be a string").arg(it.key())});
         }
     }
     return cfg;
@@ -92,21 +111,33 @@ bool isDesktopAppearance(const QString &value)
     return value == QLatin1String("system") || value == QLatin1String("light") || value == QLatin1String("dark");
 }
 
-bool saveUserSettings(bool allowBypassPermissions, qint64 diffMaxFileBytes, qint64 diffMaxTotalBytes,
-                      const QString &desktopAppearance, QString *error, const QString &directory)
+bool saveUserSettings(const UserConfig &config, QString *error, const QString &directory)
 {
     QJsonObject obj;
-    if (isDesktopAppearance(desktopAppearance) && desktopAppearance != QLatin1String("system"))
-        obj.insert(QStringLiteral("desktopAppearance"), desktopAppearance);
-    obj.insert(QStringLiteral("allowBypassPermissions"), allowBypassPermissions);
-    if (diffMaxFileBytes > 0)
-        obj.insert(QStringLiteral("diffMaxFileBytes"), double(diffMaxFileBytes));
-    if (diffMaxTotalBytes > 0)
-        obj.insert(QStringLiteral("diffMaxTotalBytes"), double(diffMaxTotalBytes));
+    if (isDesktopAppearance(config.desktopAppearance) && config.desktopAppearance != QLatin1String("system"))
+        obj.insert(QStringLiteral("desktopAppearance"), config.desktopAppearance);
+    obj.insert(QStringLiteral("allowBypassPermissions"), config.allowBypassPermissions);
+    if (config.diffMaxFileBytes > 0)
+        obj.insert(QStringLiteral("diffMaxFileBytes"), double(config.diffMaxFileBytes));
+    if (config.diffMaxTotalBytes > 0)
+        obj.insert(QStringLiteral("diffMaxTotalBytes"), double(config.diffMaxTotalBytes));
+    if (!config.shareSystemPrompt)
+        obj.insert(QStringLiteral("shareSystemPrompt"), false);
+    if (!config.sharedSystemPrompt.isEmpty())
+        obj.insert(QStringLiteral("sharedSystemPrompt"), config.sharedSystemPrompt);
+    if (!config.claudeSystemPrompt.isEmpty())
+        obj.insert(QStringLiteral("claudeSystemPrompt"), config.claudeSystemPrompt);
+    if (!config.codexSystemPrompt.isEmpty())
+        obj.insert(QStringLiteral("codexSystemPrompt"), config.codexSystemPrompt);
     return PrivateFiles::writeJson(directory + QStringLiteral("/settings.json"), obj, error);
 }
 
 bool saveClaudeProviderOverride(const QString &claudePath, QString *error, const QString &directory)
+{
+    return saveProviderOverride(QStringLiteral("claude"), claudePath, error, directory);
+}
+
+bool saveProviderOverride(const QString &provider, const QString &path, QString *error, const QString &directory)
 {
     const QString filePath = directory + QStringLiteral("/providers.json");
     QJsonObject obj;
@@ -119,13 +150,13 @@ bool saveClaudeProviderOverride(const QString &claudePath, QString *error, const
         return false;
     }
 
-    const QString trimmed = claudePath.trimmed();
+    const QString trimmed = path.trimmed();
     if (trimmed.isEmpty()) {
-        obj.remove(QStringLiteral("claude"));
+        obj.remove(provider);
     } else {
-        QJsonObject claude = obj.value(QStringLiteral("claude")).toObject();
-        claude.insert(QStringLiteral("path"), trimmed);
-        obj.insert(QStringLiteral("claude"), claude);
+        QJsonObject entry = obj.value(provider).toObject();
+        entry.insert(QStringLiteral("path"), trimmed);
+        obj.insert(provider, entry);
     }
     return PrivateFiles::writeJson(filePath, obj, error);
 }

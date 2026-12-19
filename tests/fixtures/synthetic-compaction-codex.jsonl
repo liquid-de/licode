@@ -1,0 +1,28 @@
+{"fixture": "synthetic-compaction-codex", "runtime": "codex", "synthetic": true}
+{"seq": 1, "dir": "in", "msg": {"id": 1, "method": "thread/compact/start", "params": {"threadId": "fake-thread-1"}}}
+{"seq": 2, "dir": "out", "msg": {"id": 1, "result": {}}}
+{"seq": 3, "dir": "out", "msg": {"method": "turn/started", "params": {"threadId": "fake-thread-1", "turn": {"id": "manual", "status": "inProgress", "items": [], "error": null}}}}
+{"seq": 4, "dir": "out", "msg": {"method": "item/started", "params": {"threadId": "fake-thread-1", "turnId": "manual", "item": {"type": "contextCompaction", "id": "c1"}}}}
+{"seq": 5, "dir": "out", "msg": {"method": "item/completed", "params": {"threadId": "fake-thread-1", "turnId": "manual", "item": {"type": "contextCompaction", "id": "c1"}}}}
+{"seq": 6, "dir": "out", "msg": {"method": "turn/completed", "params": {"threadId": "fake-thread-1", "turn": {"id": "manual", "status": "completed", "items": [], "error": null}}}}
+{"seq": 7, "dir": "in", "msg": {"id": 2, "method": "turn/start", "params": {"threadId": "fake-thread-1"}}}
+{"seq": 8, "dir": "out", "msg": {"id": 2, "result": {"turn": {"id": "auto", "status": "inProgress", "items": [], "error": null}}}}
+{"seq": 9, "dir": "out", "msg": {"method": "turn/started", "params": {"threadId": "fake-thread-1", "turn": {"id": "auto", "status": "inProgress", "items": [], "error": null}}}}
+{"seq": 10, "dir": "out", "msg": {"id": 101, "method": "item/commandExecution/requestApproval", "params": {"threadId": "fake-thread-1", "turnId": "auto", "itemId": "command-1", "command": "touch marker", "cwd": "/tmp", "reason": "write requested"}}}
+{"seq": 11, "dir": "out", "msg": {"method": "item/started", "params": {"threadId": "fake-thread-1", "turnId": "auto", "item": {"type": "contextCompaction", "id": "c2"}}}}
+{"seq": 12, "dir": "out", "msg": {"method": "item/completed", "params": {"threadId": "fake-thread-1", "turnId": "auto", "item": {"type": "contextCompaction", "id": "c2"}}}}
+{"seq": 13, "dir": "in", "msg": {"id": 101, "result": {"decision": "decline"}}}
+{"seq": 14, "dir": "out", "msg": {"method": "turn/completed", "params": {"threadId": "fake-thread-1", "turn": {"id": "auto", "status": "completed", "items": [], "error": null}}}}
+{"seq": 15, "dir": "in", "msg": {"id": 3, "method": "thread/compact/start", "params": {"threadId": "fake-thread-1"}}}
+{"seq": 16, "dir": "out", "msg": {"id": 3, "error": {"code": -32600, "message": "Compaction failed"}}}
+{"seq": 17, "dir": "in", "msg": {"id": 4, "method": "thread/compact/start", "params": {"threadId": "fake-thread-1"}}}
+{"seq": 18, "dir": "out", "msg": {"id": 4, "result": {}}}
+{"seq": 19, "dir": "out", "msg": {"method": "turn/started", "params": {"threadId": "fake-thread-1", "turn": {"id": "interrupt", "status": "inProgress", "items": [], "error": null}}}}
+{"seq": 20, "dir": "out", "msg": {"method": "item/started", "params": {"threadId": "fake-thread-1", "turnId": "interrupt", "item": {"type": "contextCompaction", "id": "c3"}}}}
+{"seq": 21, "dir": "in", "msg": {"id": 5, "method": "turn/interrupt", "params": {"threadId": "fake-thread-1", "turnId": "interrupt"}}}
+{"seq": 22, "dir": "out", "msg": {"id": 5, "result": {}}}
+{"seq": 23, "dir": "out", "msg": {"method": "turn/completed", "params": {"threadId": "fake-thread-1", "turn": {"id": "interrupt", "status": "interrupted", "items": [], "error": null}}}}
+{"seq": 24, "dir": "in", "msg": {"id": 6, "method": "turn/start", "params": {"threadId": "fake-thread-1"}}}
+{"seq": 25, "dir": "out", "msg": {"id": 6, "result": {"turn": {"id": "followup", "status": "inProgress", "items": [], "error": null}}}}
+{"seq": 26, "dir": "out", "msg": {"method": "turn/started", "params": {"threadId": "fake-thread-1", "turn": {"id": "followup", "status": "inProgress", "items": [], "error": null}}}}
+{"seq": 27, "dir": "out", "msg": {"method": "turn/completed", "params": {"threadId": "fake-thread-1", "turn": {"id": "followup", "status": "completed", "items": [], "error": null}}}}

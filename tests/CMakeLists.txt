@@ -4,6 +4,9 @@
 # A fake `claude` that replays recorded or synthetic protocol fixtures.
 add_executable(fake-claude fakeclaude.cpp)
 target_link_libraries(fake-claude PRIVATE Qt6::Core)
+# A fake `codex` (app-server) that replays recorded Codex turns.
+add_executable(fake-codex fakecodex.cpp)
+target_link_libraries(fake-codex PRIVATE Qt6::Core)
 
 function(licode_add_test name)
     add_executable(${name} ${name}.cpp testutil.h)
@@ -11,9 +14,12 @@ function(licode_add_test name)
     target_compile_definitions(${name} PRIVATE
         LICODE_BIN="$<TARGET_FILE:licode>"
         FAKE_CLAUDE_BIN="$<TARGET_FILE:fake-claude>"
+        FAKE_CODEX_BIN="$<TARGET_FILE:fake-codex>"
         PROTOCOL_DIR="${CMAKE_SOURCE_DIR}/protocol/claude/2.1.346"
+        CODEX_PROTOCOL_ROOT="${CMAKE_SOURCE_DIR}/protocol/codex"
+        CODEX_PROTOCOL_DIR="${CMAKE_SOURCE_DIR}/protocol/codex/0.178.0"
         SYNTHETIC_DIR="${CMAKE_CURRENT_SOURCE_DIR}/fixtures")
-    add_dependencies(${name} licode fake-claude)
+    add_dependencies(${name} licode fake-claude fake-codex)
     add_test(NAME ${name} COMMAND ${name})
 endfunction()
 
@@ -27,6 +33,8 @@ licode_add_test(test_terminal)      # 0.1b: width, wrapping, line editor, keys, 
 licode_add_test(test_diff)          # E13: Session and Working tree diffs
 licode_add_test(test_interactive)   # 0.1b + E12: the terminal through a pty against the fake claude
 licode_add_test(test_app_server)    # 0.1c + E18: licode app-server JSON-RPC against the fake claude
+licode_add_test(test_codex)         # 0.2: the Codex adapter against the fake codex and the pinned schema
+licode_add_test(test_import)        # 0.2: reading synthetic Claude Code and Codex stores
 
 if(BUILD_DESKTOP)
     # E18: the Electron hardening of licode-desktop, checked in a real
@@ -34,6 +42,6 @@ if(BUILD_DESKTOP)
     add_test(NAME test_desktop_e18
              COMMAND sh ${CMAKE_CURRENT_SOURCE_DIR}/run-e18.sh ${LICODE_ELECTRON} ${LICODE_DESKTOP_E18_DIR}
                      ${LICODE_DESKTOP_BUILD_APP_DIR} $<TARGET_FILE:licode> $<TARGET_FILE:fake-claude>
-                     ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/synthetic-interactive.jsonl)
+                     ${CMAKE_CURRENT_SOURCE_DIR}/fixtures/synthetic-compaction-claude.jsonl)
     set_tests_properties(test_desktop_e18 PROPERTIES TIMEOUT 120)
 endif()

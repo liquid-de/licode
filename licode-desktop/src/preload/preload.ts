@@ -17,7 +17,7 @@ const bridge: LicodeBridge = {
       ipcRenderer.removeListener('licode:notification', listener);
     };
   },
-  chooseDirectory: () => ipcRenderer.invoke('licode:chooseDirectory'),
+  chooseDirectory: (startAt?: string) => ipcRenderer.invoke('licode:chooseDirectory', typeof startAt === 'string' ? startAt : undefined),
   initialDirectory: () => ipcRenderer.invoke('licode:initialDirectory'),
   openExternal: (url) => ipcRenderer.invoke('licode:openExternal', String(url)),
   reconnect: () => ipcRenderer.invoke('licode:reconnect'),

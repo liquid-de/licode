@@ -8,6 +8,8 @@
 
 namespace licode {
 
+inline constexpr qsizetype kMaxSystemPromptChars = 32768;
+
 // User configuration shared by the CLI and (later) the desktop app.
 // Lives only in the user's config directory: Licode reads no
 // project-supplied Licode configuration.
@@ -15,7 +17,8 @@ namespace licode {
 //   ~/.config/licode/settings.json   {"allowBypassPermissions": false,
 //                                     "diffMaxFileBytes": 1048576, "diffMaxTotalBytes": 67108864,
 //                                     "desktopAppearance": "system"}
-//   ~/.config/licode/providers.json  {"claude": {"path": "/abs/path/to/claude"}}
+//   ~/.config/licode/providers.json  {"claude": {"path": "/abs/path/to/claude"},
+//                                     "codex": {"path": "/abs/path/to/codex"}}
 struct ConfigProblem {
     QString file;    // "settings.json" or "providers.json"
     QString message;
@@ -30,8 +33,14 @@ struct UserConfig {
     // licode-desktop's colours: "system" (follow the desktop), "light" or
     // "dark". A wrong value is only a warning: it changes nothing but looks.
     QString desktopAppearance = QStringLiteral("system");
+    bool shareSystemPrompt = true;
+    QString sharedSystemPrompt;
+    QString claudeSystemPrompt;
+    QString codexSystemPrompt;
     QString claudePathOverride;     // empty when not set
     bool claudeOverrideSet = false; // a "path" key was present, even if invalid
+    QString codexPathOverride;      // providers.json {"codex": {"path": ...}}
+    bool codexOverrideSet = false;
     // A file that exists but is not private or not valid. Its settings are
     // ignored and the problem is a critical configuration error.
     QList<ConfigProblem> problems;
@@ -49,10 +58,12 @@ UserConfig loadUserConfig(const QString &directory = configDirectory());
 
 // Writes settings.json or providers.json privately (0700 dir, 0600 file).
 // An empty `claudePath` removes the override from providers.json.
-bool saveUserSettings(bool allowBypassPermissions, qint64 diffMaxFileBytes, qint64 diffMaxTotalBytes,
-                      const QString &desktopAppearance, QString *error, const QString &directory = configDirectory());
+bool saveUserSettings(const UserConfig &config, QString *error, const QString &directory = configDirectory());
 bool isDesktopAppearance(const QString &value);
 bool saveClaudeProviderOverride(const QString &claudePath, QString *error,
                                 const QString &directory = configDirectory());
+// The same for any provider key ("claude", "codex").
+bool saveProviderOverride(const QString &provider, const QString &path, QString *error,
+                          const QString &directory = configDirectory());
 
 } // namespace licode

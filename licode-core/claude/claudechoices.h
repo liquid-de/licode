@@ -44,6 +44,7 @@ std::optional<ApprovalChoice> parseApprovalChoice(const QString &name);
 // desktop) with this configuration; empty when it can. Bypass also needs
 // "allowBypassPermissions" in settings.json.
 QString interactiveModeUnavailableReason(PermissionMode mode, const UserConfig &config);
+QString interactiveModeUnavailableReason(Runtime runtime, PermissionMode mode, const UserConfig &config);
 
 // The title used on cards and status lines: "Manual", "Accept edits", ...
 QString permissionModeTitle(PermissionMode mode);

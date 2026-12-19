@@ -24,6 +24,7 @@ enum class EventType {
     ApprovalAllowed,   // the user allowed a tool call (interactive sessions)
     ApprovalDenied,    // a tool call was denied (by Licode headless, the user or the runtime)
     ApprovalCancelled, // the runtime withdrew a pending request
+    Compaction,        // completed context boundary, manual or automatic
     Usage,             // token and cost figures
     ModeChanged,       // the runtime confirmed a permission-mode change (interactive sessions)
     ModelChanged,      // the runtime confirmed a model change (interactive sessions)

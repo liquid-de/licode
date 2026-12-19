@@ -78,7 +78,7 @@ std::optional<std::filesystem::path> resolveAllLinks(const std::filesystem::path
 bool affectsRuntime(const QString &name)
 {
     static const QRegularExpression re(QStringLiteral(
-        "^(ANTHROPIC_.*|CLAUDE.*|DISABLE_.*|MCP_.*|NODE_.*|NPM_CONFIG_.*|BUN_.*|AWS_.*|GOOGLE_.*|"
+        "^(ANTHROPIC_.*|CLAUDE.*|CODEX_.*|OPENAI_.*|ACCESS_TOKEN|RUST_LOG|DISABLE_.*|MCP_.*|NODE_.*|NPM_CONFIG_.*|BUN_.*|AWS_.*|GOOGLE_.*|"
         "CLOUD_ML_REGION|VERTEX_.*|HTTPS?_PROXY|ALL_PROXY|NO_PROXY|https?_proxy|all_proxy|no_proxy|"
         "SSL_CERT_.*|NODE_EXTRA_CA_CERTS|OTEL_.*|LD_PRELOAD|LD_LIBRARY_PATH)$"));
     return re.match(name).hasMatch();

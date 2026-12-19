@@ -745,13 +745,46 @@ private Q_SLOTS:
         Sandbox sb;
         sb.setClaudePath(fakeClaude());
         QProcessEnvironment env = fixtureEnv(sb, synthetic("synthetic-interactive.jsonl"));
-        env.insert(QStringLiteral("FAKE_CLAUDE_VERSION"), QStringLiteral("2.1.999 (Claude Code)"));
+        env.insert(QStringLiteral("FAKE_CLAUDE_VERSION"), QStringLiteral("2.2.0 (Claude Code)"));
         Pty pty;
         QVERIFY(pty.start({}, env, sb.project));
         QCOMPARE(pty.waitExit(), 5);
         QVERIFY(pty.plain().contains("not verified"));
         QVERIFY(!pty.out.contains("\x1b[?2004h"));
         QVERIFY(!launchedClaude(sb));
+    }
+
+    void compactCommand()
+    {
+        Sandbox sb;
+        sb.setClaudePath(fakeClaude());
+        Pty pty;
+        QVERIFY(pty.start({}, fixtureEnv(sb, synthetic("synthetic-compaction-claude.jsonl")), sb.project));
+        QVERIFY(pty.waitFor("ready"));
+        pty.send(QByteArrayLiteral("/compact\r"));
+        QVERIFY(pty.waitForAfter("Context compacted (manual)", "ready"));
+        QVERIFY(pty.plain().contains("25000"));
+        pty.send(QByteArrayLiteral("continue\r"));
+        QVERIFY(pty.waitFor("Allow Edit"));
+        QVERIFY(pty.waitFor("Context compacted (auto)"));
+        pty.send(QByteArrayLiteral("n"));
+        QVERIFY(pty.waitForAfter("Done editing.", "ready"));
+        pty.send(QByteArrayLiteral("/exit\r"));
+        QCOMPARE(pty.waitExit(), 0);
+    }
+
+    void unverifiedPatchRuns()
+    {
+        Sandbox sb;
+        sb.setClaudePath(fakeClaude());
+        QProcessEnvironment env = fixtureEnv(sb, synthetic("synthetic-interactive.jsonl"));
+        env.insert(QStringLiteral("FAKE_CLAUDE_VERSION"), QStringLiteral("2.1.999 (Claude Code)"));
+        Pty pty;
+        QVERIFY(pty.start({}, env, sb.project));
+        QVERIFY(pty.waitFor("not verified with Licode"));
+        QVERIFY(pty.waitFor("not verified)"));
+        pty.send(QByteArrayLiteral("/exit\r"));
+        QCOMPARE(pty.waitExit(), 0);
     }
 
     void handshakeFailureExits5()

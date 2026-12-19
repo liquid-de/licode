@@ -246,7 +246,7 @@ private Q_SLOTS:
         sb.setClaudePath(fakeClaude());
         const Run r = runLicode({QStringLiteral("doctor")}, sb.env(), sb.project);
         QCOMPARE(r.exitCode, 0);
-        QVERIFY(r.out.contains("Result: Claude Code is usable."));
+        QVERIFY(r.out.contains("Result: usable: Claude Code, Codex."));
         QVERIFY(r.err.isEmpty());
     }
 
@@ -286,9 +286,17 @@ private Q_SLOTS:
         QProcessEnvironment env = sb.env();
         env.insert(QStringLiteral("FAKE_CLAUDE_VERSION"), QStringLiteral("2.1.999 (Claude Code)"));
         const Run r = runLicode({QStringLiteral("doctor"), QStringLiteral("--json")}, env, sb.project);
-        QCOMPARE(r.exitCode, 1);
+        QCOMPARE(r.exitCode, 0);
         const QJsonObject claude = r.json().value(QStringLiteral("backends")).toObject().value(QStringLiteral("claude")).toObject();
         QCOMPARE(claude.value(QStringLiteral("version_status")).toString(), QStringLiteral("unverified"));
+        QCOMPARE(claude.value(QStringLiteral("status")).toString(), QStringLiteral("usable"));
+        bool warned = false;
+        for (const QJsonValue &value : r.json().value(QStringLiteral("findings")).toArray()) {
+            const QJsonObject finding = value.toObject();
+            warned |= finding.value(QStringLiteral("severity")).toString() == QLatin1String("warning")
+                && finding.value(QStringLiteral("message")).toString().contains(QStringLiteral("not verified with Licode"));
+        }
+        QVERIFY(warned);
     }
 
     void doctorNotSignedIn()

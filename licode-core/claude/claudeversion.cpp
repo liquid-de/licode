@@ -14,11 +14,17 @@ QString ClaudeVersion::text() const
 
 std::optional<ClaudeVersion> parseClaudeVersion(const QString &output)
 {
-    static const QRegularExpression re(QStringLiteral("^\\s*v?(\\d+)\\.(\\d+)\\.(\\d+)\\b"));
+    static const QRegularExpression re(QStringLiteral("^\\s*v?(\\d+)\\.(\\d+)\\.(\\d+)(?:\\s|$)"));
     const auto m = re.match(output);
     if (!m.hasMatch())
         return std::nullopt;
-    return ClaudeVersion{m.captured(1).toInt(), m.captured(2).toInt(), m.captured(3).toInt()};
+    bool majorOk, minorOk, patchOk;
+    const int major = m.captured(1).toInt(&majorOk);
+    const int minor = m.captured(2).toInt(&minorOk);
+    const int patch = m.captured(3).toInt(&patchOk);
+    if (!majorOk || !minorOk || !patchOk)
+        return std::nullopt;
+    return ClaudeVersion{major, minor, patch};
 }
 
 QStringList claudeTestedVersions()

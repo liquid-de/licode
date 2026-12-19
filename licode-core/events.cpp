@@ -18,6 +18,7 @@ QString eventTypeName(EventType type)
     case EventType::ApprovalAllowed: return QStringLiteral("approval_allowed");
     case EventType::ApprovalDenied: return QStringLiteral("approval_denied");
     case EventType::ApprovalCancelled: return QStringLiteral("approval_cancelled");
+    case EventType::Compaction: return QStringLiteral("compaction");
     case EventType::Usage: return QStringLiteral("usage");
     case EventType::ModeChanged: return QStringLiteral("mode_changed");
     case EventType::ModelChanged: return QStringLiteral("model_changed");
