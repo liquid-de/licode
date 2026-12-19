@@ -270,6 +270,11 @@ export class Desktop {
           if (saved.directory_exists && typeof saved.directory === 'string') this.grantDirectory(saved.directory);
         }
       }
+      if (result.ok && (checked.method === 'recent/list' || checked.method === 'recent/remove')) {
+        for (const folder of result.result.folders) {
+          if (folder.exists && typeof folder.path === 'string') this.grantDirectory(folder.path);
+        }
+      }
       if (result.ok && checked.method === 'developer/setEnabled') this.developerMode = checked.params.enabled === true;
       if (result.ok && (checked.method === 'config/read' || checked.method === 'config/write')) this.applyAppearance(result.result);
       return result;

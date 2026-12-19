@@ -49,7 +49,7 @@ Every request except `initialize` needs an initialized connection.
 | `developer/setEnabled` | `enabled` | `{developer_mode}` |
 | `runtime/requestUsage` | `runtime` (`claude` or `codex`) | `{report, models}` with live account quota windows and reset times, using a temporary restricted runtime independently of chat sessions |
 | `project/inspect` | `directory`, `mode`, `runtime?` | `{ok: false, exit_code, kind, message}` or `{ok: true, project, sources, trust, runtime}` |
-| `session/start` | `directory` or `scratch: true`, `mode?`, `runtime?`, `model?` (`codex:<id>` also selects Codex), `effort?`, `trust?`, `always_trust?` (boolean), `resume?` (`RUNTIME:ID` from `import/list`), `parent_session_id?`, `prompt?` | `{session}` (a snapshot; `runtime {name, version, version_status, session_id}`, `resumed_from`) |
+| `session/start` | `directory` or `scratch: true`, `save?` (boolean), `mode?`, `runtime?`, `model?` (`codex:<id>` also selects Codex), `effort?`, `trust?`, `always_trust?` (boolean), `resume?` (`RUNTIME:ID` from `import/list` or `saved:ID` from `saved/list`), `parent_session_id?`, `prompt?` | `{session}` (a snapshot; `runtime {name, version, version_status, session_id}`, `resumed_from`, `saved_id`) |
 | `session/list` | | `{sessions}` |
 | `session/close` | `session_id` | `{}`; stops the runtime, removes a scratch folder |
 | `session/setTrust` | `session_id`, `trust` (`open_restricted` or `trust_project`) | `{session}` (starts a new conversation if the launch mode changes) |
@@ -65,6 +65,11 @@ Every request except `initialize` needs an initialized connection.
 | `approval/answer` | `session_id`, `request_id`, `decision` (`allow`, `deny`, `allow_and_switch_mode`), `mode?`, `answers?` | Only the options listed in the approval are accepted. For question requests, `allow` requires one answer array per question, containing zero-based option indices or custom text strings. |
 | `import/list` | `what?` (`sessions`, default; `projects`; `skills`), `runtime?`, `limit?` (1–5000, default 200) | `{sessions, total}`, `{projects}` or `{skills}` from the user's own Claude Code and Codex stores, read only and redacted |
 | `import/read` | `ref` (`RUNTIME:ID`) | `{session, entries [{role, text, tool?, timestamp}], truncated}` |
+| `saved/list` | | `{sessions}` saved in `$XDG_DATA_HOME/licode/sessions/`, newest first (`id`, `title`, `directory`, `directory_exists`, `runtime`, `runtime_session_id`, `model`, `effort`, `mode`, `trusted`, `created`, `updated`, `turns`, `session_id`) |
+| `saved/read` | `id` | `{session, events, truncated}`: the saved record and its redacted event log |
+| `saved/delete` | `id` | `{deleted, closed, runtime_copy_removed, runtime_files_removed, error}`: closes any live session using `id`, removes Licode's record and events, and deletes the runtime's own transcript |
+| `recent/list` | | `{folders}` (`path`, `display`, `exists`, `last_used`), most recent first, up to 20 |
+| `recent/remove` | `path` | `{folders}`: the updated recent-folders list |
 | `diff/get` | `session_id`, `view` (`session` or `working_tree`) | a diff view: `available`, `files` with hunks, counts, notes |
 | `context/get` | `session_id` | the session panel: `environment`, `instructions`, `can_add_user_instructions`, `memory`, `connectors` (see below) |
 | `context/read` | `session_id`, `id` | `{file, content, sha256, redacted, editable, not_editable_reason}` |
@@ -83,10 +88,14 @@ servers, skills, rules and settings stay inactive. The snapshot is retained acro
 conversation resets; changing trust mode rechecks the project and starts a new
 conversation. A scratch session runs in a new
 `0700` folder under the temporary directory, removed when the session
-closes. With `resume`, the first conversation continues a copy of the
+closes. With `resume: "RUNTIME:ID"`, the first conversation continues a copy of the
 imported session in its own runtime (Claude `--resume --fork-session`, Codex
 an ephemeral `thread/fork`); the original is never changed, and the folder's
-trust rules apply as for any start. `initialize` reports `runtimes`
+trust rules apply as for any start. With `save: true` (or `resume: "saved:ID"`),
+the session is persisted under `$XDG_DATA_HOME/licode/sessions/` (`0700`/`0600`)
+and exposed as `saved_id` in session snapshots (`null` when unsaved). `resume: "saved:ID"`
+continues a saved session in place (Claude without `--no-session-persistence` or
+`--fork-session`; Codex with `thread/resume` and persistent threads). `initialize` reports `runtimes`
 (`claude`, `codex`) and `tested_versions` for each. The model must match `^[A-Za-z0-9][A-Za-z0-9._:/\[\]@-]*$`.
 
 When `mode` is omitted, a child inherits its parent’s current mode. Other project sessions reuse the last selected mode saved for their canonical launch folder. New folders and private chats default to Manual.

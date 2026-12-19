@@ -11,12 +11,21 @@
 #include "events.h"
 #include "project.h"
 #include "permissionmode.h"
+#include "import/runtimestores.h"
 #include "redactor.h"
 #include "runtimeenvironment.h"
+#include "sessioncontext.h"
+#include "sessionstore.h"
 #include "testutil.h"
 
+#include <QDir>
+#include <QFile>
+#include <QFileInfo>
 #include <QJsonArray>
+#include <QTemporaryDir>
 #include <QTest>
+#include <QThread>
+#include <unistd.h>
 
 using namespace licode;
 
@@ -506,6 +515,227 @@ private Q_SLOTS:
         QCOMPARE(s.mode, PermissionMode::Plan);
         QCOMPARE(s.format, cli::OutputFormat::StreamJson);
         QCOMPARE(s.effort, ReasoningEffort::XHigh);
+    }
+
+    void sessionStoreCrudAndValidation()
+    {
+        QTemporaryDir tmp;
+        QVERIFY(tmp.isValid());
+        SessionStore store(tmp.path() + QStringLiteral("/sessions"));
+
+        // Invalid ids rejected.
+        QVERIFY(!isValidSavedSessionId(QString()));
+        QVERIFY(!isValidSavedSessionId(QStringLiteral("../escape")));
+        QVERIFY(!isValidSavedSessionId(QStringLiteral("AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE")));
+        QVERIFY(!isValidSavedSessionId(QStringLiteral("not-a-uuid")));
+        const QString id1 = QStringLiteral("11111111-1111-1111-1111-111111111111");
+        const QString id2 = QStringLiteral("22222222-2222-2222-2222-222222222222");
+        const QString id3 = QStringLiteral("33333333-3333-3333-3333-333333333333");
+        QVERIFY(isValidSavedSessionId(id1));
+
+        QString error;
+        SavedSession bad;
+        bad.id = QStringLiteral("../bad");
+        bad.directory = tmp.path();
+        QVERIFY(!store.save(bad, &error));
+        QVERIFY(!error.isEmpty());
+        QVERIFY(!store.find(QStringLiteral("../bad")).has_value());
+        QVERIFY(!store.saveEvents(QStringLiteral("bad"), QJsonArray{}, &error));
+        QVERIFY(store.readEvents(QStringLiteral("bad")).isEmpty());
+        QVERIFY(!store.remove(QStringLiteral("bad"), &error));
+
+        // Save, find, and list ordering (newest updated first).
+        auto makeSession = [&](const QString &id, const QString &title, const QDateTime &updated, Runtime rt) {
+            SavedSession s;
+            s.id = id;
+            s.title = title;
+            s.directory = tmp.path();
+            s.runtime = rt;
+            s.runtimeSessionId = QStringLiteral("rt-") + id;
+            s.model = QStringLiteral("sonnet");
+            s.effort = QStringLiteral("high");
+            s.mode = QStringLiteral("manual");
+            s.trusted = true;
+            s.created = updated.addSecs(-60);
+            s.updated = updated;
+            s.turns = 3;
+            return s;
+        };
+        const QDateTime base = QDateTime::fromString(QStringLiteral("2026-12-19T12:00:00.000Z"), Qt::ISODateWithMs);
+        QVERIFY(store.save(makeSession(id1, QStringLiteral("oldest"), base, Runtime::Claude), &error));
+        QVERIFY(store.save(makeSession(id2, QStringLiteral("newest"), base.addSecs(120), Runtime::Codex), &error));
+        QVERIFY(store.save(makeSession(id3, QStringLiteral("middle"), base.addSecs(60), Runtime::Claude), &error));
+
+        const auto found = store.find(id2);
+        QVERIFY(found.has_value());
+        QCOMPARE(found->title, QStringLiteral("newest"));
+        QCOMPARE(found->runtime, Runtime::Codex);
+        QCOMPARE(found->runtimeSessionId, QStringLiteral("rt-") + id2);
+        QCOMPARE(found->model, QStringLiteral("sonnet"));
+        QCOMPARE(found->effort, QStringLiteral("high"));
+        QCOMPARE(found->mode, QStringLiteral("manual"));
+        QCOMPARE(found->trusted, true);
+        QCOMPARE(found->turns, 3);
+
+        const QList<SavedSession> listed = store.list();
+        QCOMPARE(listed.size(), 3);
+        QCOMPARE(listed.at(0).id, id2);
+        QCOMPARE(listed.at(1).id, id3);
+        QCOMPARE(listed.at(2).id, id1);
+
+        // Malformed and unreadable records are skipped.
+        const QString badJsonId = QStringLiteral("44444444-4444-4444-4444-444444444444");
+        const QString mismatchId = QStringLiteral("55555555-5555-5555-5555-555555555555");
+        const QString unreadableId = QStringLiteral("66666666-6666-6666-6666-666666666666");
+        {
+            QFile f(store.directory() + QLatin1Char('/') + badJsonId + QStringLiteral(".json"));
+            QVERIFY(f.open(QIODevice::WriteOnly));
+            f.write("{not valid json");
+        }
+        {
+            SavedSession wrong = makeSession(id1, QStringLiteral("wrong-id"), base, Runtime::Claude);
+            QFile f(store.directory() + QLatin1Char('/') + mismatchId + QStringLiteral(".json"));
+            QVERIFY(f.open(QIODevice::WriteOnly));
+            f.write(QJsonDocument(wrong.toJson()).toJson());
+        }
+        const QString unreadablePath = store.directory() + QLatin1Char('/') + unreadableId + QStringLiteral(".json");
+        QVERIFY(store.save(makeSession(unreadableId, QStringLiteral("unreadable"), base.addSecs(200), Runtime::Claude), &error));
+        const bool nonRoot = ::geteuid() != 0;
+        if (nonRoot)
+            QVERIFY(QFile::setPermissions(unreadablePath, QFileDevice::Permissions{}));
+
+        QVERIFY(!store.find(badJsonId).has_value());
+        QVERIFY(!store.find(mismatchId).has_value());
+        if (nonRoot) {
+            QVERIFY(!store.find(unreadableId).has_value());
+            QCOMPARE(store.list().size(), 3);
+            QVERIFY(QFile::setPermissions(unreadablePath, QFileDevice::ReadOwner | QFileDevice::WriteOwner));
+        }
+
+        // saveEvents / readEvents and truncation to kMaxEventsBytes (keeps newest).
+        const QJsonArray smallEvents{
+            QJsonObject{{QStringLiteral("seq"), 1}, {QStringLiteral("type"), QStringLiteral("text")}},
+            QJsonObject{{QStringLiteral("seq"), 2}, {QStringLiteral("type"), QStringLiteral("text")}},
+        };
+        QVERIFY(store.saveEvents(id1, smallEvents, &error));
+        bool truncated = true;
+        QCOMPARE(store.readEvents(id1, &truncated), smallEvents);
+        QVERIFY(!truncated);
+
+        QJsonArray bigEvents;
+        const QString chunk(1024 * 1024, QLatin1Char('a')); // 1 MiB per event
+        for (int i = 0; i < 20; ++i)
+            bigEvents.append(QJsonObject{{QStringLiteral("seq"), i}, {QStringLiteral("text"), chunk}});
+        QVERIFY(store.saveEvents(id1, bigEvents, &error));
+        const QJsonArray kept = store.readEvents(id1, &truncated);
+        QVERIFY(truncated);
+        QVERIFY(!kept.isEmpty());
+        QVERIFY(kept.size() < bigEvents.size());
+        QCOMPARE(kept.last().toObject().value(QStringLiteral("seq")).toInt(), 19);
+        QCOMPARE(kept.first().toObject().value(QStringLiteral("seq")).toInt(), 20 - kept.size());
+
+        // remove deletes record and events.
+        QVERIFY(store.remove(id1, &error));
+        QVERIFY(!store.find(id1).has_value());
+        QVERIFY(store.readEvents(id1).isEmpty());
+        QVERIFY(store.remove(id1, &error)); // idempotent
+    }
+
+    void recentFoldersOrderLimitAndRemove()
+    {
+        QTemporaryDir tmp;
+        QVERIFY(tmp.isValid());
+        QString error;
+
+        for (int i = 1; i <= 25; ++i) {
+            const QString path = QStringLiteral("/tmp/licode-recent-test-%1").arg(i, 2, 10, QLatin1Char('0'));
+            QVERIFY(touchRecentFolder(path, &error, tmp.path()));
+            QThread::msleep(2);
+        }
+
+        QList<RecentFolder> folders = readRecentFolders(tmp.path());
+        QCOMPARE(folders.size(), kMaxRecentFolders);
+        QCOMPARE(folders.first().path, QStringLiteral("/tmp/licode-recent-test-25"));
+        QCOMPARE(folders.last().path, QStringLiteral("/tmp/licode-recent-test-06"));
+
+        // Touching an existing entry moves it to the front without duplicating.
+        QVERIFY(touchRecentFolder(QStringLiteral("/tmp/licode-recent-test-10"), &error, tmp.path()));
+        folders = readRecentFolders(tmp.path());
+        QCOMPARE(folders.size(), kMaxRecentFolders);
+        QCOMPARE(folders.first().path, QStringLiteral("/tmp/licode-recent-test-10"));
+
+        // Removing deletes only that entry.
+        QVERIFY(removeRecentFolder(QStringLiteral("/tmp/licode-recent-test-10"), &error, tmp.path()));
+        folders = readRecentFolders(tmp.path());
+        QCOMPARE(folders.size(), kMaxRecentFolders - 1);
+        for (const RecentFolder &f : folders)
+            QVERIFY(f.path != QLatin1String("/tmp/licode-recent-test-10"));
+    }
+
+    void removeRuntimeCopyIsolation()
+    {
+        QTemporaryDir home;
+        QVERIFY(home.isValid());
+        auto writeFile = [](const QString &path) {
+            QDir().mkpath(QFileInfo(path).absolutePath());
+            QFile f(path);
+            QVERIFY(f.open(QIODevice::WriteOnly));
+            f.write("data");
+        };
+
+        const QString projectDir = QStringLiteral("/tmp/licode-project");
+        const QString claudeId = QStringLiteral("aaaaaaaa-1111-2222-3333-bbbbbbbbbbbb");
+        const QString otherId = QStringLiteral("cccccccc-1111-2222-3333-dddddddddddd");
+        const QString key = claudeProjectKey(projectDir);
+        const QString claudeTargetFile = home.path() + QStringLiteral("/.claude/projects/") + key + QLatin1Char('/') + claudeId + QStringLiteral(".jsonl");
+        const QString claudeTargetDirFile = home.path() + QStringLiteral("/.claude/projects/") + key + QLatin1Char('/') + claudeId + QStringLiteral("/notes.txt");
+        const QString claudeOtherSession = home.path() + QStringLiteral("/.claude/projects/") + key + QLatin1Char('/') + otherId + QStringLiteral(".jsonl");
+        const QString claudeOtherProject = home.path() + QStringLiteral("/.claude/projects/-tmp-other/") + claudeId + QStringLiteral(".jsonl");
+        const QString outsideFile = home.path() + QStringLiteral("/keep.txt");
+        writeFile(claudeTargetFile);
+        writeFile(claudeTargetDirFile);
+        writeFile(claudeOtherSession);
+        writeFile(claudeOtherProject);
+        writeFile(outsideFile);
+
+        int removed = -1;
+        QString error;
+        QVERIFY(removeRuntimeCopy(Runtime::Claude, claudeId, projectDir, home.path(), &removed, &error));
+        QCOMPARE(removed, 2);
+        QVERIFY(!QFileInfo::exists(claudeTargetFile));
+        QVERIFY(!QFileInfo::exists(home.path() + QStringLiteral("/.claude/projects/") + key + QLatin1Char('/') + claudeId));
+        QVERIFY(QFileInfo::exists(claudeOtherSession));
+        QVERIFY(QFileInfo::exists(claudeOtherProject));
+        QVERIFY(QFileInfo::exists(outsideFile));
+
+        // Codex rollout files in sessions/ and archived_sessions/.
+        const QString codexId = QStringLiteral("01960000-0000-7000-8000-000000000001");
+        const QString codexOtherId = QStringLiteral("01960000-0000-7000-8000-000000000002");
+        const QString codexLive = home.path() + QStringLiteral("/.codex/sessions/2026/12/19/rollout-2026-12-19-") + codexId + QStringLiteral(".jsonl");
+        const QString codexArchived = home.path() + QStringLiteral("/.codex/archived_sessions/rollout-2026-12-18-") + codexId + QStringLiteral(".jsonl");
+        const QString codexOther = home.path() + QStringLiteral("/.codex/sessions/2026/12/19/rollout-2026-12-19-") + codexOtherId + QStringLiteral(".jsonl");
+        const QString codexNonRollout = home.path() + QStringLiteral("/.codex/sessions/2026/12/19/other-") + codexId + QStringLiteral(".jsonl");
+        const QString codexOutside = home.path() + QStringLiteral("/rollout-2026-12-19-") + codexId + QStringLiteral(".jsonl");
+        writeFile(codexLive);
+        writeFile(codexArchived);
+        writeFile(codexOther);
+        writeFile(codexNonRollout);
+        writeFile(codexOutside);
+
+        QVERIFY(removeRuntimeCopy(Runtime::Codex, codexId, projectDir, home.path(), &removed, &error));
+        QCOMPARE(removed, 2);
+        QVERIFY(!QFileInfo::exists(codexLive));
+        QVERIFY(!QFileInfo::exists(codexArchived));
+        QVERIFY(QFileInfo::exists(codexOther));
+        QVERIFY(QFileInfo::exists(codexNonRollout));
+        QVERIFY(QFileInfo::exists(codexOutside));
+
+        // Empty id is a no-op; invalid id is rejected.
+        QVERIFY(removeRuntimeCopy(Runtime::Claude, QString(), projectDir, home.path(), &removed, &error));
+        QCOMPARE(removed, 0);
+        QVERIFY(!removeRuntimeCopy(Runtime::Claude, QStringLiteral("../escape"), projectDir, home.path(), &removed, &error));
+        QCOMPARE(removed, 0);
+        QVERIFY(QFileInfo::exists(outsideFile));
     }
 };
 

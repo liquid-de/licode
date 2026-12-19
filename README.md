@@ -118,7 +118,9 @@ and under your KDE title bar buttons:
 - **Sidebar**: New chat, Open project… and Search (`Ctrl+K`), then the
   sessions grouped by project folder (chats last, each named after its first
   prompt), and a Settings menu at the bottom (Settings, Usage limits,
-  Developer mode). Below the sessions, **History** lists your own Claude
+  Developer mode). Below live sessions, **Saved sessions** lets you reopen or
+  delete saved conversations across restarts, **Recent folders** lists recently
+  opened project folders (with remove), and **History** lists your own Claude
   Code and Codex sessions: open one to read its redacted transcript, and
   **Continue** to resume a copy of it in the same runtime (the folder dialog
   opens at its folder for you to confirm). Drag its edge to resize it (220 to 480 px); `Ctrl+B` hides
@@ -333,9 +335,11 @@ and keeps `ACCESS_TOKEN` out of the commands Codex runs.
 - **Your `~/.codex`:** Codex runs with your own Codex home, so your login and
   `config.toml` (models, your own MCP servers) apply. Licode never writes
   there itself, but the Codex process it starts does write its own logs and
-  state databases there (also for `licode doctor`'s check). Threads are
-  ephemeral: no session or history file is written, and resuming a session
-  forks a copy, so the original stays unchanged.
+  state databases there (also for `licode doctor`'s check). Temporary threads are
+  ephemeral (no session or history file is written, and resuming an imported
+  session forks a copy); saved sessions persist a rollout under
+  `~/.codex/sessions/` so they can be resumed, which deleting the saved session
+  removes.
 - **Usage** counts against your own ChatGPT plan; Codex reports tokens, not
   cost.
 
@@ -474,9 +478,16 @@ to 32,768 characters.
 `diffMaxFileBytes` and `diffMaxTotalBytes` are the Session diff snapshot's
 limits per file and in total, in bytes (positive whole numbers).
 
-Session content stays in memory: Licode writes no files of its own (no
-history, no snapshot on disk), and Claude is started with
-`--no-session-persistence`.
+Unsaved and scratch sessions stay in memory: Licode writes no files of its own
+for them, Claude starts with `--no-session-persistence`, and Codex uses
+ephemeral threads. Saved sessions and recent folders are stored under
+`$XDG_DATA_HOME/licode/` (default `~/.local/share/licode/`, `0700` folders and
+`0600` files): `sessions/<id>.json` for session metadata,
+`sessions/<id>.events.json` for the redacted event log, and
+`recent-folders.json` for recent folders. Saved sessions also keep the
+runtime's own transcript so they can be resumed in place (Claude:
+`~/.claude/projects/`; Codex: `~/.codex/sessions/`); deleting a saved session
+removes both Licode's files and the runtime's own transcript.
 
 ### Environment
 
@@ -526,8 +537,9 @@ From 0.1c:
   middle of a turn is not verified yet. Structured questions from Claude
   and Codex can be answered in both clients. Live runtime checks are pending.
 - Interactive history lasts for the session only; nothing is saved.
-- The desktop app keeps sessions only while it runs; closing the window
-  stops every session.
+- Unsaved and scratch sessions in the desktop app are kept only while the
+  window runs; closing the window stops active runtimes (saved sessions remain
+  available to reopen on restart).
 
 ## License
 

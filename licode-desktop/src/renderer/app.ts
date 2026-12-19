@@ -107,7 +107,14 @@ interface SavedSession {
   model: string;
   effort: string;
 }
+interface RecentFolder {
+  path: string;
+  display: string;
+  exists: boolean;
+  last_used: string;
+}
 let savedSessions: SavedSession[] = [];
+let recentFolders: RecentFolder[] = [];
 const openingSaved = new Set<string>();
 let imported: ImportedSession[] = [];
 let importedTotal = 0;
@@ -408,6 +415,7 @@ async function startSession(params: Record<string, unknown>, prompt?: string, at
     } else notice(ui, 'error', errorText(history.error));
   }
   void refreshSaved();
+  void refreshRecent();
   if (prompt?.trim() || attachments.length) {
     ui.pending = prompt ?? '';
     ui.draft = prompt ?? '';
@@ -507,6 +515,7 @@ async function closeSession(id: string): Promise<void> {
   if (!closed.ok) { await showLaunchError(closed.error); return; }
   sessions.delete(id);
   void refreshSaved();
+  void refreshRecent();
   if (current === id) current = sessions.keys().next().value ?? null;
   renderSidebar();
   renderMain();
@@ -608,6 +617,7 @@ function renderSidebar(): void {
     list.appendChild(h('div', { class: 'session-group', role: 'listitem' }, header, items));
   }
   renderSaved(list);
+  renderRecent(list);
   renderImported(list);
 }
 
@@ -633,10 +643,15 @@ function renderSaved(list: HTMLElement): void {
   }, h('span', { class: 'group-name' }, 'Saved sessions'), icon('chevron')));
   const items = h('div', { class: 'group-items', role: 'group', hidden: collapsed });
   for (const saved of inactive) {
-    items.appendChild(h('div', { class: 'session-item', role: 'listitem' }, h('button', {
+    const row = h('div', { class: 'session-item', role: 'listitem' }, h('button', {
       class: 'session-open', tooltip: saved.directory,
       onclick: () => void openSaved(saved), disabled: openingSaved.has(saved.id),
-    }, h('span', { class: 'session-name' }, visibleText(saved.title || folderName(saved.directory))))));
+    }, h('span', { class: 'session-name' }, visibleText(saved.title || folderName(saved.directory)))));
+    addSessionMenu(row, () => [
+      { label: 'Open session', run: () => void openSaved(saved) },
+      { label: 'Delete saved session…', icon: 'trash', danger: true, run: () => void deleteSaved(saved) },
+    ]);
+    items.appendChild(row);
   }
   list.appendChild(h('div', { class: 'session-group', role: 'listitem' }, header, items));
 }
@@ -655,6 +670,100 @@ async function openSaved(saved: SavedSession): Promise<void> {
     openingSaved.delete(saved.id);
     renderSidebar();
   }
+}
+
+async function deleteSaved(saved: Pick<SavedSession, 'id' | 'title' | 'directory' | 'runtime'>): Promise<void> {
+  const label = visibleText(saved.title || folderName(saved.directory));
+  const ok = await showDialog<boolean>(
+    'Delete saved session?',
+    (_b, close) => [
+      h('p', null, `This deletes “${label}” from Licode and also deletes ${runtimeTitle(saved.runtime)}’s own transcript for this session.`),
+      buttonRow(h('button', { onclick: () => close(false) }, 'Cancel'), h('button', { class: 'danger', onclick: () => close(true) }, 'Delete')),
+    ],
+    false,
+  );
+  if (!ok) return;
+  const r = await call<{ deleted: boolean; closed?: string[]; runtime_copy_removed?: boolean; error?: string }>('saved/delete', { id: saved.id });
+  if (!r.ok) {
+    await showLaunchError(r.error);
+    return;
+  }
+  for (const id of r.result.closed ?? []) {
+    sessions.delete(id);
+    if (current === id) current = sessions.keys().next().value ?? null;
+  }
+  if (r.result.runtime_copy_removed === false && r.result.error) {
+    await showDialog<void>(
+      'Runtime transcript not removed',
+      (_b, close) => [
+        h('p', { class: 'notice error' }, visibleText(r.result.error!)),
+        buttonRow(h('button', { class: 'primary', onclick: () => close() }, 'OK')),
+      ],
+      undefined,
+    );
+  }
+  await refreshSaved();
+  renderMain();
+}
+
+async function refreshRecent(): Promise<void> {
+  const r = await call<{ folders: RecentFolder[] }>('recent/list', {});
+  if (!r.ok) return;
+  recentFolders = r.result.folders;
+  renderSidebar();
+}
+
+async function removeRecent(path: string): Promise<void> {
+  const r = await call<{ folders: RecentFolder[] }>('recent/remove', { path });
+  if (!r.ok) {
+    await showLaunchError(r.error);
+    return;
+  }
+  recentFolders = r.result.folders;
+  renderSidebar();
+}
+
+function renderRecent(list: HTMLElement): void {
+  if (!recentFolders.length) return;
+  const key = 'recent-folders';
+  const collapsed = collapsedGroups.has(key);
+  const header = h('div', { class: 'group-header' }, h('button', {
+    class: 'group-toggle', 'aria-expanded': String(!collapsed), onclick: () => {
+      if (collapsed) collapsedGroups.delete(key);
+      else collapsedGroups.add(key);
+      renderSidebar();
+    },
+  }, h('span', { class: 'group-name' }, 'Recent folders'), icon('chevron')));
+  const items = h('div', { class: 'group-items', role: 'group', hidden: collapsed });
+  for (const folder of recentFolders) {
+    const row = h(
+      'div',
+      { class: 'session-item', role: 'listitem' },
+      h(
+        'button',
+        {
+          class: 'session-open',
+          tooltip: folder.exists ? folder.display : `${folder.display} (folder missing)`,
+          disabled: !folder.exists,
+          onclick: () => void openProject(folder.path),
+        },
+        h('span', { class: 'session-icon' }, icon('folder')),
+        h('span', { class: 'session-name' }, visibleText(folderName(folder.path))),
+      ),
+      h(
+        'button',
+        {
+          class: 'tool-button small-icon session-menu',
+          tooltip: 'Remove from recent folders',
+          'aria-label': `Remove ${folderName(folder.path)} from recent folders`,
+          onclick: () => void removeRecent(folder.path),
+        },
+        icon('close'),
+      ),
+    );
+    items.appendChild(row);
+  }
+  list.appendChild(h('div', { class: 'session-group', role: 'listitem' }, header, items));
 }
 
 // The user's own Claude Code and Codex sessions, read only: open one to see
@@ -977,6 +1086,7 @@ function sessionActions(ui: SessionUI): MenuItem[] {
     { label: 'Compact context', icon: 'refresh', disabled: s.state !== 'idle', run: () => void compactContext(ui) },
     { label: 'New conversation', icon: 'refresh', disabled: s.state === 'busy' || s.state === 'interrupting', run: () => void clearConversation(ui) },
     { label: 'Close session', icon: 'close', danger: true, run: () => void closeSession(s.session_id) },
+    ...(s.saved_id ? [{ label: 'Delete saved session…', icon: 'trash', danger: true, run: () => void deleteSaved({ id: s.saved_id!, title: sessionTitle(ui), directory: s.project.launch_dir, runtime: s.runtime.name }) }] : []),
   );
   return items;
 }
@@ -2892,6 +3002,7 @@ function onNotification(n: Notification): void {
         sessions.clear();
         current = null;
         void refreshSaved();
+  void refreshRecent();
         hideBanner();
         if (developerMode) await call('developer/setEnabled', { enabled: true });
         renderSidebar();
@@ -3223,6 +3334,7 @@ function init(): void {
   void refreshCodex();
   void refreshImported();
   void refreshSaved();
+  void refreshRecent();
   void openPending();
 }
 
