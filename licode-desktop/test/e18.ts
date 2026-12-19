@@ -598,6 +598,23 @@ async function main(): Promise<void> {
   wc.send('licode:notification', { method: 'session/event', params: { session_id: sessionId, type: 'turn_started', text: 'Another turn' } });
   reportTurnError(failure);
   check('turn-error-can-repeat-next-turn', await waitFor(async () => (await errorNotices()).filter((message) => message === failure).length === 2, 5000));
+  // Activity follows the runtime's events and stops on completion.
+  const activityEvent = (type: string, data: Record<string, unknown> = {}) =>
+    wc.send('licode:notification', { method: 'session/event', params: { session_id: sessionId, type, ...data } });
+  const activityLabel = () => js<string | null>(`document.querySelector('.turn-activity .activity-label')?.textContent ?? null`);
+  activityEvent('turn_started', { text: 'Trace permission mode behavior' });
+  const thinking = await waitFor(async () => (await activityLabel()) === 'Thinking…', 5000);
+  activityEvent('tool_call', { tool: 'Bash', tool_use_id: 'activity-test', input: { command: 'git status', description: 'Tracing permission mode behavior' } });
+  const running = await waitFor(async () => (await activityLabel()) === 'Running command…' && await js<boolean>(
+    `document.querySelector('.tool.running .tool-summary')?.textContent === 'Tracing permission mode behavior'`), 5000);
+  activityEvent('tool_result', { tool_use_id: 'activity-test', content: 'Done' });
+  const resolved = await waitFor(async () => (await activityLabel()) === 'Thinking…' && await js<boolean>(`!document.querySelector('.tool.running')`), 5000);
+  activityEvent('text_delta', { text: 'Here is what I found.' });
+  const responding = await waitFor(async () => (await activityLabel()) === 'Responding…', 5000);
+  wc.send('licode:notification', { method: 'turn/finished', params: { session_id: sessionId, status: 'interrupted' } });
+  const activityStopped = await waitFor(async () => (await activityLabel()) === null, 5000);
+  check('turn-activity', thinking && running && resolved && responding && activityStopped, { thinking, running, resolved, responding, activityStopped });
+
   // A sent message shows its attachments by name; events carry no contents.
   wc.send('licode:notification', { method: 'session/event', params: { session_id: sessionId, type: 'turn_started', text: '',
     attachments: [{ type: 'image', name: 'shot.png', media_type: 'image/png', bytes: 1234 }, { type: 'text', name: 'notes.txt', bytes: 10 }] } });

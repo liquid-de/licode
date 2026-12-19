@@ -77,6 +77,8 @@ interface SessionUI {
   // The current turn's answer: one message holding its text and tool calls.
   response: HTMLElement | null;
   responseText: string[];
+  activity: HTMLElement | null;
+  compacting: boolean;
   // A prompt typed before the session was ready, sent once it is.
   pending: string | null;
   // Pasted pictures and files waiting in the composer.
@@ -411,6 +413,8 @@ function registerSession(snap: SessionSnapshot): SessionUI {
       connectorsOpen: false,
       response: null,
       responseText: [],
+      activity: null,
+      compacting: false,
       pending: null,
       attachments: [],
       outgoing: [],
@@ -1663,6 +1667,7 @@ function noticeTurnError(ui: SessionUI, message: string): void {
 function toolSummary(ui: SessionUI, tool: string, input: Record<string, unknown>): string {
   const s = (k: string) => (typeof input[k] === 'string' ? (input[k] as string) : '');
   const base = ui.snap.project.launch_dir;
+  if (s('description')) return s('description');
   if (tool === 'Bash' || tool === 'command') return s('command').split('\n')[0] ?? '';
   if (Array.isArray(input.paths)) return (input.paths as unknown[]).map((p) => relativeTo(base, String(p))).join(', ');
   if (s('file_path')) return relativeTo(base, s('file_path'));
@@ -1671,7 +1676,6 @@ function toolSummary(ui: SessionUI, tool: string, input: Record<string, unknown>
   if (s('url')) return s('url');
   if (s('query')) return s('query');
   if (tool === 'web_search' && Array.isArray(input.queries)) return input.queries.join(', ');
-  if (s('description')) return s('description');
   return '';
 }
 
@@ -1686,7 +1690,7 @@ function finishStream(ui: SessionUI): void {
 // The current turn's answer, created at its first text or tool call: the
 // model's avatar and name, then everything it did, then Copy and the time.
 function responseBody(ui: SessionUI): HTMLElement {
-  if (!ui.response || !ui.response.isConnected) {
+  if (!ui.response || !ui.transcript.contains(ui.response)) {
     ui.transcript.querySelectorAll('.msg.latest').forEach((el) => el.classList.remove('latest'));
     const texts: string[] = [];
     ui.responseText = texts;
@@ -1703,6 +1707,49 @@ function responseBody(ui: SessionUI): HTMLElement {
   return ui.response.querySelector('.response-body') as HTMLElement;
 }
 
+function toolActivity(tool: string): string {
+  switch (tool) {
+    case 'Bash': case 'command': return 'Running command…';
+    case 'Read': case 'NotebookRead': case 'image_view': return 'Reading…';
+    case 'Grep': case 'Glob': case 'WebSearch': case 'web_search': return 'Searching…';
+    case 'Edit': case 'Write': case 'MultiEdit': case 'NotebookEdit': case 'file_change': return 'Editing…';
+    case 'EnterPlanMode': case 'ExitPlanMode': case 'TodoWrite': case 'TaskCreate': case 'TaskUpdate': return 'Planning…';
+    case 'Agent': case 'Task': return 'Running agent…';
+    case 'WebFetch': return 'Fetching…';
+    default: return 'Using tools…';
+  }
+}
+
+function updateActivity(ui: SessionUI): void {
+  if (!ui.activity) return;
+  const running = [...ui.tools.values()].filter((card) => card.classList.contains('running'));
+  const paused = ui.approvals.length > 0 || ui.snap.state === 'interrupting';
+  const label = ui.snap.state === 'interrupting' ? 'Interrupting…'
+    : ui.approvals.length ? 'Waiting for you'
+    : running.length ? toolActivity(running[running.length - 1]!.dataset.tool ?? '')
+    : ui.compacting ? 'Compacting context…'
+    : ui.stream ? 'Responding…'
+    : ui.snap.mode === 'plan' ? 'Planning…' : 'Thinking…';
+  ui.transcript.classList.toggle('activity-paused', paused);
+  ui.activity.classList.toggle('paused', paused);
+  const text = ui.activity.querySelector('.activity-label')!;
+  if (text.textContent !== label) text.textContent = label;
+  if (ui.transcript.lastElementChild !== ui.activity)
+    stickToBottom(ui, () => ui.transcript.appendChild(ui.activity!));
+}
+
+function finishActivity(ui: SessionUI): void {
+  ui.activity?.remove();
+  ui.activity = null;
+  ui.transcript.classList.remove('activity-paused');
+  for (const card of ui.tools.values()) {
+    if (!card.classList.contains('running')) continue;
+    card.classList.remove('running');
+    card.querySelector('.tool-state')!.textContent = '· ended';
+  }
+  ui.tools.clear();
+}
+
 function onEvent(ui: SessionUI, e: SessionEvent): void {
   ui.events.push(e);
   if (ui.events.length > MAX_DEBUG_EVENTS) ui.events.splice(0, ui.events.length - MAX_DEBUG_EVENTS);
@@ -1717,7 +1764,10 @@ function onEvent(ui: SessionUI, e: SessionEvent): void {
       updateComposerPlaceholder(ui);
       finishStream(ui);
       ui.turnErrors.clear();
+      finishActivity(ui);
       ui.response = null;
+      ui.compacting = e.text === '/compact';
+      ui.activity = h('div', { class: 'turn-activity' }, icon('sparkle'), h('span', { class: 'activity-label' }));
       const attached = Array.isArray(e.attachments) ? (e.attachments as AttachmentSummary[]) : [];
       // This window's own prompt: its pictures are still in memory.
       const sent = attached.length ? ui.outgoing.shift() : undefined;
@@ -1784,7 +1834,7 @@ function onEvent(ui: SessionUI, e: SessionEvent): void {
       // Open WebUI's tool line: a quiet summary that opens to its details.
       const card = h(
         'div',
-        { class: 'tool' },
+        { class: 'tool running', 'data-tool': tool },
         h(
           'details',
           null,
@@ -1794,7 +1844,7 @@ function onEvent(ui: SessionUI, e: SessionEvent): void {
             icon('chevron-right'),
             h('span', { class: 'tool-name' }, visibleText(tool)),
             h('span', { class: 'tool-summary' }, visibleText(toolSummary(ui, tool, input))),
-            h('span', { class: 'tool-state' }),
+            h('span', { class: 'tool-state' }, '· running…'),
           ),
           h('div', { class: 'tool-panel' }, h('div', { class: 'tool-label' }, 'Input'), jsonBlock(input)),
         ),
@@ -1814,6 +1864,7 @@ function onEvent(ui: SessionUI, e: SessionEvent): void {
           responseBody(ui).appendChild(h('div', { class: `tool${e.is_error ? ' error' : ''}` }, ...result));
           return;
         }
+        card.classList.remove('running');
         if (e.input && typeof e.input === 'object') {
           const input = e.input as Record<string, unknown>;
           card.querySelector('.tool-panel .json')?.replaceWith(jsonBlock(input));
@@ -1860,7 +1911,7 @@ function onEvent(ui: SessionUI, e: SessionEvent): void {
       const tokens = typeof e.tokens_before === 'number' && typeof e.tokens_after === 'number'
         ? ` · ${formatTokens(e.tokens_before)} → ${formatTokens(e.tokens_after)} tokens` : '';
       const text = `Context compacted (${String(e.trigger)})${tokens}`;
-      if (ui.response && ui.response.isConnected)
+      if (ui.response && ui.transcript.contains(ui.response))
         stickToBottom(ui, () => responseBody(ui).appendChild(h('div', { class: 'notice info' }, text)));
       else
         notice(ui, 'info', text);
@@ -1885,10 +1936,12 @@ function onEvent(ui: SessionUI, e: SessionEvent): void {
       break;
     case 'runtime_exited':
       finishStream(ui);
+      finishActivity(ui);
       break;
     default:
       break; // turn_completed is reported by turn/finished; raw only in the Events view
   }
+  updateActivity(ui);
   updateEmpty(ui);
 }
 
@@ -2602,6 +2655,7 @@ function onNotification(n: Notification): void {
   const p = n.params ?? {};
   if (n.method === 'server/exited') {
     serverDown = true;
+    for (const ui of sessions.values()) finishActivity(ui);
     showBanner(`licode app-server stopped unexpectedly${p.code !== null && p.code !== undefined ? ` (exit ${p.code})` : p.signal ? ` (${p.signal})` : ''}. Its sessions are gone.`, 'Restart', async () => {
       const r = await bridge.reconnect();
       if (r.ok) {
@@ -2632,6 +2686,8 @@ function onNotification(n: Notification): void {
     case 'session/updated':
       ui.snap = p.session as SessionSnapshot;
       ui.approvals = ui.snap.open_approvals.slice();
+      if (ui.snap.state === 'idle' || ui.snap.state === 'ended') finishActivity(ui);
+      else updateActivity(ui);
       sendPending(ui);
       renderSidebar();
       if (ui.snap.session_id === current) renderUsageIndicator();
@@ -2643,6 +2699,7 @@ function onNotification(n: Notification): void {
       break;
     case 'approval/requested':
       if (!ui.approvals.some((a) => a.request_id === p.approval.request_id)) ui.approvals.push(p.approval as Approval);
+      updateActivity(ui);
       renderApproval(ui);
       renderSidebar();
       if (ui.snap.session_id === current) {
@@ -2652,6 +2709,7 @@ function onNotification(n: Notification): void {
       break;
     case 'approval/closed':
       ui.approvals = ui.approvals.filter((a) => a.request_id !== p.request_id);
+      updateActivity(ui);
       renderApproval(ui);
       renderSidebar();
       if (ui.snap.session_id === current) {
@@ -2661,6 +2719,7 @@ function onNotification(n: Notification): void {
       break;
     case 'turn/finished':
       finishStream(ui);
+      finishActivity(ui);
       ui.response?.classList.add('done');
       if (p.status === 'success' && ui.snap.runtime.name === 'codex' && ui.response?.querySelector('.msg-body')) {
         const input = ui.snap.session_id === current ? document.querySelector<HTMLTextAreaElement>('#composer-input') : null;
@@ -2674,6 +2733,7 @@ function onNotification(n: Notification): void {
       else if (p.status !== 'success') noticeTurnError(ui, p.error_message || 'The turn ended with an error.');
       break;
     case 'session/ended': {
+      finishActivity(ui);
       ui.approvals = [];
       ui.response?.classList.add('done');
       const tail: string[] = Array.isArray(p.stderr_tail) ? p.stderr_tail : [];
@@ -2692,8 +2752,8 @@ function onNotification(n: Notification): void {
       ui.promptSuggestion = '';
       renderSidebar();
       if (ui.snap.session_id === current) renderMain();
+      finishActivity(ui);
       clear(ui.transcript);
-      ui.tools.clear();
       ui.stream = null;
       ui.response = null;
       ui.responseText = [];
