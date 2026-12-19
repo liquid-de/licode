@@ -21,6 +21,7 @@ inline constexpr const char *kTurnStart = "turn/start";
 inline constexpr const char *kTurnInterrupt = "turn/interrupt";
 inline constexpr const char *kModelList = "model/list";
 inline constexpr const char *kAccountRead = "account/read";
+inline constexpr const char *kAccountRateLimitsRead = "account/rateLimits/read";
 inline constexpr const char *kSkillsExtraRootsSet = "skills/extraRoots/set";
 // Client notification (ClientNotification.json).
 inline constexpr const char *kInitialized = "initialized";
@@ -44,7 +45,7 @@ inline QStringList clientRequests()
 {
     return {QString::fromLatin1(kInitialize), QString::fromLatin1(kThreadStart), QString::fromLatin1(kThreadFork),
             QString::fromLatin1(kThreadCompactStart), QString::fromLatin1(kTurnStart), QString::fromLatin1(kTurnInterrupt), QString::fromLatin1(kModelList),
-            QString::fromLatin1(kAccountRead), QString::fromLatin1(kSkillsExtraRootsSet)};
+            QString::fromLatin1(kAccountRead), QString::fromLatin1(kAccountRateLimitsRead), QString::fromLatin1(kSkillsExtraRootsSet)};
 }
 inline QStringList serverNotifications()
 {

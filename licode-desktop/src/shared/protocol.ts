@@ -221,7 +221,12 @@ export interface UsageReport {
     severity: string;
     resets_at: string;
     active: boolean;
+    bucket_id?: string;
+    bucket_name?: string;
+    model?: string;
+    window_minutes?: number;
   }[];
+  credits?: { balance: string; unlimited: boolean; has_credits: boolean };
   session_cost_usd: number | null;
   session_duration_ms: number;
   session_api_duration_ms: number;

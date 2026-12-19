@@ -618,6 +618,8 @@ function renderMain(): void {
   // Names the window in the task manager.
   document.title = ui ? `${visibleText(sessionTitle(ui))} — Licode` : 'Licode';
   renderTitlebar(ui);
+  renderUsageIndicator();
+  void refreshUsage(ui?.snap.runtime.name ?? preferred.runtime);
   welcome.hidden = !!ui;
   view.hidden = !ui;
   document.body.classList.toggle('no-session', !ui);
@@ -799,7 +801,7 @@ function sessionActions(ui: SessionUI): MenuItem[] {
   const s = ui.snap;
   const items: MenuItem[] = [
     { label: 'Changes…', icon: 'diff', run: () => void openDiff(ui, 'session') },
-    { label: 'Usage limits…', icon: 'gauge', disabled: s.state === 'ended', run: () => void openUsage(ui) },
+    { label: 'Usage limits…', icon: 'gauge', run: () => void openSettings('usage') },
   ];
   if (developerMode) items.push({ label: 'Events…', icon: 'events', run: () => openDebug(ui) });
   items.push(
@@ -975,7 +977,7 @@ function renderDetails(ui: SessionUI | undefined): void {
         : null,
     ),
     h('h3', { class: 'details-heading' }, 'Account'),
-    group(detailRow('gauge', 'Usage limits', 'From Claude Code', h('button', { class: 'small', disabled: s.state === 'ended', onclick: () => void openUsage(ui) }, 'View'))),
+    group(detailRow('gauge', 'Usage limits', `From ${rt(ui)}`, h('button', { class: 'small', onclick: () => void openSettings('usage') }, 'View'))),
     developerMode ? h('h3', { class: 'details-heading' }, 'Developer') : null,
     developerMode ? group(detailRow('events', 'Runtime events', `${ui.events.length} in memory`, h('button', { class: 'small', onclick: () => openDebug(ui) }, 'View'))) : null,
     h(
@@ -1531,49 +1533,233 @@ function renderDiffFile(f: DiffFile): HTMLElement {
 
 // ------------------------------------------------------------------ usage
 
-async function openUsage(ui: SessionUI): Promise<void> {
-  const r = await call('session/requestUsage', { session_id: ui.snap.session_id });
-  await showDialog<void>(
-    'Usage',
-    (body) => {
-      if (!r.ok) return [h('p', { class: 'notice error' }, errorText(r.error))];
-      const fill = () => {
-        clear(body);
-        if (!ui.usage) {
-          body.appendChild(h('p', { class: 'muted' }, 'Asking Claude Code…'));
-          return;
-        }
-        renderUsage(body, ui.usage);
-      };
-      ui.usage = null;
-      usageWaiter = () => fill();
-      fill();
-      return;
-    },
-    undefined,
-  );
-  usageWaiter = null;
+type UsageLimit = UsageReport['limits'][number];
+interface ProviderUsage {
+  report?: UsageReport;
+  models: ModelInfo[];
+  loading: boolean;
+  error?: string;
+  checkedAt: number;
+}
+const providerUsage: Record<RuntimeName, ProviderUsage> = {
+  claude: { models: [], loading: false, checkedAt: 0 },
+  codex: { models: [], loading: false, checkedAt: 0 },
+};
+const usageRefreshMs = 120_000;
+
+async function refreshUsage(runtime: RuntimeName, force = false): Promise<void> {
+  const state = providerUsage[runtime];
+  if (serverDown || state.loading || (!force && Date.now() - state.checkedAt < usageRefreshMs)) return;
+  state.loading = true;
+  state.error = undefined;
+  updateUsageViews();
+  const r = await call<{ report: UsageReport; models: ModelInfo[] }>('runtime/requestUsage', { runtime });
+  state.loading = false;
+  state.checkedAt = Date.now();
+  if (r.ok) {
+    state.report = r.result.report;
+    state.models = r.result.models;
+  } else {
+    state.error = errorText(r.error);
+  }
+  updateUsageViews();
 }
 
-let usageWaiter: (() => void) | null = null;
-
-function renderUsage(box: HTMLElement, u: UsageReport): void {
-  if (u.subscription_type) box.appendChild(h('p', null, `Plan: ${u.subscription_type}`));
-  if (!u.rate_limits_available) box.appendChild(h('p', { class: 'muted' }, visibleText(u.rate_limits_unavailable_reason || 'Rate limits are not reported.')));
-  for (const l of u.limits) {
-    const pct = Math.max(0, Math.min(100, l.used_percent));
-    box.appendChild(
-      h(
-        'div',
-        { class: `limit ${l.severity}` },
-        h('div', { class: 'limit-label' }, `${l.kind.replace(/_/g, ' ')}${l.scope ? ` (${l.scope})` : ''}`, h('span', { class: 'muted' }, ` · ${l.precise ? pct.toFixed(1) : Math.round(pct)}% used${l.resets_at ? ` · resets ${new Date(l.resets_at).toLocaleString()}` : ''}`)),
-        h('div', { class: 'meter', role: 'meter', 'aria-valuenow': String(pct), 'aria-valuemin': '0', 'aria-valuemax': '100' }, h('div', { class: 'meter-fill' })),
-      ),
-    );
-    const fillEl = box.lastElementChild!.querySelector('.meter-fill') as HTMLElement;
-    fillEl.style.width = `${pct}%`;
+function activeUsage(): { runtime: RuntimeName; model: string; label: string; state: ProviderUsage; limits: UsageLimit[] } {
+  const ui = current ? sessions.get(current) : undefined;
+  const runtime = ui?.snap.runtime.name ?? preferred.runtime;
+  const model = ui?.snap.model ?? preferred.model;
+  const state = providerUsage[runtime];
+  const info = model ? state.models.find((m) => m.value === model || m.resolved_model === model) : state.models.find((m) => m.is_default);
+  const label = ui ? modelLabel(ui.snap) : info?.display_name || model || runtimeTitle(runtime);
+  const all = state.report?.limits ?? [];
+  const modelId = (info?.resolved_model || model).toLowerCase();
+  let limits: UsageLimit[];
+  if (runtime === 'codex') {
+    const dedicated = all.filter((l) => !!modelId && [l.model, l.bucket_id].some((id) => id?.toLowerCase() === modelId));
+    limits = dedicated.length ? dedicated : all.filter((l) => !l.bucket_id || l.bucket_id === 'codex');
+  } else {
+    limits = all.filter((l) => ['session', 'five_hour', 'weekly_all', 'seven_day'].includes(l.kind) ||
+      ['opus', 'sonnet', 'haiku'].some((family) => modelId.includes(family) && (l.kind === `weekly_${family}` || l.scope.toLowerCase() === family)));
   }
-  if (u.session_cost_usd !== null) box.appendChild(h('p', { class: 'muted' }, `This session: $${u.session_cost_usd.toFixed(4)} (estimated by Claude Code)`));
+  return { runtime, model, label, state, limits };
+}
+
+function remaining(l: UsageLimit): number {
+  const pct = 100 - Math.max(0, Math.min(100, l.used_percent));
+  return l.precise ? Number(pct.toFixed(1)) : Math.round(pct);
+}
+
+function limitLabel(l: UsageLimit): string {
+  const minutes = l.window_minutes;
+  if (minutes === 10080 || l.kind === 'weekly_all' || l.kind === 'seven_day') return 'Weekly limit';
+  if (minutes === 300 || l.kind === 'session' || l.kind === 'five_hour') return '5-hour limit';
+  if (minutes) return minutes % 1440 === 0 ? `${minutes / 1440}-day limit` : minutes % 60 === 0 ? `${minutes / 60}-hour limit` : `${minutes}-minute limit`;
+  if (l.kind.startsWith('weekly_')) return `Weekly limit · ${l.kind.slice(7).replace(/_/g, ' ')}`;
+  return l.kind.replace(/_/g, ' ');
+}
+
+function resetLabel(value: string): string {
+  const time = Date.parse(value);
+  if (!Number.isFinite(time)) return 'Reset time unavailable';
+  const mins = Math.ceil((time - Date.now()) / 60_000);
+  if (mins <= 0) return 'Reset due — awaiting update';
+  const days = Math.floor(mins / 1440);
+  const hours = Math.floor(mins % 1440 / 60);
+  return `Resets in ${[days && `${days}d`, hours && `${hours}h`, mins % 60 && `${mins % 60}m`].filter(Boolean).join(' ')}`;
+}
+
+function usageSource(u: UsageReport): string {
+  const plan = u.subscription_type.replace(/_/g, ' ');
+  return plan ? `Usage source: ${plan.charAt(0).toUpperCase()}${plan.slice(1)} plan` : 'Account usage';
+}
+
+function usageStatus(state: ProviderUsage): string {
+  if (state.loading) return 'Checking usage…';
+  if (state.error) return state.error;
+  return state.report?.rate_limits_unavailable_reason || 'No usage limits reported.';
+}
+
+function usageRow(l: UsageLimit, meter = false): HTMLElement {
+  const reset = h('span', { class: 'reset-tooltip', role: 'tooltip' }, resetLabel(l.resets_at));
+  const row = h('div', { class: 'usage-limit-row', tabindex: 0, 'aria-label': `${limitLabel(l)}, ${remaining(l)}% left, ${resetLabel(l.resets_at)}` },
+    h('span', null, limitLabel(l)), h('span', null, `${remaining(l)}% left`), reset);
+  row.addEventListener('mouseenter', () => { reset.textContent = resetLabel(l.resets_at); });
+  row.addEventListener('focus', () => { reset.textContent = resetLabel(l.resets_at); });
+  if (!meter) return row;
+  const fill = h('div', { class: 'meter-fill' });
+  fill.style.width = `${remaining(l)}%`;
+  return h('div', { class: `limit ${l.severity}` }, row,
+    h('div', { class: 'meter', role: 'meter', 'aria-label': limitLabel(l), 'aria-valuenow': String(remaining(l)), 'aria-valuemin': '0', 'aria-valuemax': '100' }, fill),
+    l.resets_at ? h('small', { class: 'muted usage-reset-date' }, `Resets ${new Date(l.resets_at).toLocaleString()}`) : null);
+}
+
+function creditsRow(u: UsageReport): HTMLElement | null {
+  if (u.credits) return h('div', { class: 'usage-limit-row' }, 'Credits', u.credits.unlimited ? 'Unlimited' : u.credits.balance ? `${u.credits.balance} credits` : u.credits.has_credits ? 'Available' : '0 credits');
+  if (!u.extra_usage) return null;
+  const extra = u.extra_usage;
+  const amount = (n: number) => `${n.toFixed(2)}${extra.currency ? ` ${extra.currency}` : ''}`;
+  const detail = !extra.enabled ? 'Disabled' : extra.used_amount !== null ? `${amount(extra.used_amount)}${extra.limit_amount !== null ? ` / ${amount(extra.limit_amount)}` : ''}` : 'Enabled';
+  return h('div', { class: 'usage-limit-row' }, 'Extra usage', detail);
+}
+
+function renderUsageSettings(box: HTMLElement): void {
+  clear(box);
+  for (const runtime of ['claude', 'codex'] as const) {
+    const state = providerUsage[runtime];
+    const u = state.report;
+    const card = h('section', { class: 'usage-provider' },
+      h('div', { class: 'usage-provider-heading' }, h('h3', null, runtimeTitle(runtime)),
+        h('button', { class: 'small', disabled: state.loading, onclick: () => void refreshUsage(runtime, true) }, state.loading ? 'Checking…' : 'Refresh')));
+    if (!u || state.error || !u.rate_limits_available) card.appendChild(h('p', { class: 'muted small' }, visibleText(usageStatus(state))));
+    if (u) {
+      card.appendChild(h('p', { class: 'muted small' }, usageSource(u)));
+      const groups = new Map<string, UsageLimit[]>();
+      for (const l of u.limits) {
+        const key = l.bucket_id || 'shared';
+        const group = groups.get(key) ?? [];
+        group.push(l);
+        groups.set(key, group);
+      }
+      for (const [key, limits] of groups) {
+        const first = limits[0]!;
+        const name = key === 'shared' || key === 'codex' ? 'Shared limits' :
+          state.models.find((m) => m.value === first.model || m.resolved_model === first.model)?.display_name || first.bucket_name || first.model || key;
+        card.appendChild(h('h4', null, visibleText(name)));
+        if (key === 'shared' || key === 'codex') {
+          const sharedModels = state.models.filter((m) => !u.limits.some((l) => l.model && (l.model === m.value || l.model === m.resolved_model)));
+          if (sharedModels.length) card.appendChild(h('p', { class: 'muted small usage-models' }, visibleText(sharedModels.map((m) => m.display_name || m.value).join(' · '))));
+        }
+        for (const l of limits) card.appendChild(usageRow(l, true));
+      }
+      append(card, creditsRow(u));
+    }
+    const ui = current ? sessions.get(current) : undefined;
+    if (ui?.snap.runtime.name === runtime && ui.usage?.session_cost_usd != null) {
+      card.appendChild(h('p', { class: 'muted small' }, `This session: $${ui.usage.session_cost_usd.toFixed(4)} (estimated by ${runtimeTitle(runtime)})`));
+    }
+    box.appendChild(card);
+  }
+}
+
+function placeUsageOverlay(el: HTMLElement): void {
+  const anchor = $('#usage-indicator').getBoundingClientRect();
+  el.style.left = `${Math.max(6, Math.min(anchor.left, window.innerWidth - el.offsetWidth - 6))}px`;
+  el.style.bottom = `${window.innerHeight - anchor.top + 6}px`;
+}
+
+function renderUsageIndicator(): void {
+  const active = activeUsage();
+  const button = $('#usage-indicator');
+  const tooltip = $('#usage-tooltip');
+  const popup = $('#usage-popup');
+  const pct = active.limits.length ? Math.min(...active.limits.map(remaining)) : null;
+  clear(button);
+  const ring = h('span', { class: 'usage-ring', 'aria-hidden': 'true' });
+  ring.style.setProperty('--remaining', `${pct ?? 0}%`);
+  ring.classList.toggle('unknown', pct === null);
+  ring.classList.toggle('low', pct !== null && pct <= 20);
+  button.appendChild(ring);
+  button.setAttribute('aria-label', `${active.label} usage${pct === null ? '' : `, ${pct}% remaining`}`);
+  clear(tooltip);
+  if (active.limits.length) {
+    for (const l of active.limits) tooltip.appendChild(h('div', null, `${limitLabel(l)} · ${remaining(l)}% remaining`));
+    if (active.state.error) tooltip.appendChild(h('div', { class: 'muted small' }, 'Refresh failed · last reported usage'));
+  } else tooltip.appendChild(h('div', null, visibleText(usageStatus(active.state))));
+  if (!tooltip.hidden) placeUsageOverlay(tooltip);
+  if (popup.hidden) return;
+  clear(popup);
+  const u = active.state.report;
+  append(popup, h('div', { class: 'usage-popup-heading' }, h('strong', null, visibleText(active.label)), u ? h('span', { class: 'muted small' }, usageSource(u)) : null),
+    h('div', { class: 'usage-popup-limits' }, ...active.limits.map((l) => usageRow(l)),
+      !active.limits.length || active.state.error ? h('p', { class: 'muted small' }, visibleText(usageStatus(active.state))) : null,
+      u ? creditsRow(u) : null),
+    h('button', { class: 'usage-manage', onclick: () => { closeUsagePopup(); void openSettings('usage'); } }, 'Manage usage', icon('chevron-right')));
+  placeUsageOverlay(popup);
+}
+
+function updateUsageViews(): void {
+  renderUsageIndicator();
+  const settings = document.getElementById('usage-settings');
+  if (settings) renderUsageSettings(settings);
+}
+
+function closeUsagePopup(): void {
+  $('#usage-popup').hidden = true;
+  $('#usage-indicator').setAttribute('aria-expanded', 'false');
+}
+
+function initUsageIndicator(): void {
+  const button = $('#usage-indicator');
+  const tooltip = $('#usage-tooltip');
+  const popup = $('#usage-popup');
+  const showTooltip = () => {
+    if (!popup.hidden) return;
+    tooltip.hidden = false;
+    renderUsageIndicator();
+    void refreshUsage(activeUsage().runtime);
+  };
+  button.addEventListener('mouseenter', showTooltip);
+  button.addEventListener('focus', showTooltip);
+  button.addEventListener('mouseleave', () => { tooltip.hidden = true; });
+  button.addEventListener('blur', () => { tooltip.hidden = true; });
+  button.addEventListener('click', () => {
+    tooltip.hidden = true;
+    if (!popup.hidden) { closeUsagePopup(); return; }
+    popup.hidden = false;
+    button.setAttribute('aria-expanded', 'true');
+    renderUsageIndicator();
+    void refreshUsage(activeUsage().runtime);
+  });
+  document.addEventListener('pointerdown', (e) => {
+    if (!popup.contains(e.target as Node) && !button.contains(e.target as Node)) closeUsagePopup();
+  });
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape' && !popup.hidden) { closeUsagePopup(); button.focus(); }
+  });
+  window.addEventListener('resize', () => { if (!popup.hidden) placeUsageOverlay(popup); });
+  window.addEventListener('blur', () => { closeUsagePopup(); tooltip.hidden = true; });
+  setInterval(() => { if (!document.hidden) void refreshUsage(activeUsage().runtime); }, usageRefreshMs);
 }
 
 // ------------------------------------------------------------------ developer view
@@ -1615,7 +1801,7 @@ function openDebug(ui: SessionUI): void {
 
 // ------------------------------------------------------------------ settings
 
-async function openSettings(): Promise<void> {
+async function openSettings(initialTab = 'general'): Promise<void> {
   const cfg = await call<UserConfig>('config/read');
   if (!cfg.ok) {
     await showDialog<void>('Settings', () => [h('p', { class: 'notice error' }, errorText(cfg.error))], undefined);
@@ -1704,6 +1890,8 @@ async function openSettings(): Promise<void> {
       dev.addEventListener('change', async () => {
         dev.checked = await setDeveloperMode(dev.checked);
       });
+      const usageSettings = h('div', { id: 'usage-settings' });
+      renderUsageSettings(usageSettings);
       const sections: [string, string, string, Child[]][] = [
         [
           'general',
@@ -1732,6 +1920,12 @@ async function openSettings(): Promise<void> {
             h('div', { class: 'row' }, path, h('button', { onclick: () => void check() }, 'Check')),
             status,
           ],
+        ],
+        [
+          'usage',
+          'Usage',
+          'gauge',
+          [usageSettings],
         ],
         [
           'system-prompts',
@@ -1771,12 +1965,18 @@ async function openSettings(): Promise<void> {
       const show = (id: string) => {
         tabs.querySelectorAll<HTMLElement>('[role="tab"]').forEach((t) => t.setAttribute('aria-selected', String(t.dataset.tab === id)));
         panes.querySelectorAll<HTMLElement>('[role="tabpanel"]').forEach((p) => (p.hidden = p.dataset.tab !== id));
+        if (id === 'usage') {
+          void refreshUsage('claude');
+          void refreshUsage('codex');
+          const ui = current ? sessions.get(current) : undefined;
+          if (ui?.snap.runtime.name === 'claude' && ui.snap.state === 'idle') void call('session/requestUsage', { session_id: ui.snap.session_id });
+        }
       };
       for (const [id, label, iconName, content] of sections) {
         tabs.appendChild(h('button', { class: 'settings-tab', role: 'tab', 'data-tab': id, onclick: () => show(id) }, icon(iconName), label));
         panes.appendChild(h('div', { class: 'settings-pane', role: 'tabpanel', 'data-tab': id, 'aria-label': label }, ...content));
       }
-      show('general');
+      show(initialTab);
       panes.classList.add('settings-pane');
       return [
         h('div', { class: 'settings-layout' }, tabs, panes),
@@ -1876,6 +2076,7 @@ function onNotification(n: Notification): void {
       ui.approvals = ui.snap.open_approvals.slice();
       sendPending(ui);
       renderSidebar();
+      if (ui.snap.session_id === current) renderUsageIndicator();
       if (ui.snap.session_id === current) {
         renderApproval(ui);
         renderComposer(ui);
@@ -1904,6 +2105,7 @@ function onNotification(n: Notification): void {
       finishStream(ui);
       ui.response?.classList.add('done');
       void refreshChanges(ui);
+      void refreshUsage(ui.snap.runtime.name, true);
       if (p.status === 'interrupted') notice(ui, 'warn', 'Interrupted.');
       else if (p.status !== 'success') notice(ui, 'error', p.error_message || 'The turn ended with an error.');
       break;
@@ -1932,15 +2134,22 @@ function onNotification(n: Notification): void {
       ui.responseText = [];
       ui.approvals = [];
       ui.events = [];
+      ui.usage = null;
       notice(ui, 'info', 'New conversation. The Session diff still compares with the start of this session.');
       break;
     case 'session/controlFailed':
       notice(ui, 'error', `${rt(ui)} refused: ${String(p.message ?? '')}`);
       break;
-    case 'session/usage':
+    case 'session/usage': {
+      const state = providerUsage[ui.snap.runtime.name];
       ui.usage = p.report as UsageReport;
-      usageWaiter?.();
+      state.report = ui.usage;
+      state.models = ui.snap.models;
+      state.checkedAt = Date.now();
+      state.error = undefined;
+      updateUsageViews();
       break;
+    }
   }
 }
 
@@ -1974,7 +2183,11 @@ function panelShown(which: 'sidebar' | 'details'): boolean {
 }
 
 function togglePanel(which: 'sidebar' | 'details'): void {
-  if (which === 'sidebar') document.body.classList.toggle('hide-sidebar');
+  if (which === 'sidebar') {
+    document.body.classList.toggle('hide-sidebar');
+    closeUsagePopup();
+    $('#usage-tooltip').hidden = true;
+  }
   else document.body.classList.toggle('show-details');
   updatePanelButtons();
 }
@@ -2038,10 +2251,9 @@ function openSearch(): void {
 }
 
 function userMenu(anchor: HTMLElement): void {
-  const ui = current ? sessions.get(current) : undefined;
   showMenu(anchor, [
     { label: 'Settings…', icon: 'gear', run: () => void openSettings() },
-    { label: 'Usage limits…', icon: 'gauge', disabled: !ui || ui.snap.state === 'ended', run: () => ui && void openUsage(ui) },
+    { label: 'Usage limits…', icon: 'gauge', run: () => void openSettings('usage') },
     { separator: true, label: '' },
     { label: 'Developer mode', checked: developerMode, run: () => void setDeveloperMode(!developerMode) },
   ]);
@@ -2113,6 +2325,7 @@ function init(): void {
   $('#welcome-settings').append(icon('gear'), h('span', null, 'Settings…'));
   updatePanelButtons();
   initSidebarResize();
+  initUsageIndicator();
   $('#open-project').addEventListener('click', () => void openProject());
   $('#welcome-place').addEventListener('click', () => void openProject(undefined, welcomeDraft()));
   $('#new-chat').addEventListener('click', () => void newChat());

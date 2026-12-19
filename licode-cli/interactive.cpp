@@ -82,11 +82,15 @@ QString usageLimitLabel(const ClaudeUsageLimit &lim)
         base = QStringLiteral("Weekly (OAuth apps)");
     else if (lim.kind == QLatin1String("weekly_cowork") || lim.kind == QLatin1String("seven_day_cowork"))
         base = QStringLiteral("Weekly (Cowork)");
+    else if (lim.windowMinutes > 0)
+        base = QStringLiteral("Limit (%1 min)").arg(lim.windowMinutes);
     else {
         base = sanitizeForTerminal(lim.kind).replace(QLatin1Char('_'), QLatin1Char(' '));
         if (!base.isEmpty())
             base[0] = base.at(0).toUpper();
     }
+    if (!lim.bucketId.isEmpty() && lim.bucketId != QLatin1String("codex"))
+        base += QStringLiteral(" (%1)").arg(sanitizeForTerminal(lim.bucketName.isEmpty() ? lim.bucketId : lim.bucketName));
     if (!lim.scope.isEmpty())
         base += QStringLiteral(" (%1)").arg(sanitizeForTerminal(lim.scope));
     return base;
@@ -1010,6 +1014,14 @@ private:
                             .arg(usageLimitLabel(lim), -18)
                             .arg(sgr(color), bar, sgr(style::reset), detail);
             }
+        }
+
+        if (report.credits) {
+            const UsageCredits &c = *report.credits;
+            const QString balance = c.unlimited ? QStringLiteral("unlimited")
+                : !c.balance.isEmpty() ? sanitizeForTerminal(c.balance)
+                : c.hasCredits ? QStringLiteral("available") : QStringLiteral("0");
+            rows << QStringLiteral("  %1  %2").arg(QStringLiteral("Credits"), -18).arg(balance);
         }
 
         if (report.extraUsage) {

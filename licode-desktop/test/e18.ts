@@ -193,6 +193,13 @@ async function main(): Promise<void> {
   const promptSettingsOpened = await waitFor(async () => await js<boolean>(`!!document.querySelector('dialog.settings[open] [data-tab="system-prompts"]')`), 5000);
   check('system-prompt-settings-open', promptSettingsOpened);
   if (promptSettingsOpened) {
+    await js(`document.querySelector('[role="tab"][data-tab="usage"]').click()`);
+    const usageLoaded = await waitFor(async () => await js<boolean>(`(() => {
+      const pane = document.querySelector('[role="tabpanel"][data-tab="usage"]');
+      return !pane.hidden && pane.textContent.includes('Codex') && pane.textContent.includes('73% left') &&
+        pane.textContent.includes('96% left') && pane.textContent.includes('55% left') && pane.textContent.includes('0 credits');
+    })()`), 10000);
+    check('usage-settings-multi-bucket', usageLoaded);
     const switched = await js<boolean>(`(() => {
       document.querySelector('[role="tab"][data-tab="system-prompts"]').click();
       const mode = document.getElementById('system-prompt-mode');
@@ -221,6 +228,14 @@ async function main(): Promise<void> {
     }, 5000);
     check('system-prompts-saved', saved);
   }
+  await js(`document.getElementById('usage-indicator').dispatchEvent(new MouseEvent('mouseenter'))`);
+  check('usage-ring-tooltip', await js<boolean>(`!document.getElementById('usage-tooltip').hidden`));
+  await js(`document.getElementById('usage-indicator').click()`);
+  check('usage-ring-popup', await js<boolean>(`!document.getElementById('usage-popup').hidden && document.getElementById('usage-tooltip').hidden`));
+  await js(`document.querySelector('.usage-manage').click()`);
+  const manageOpened = await waitFor(async () => await js<boolean>(`document.querySelector('dialog.settings[open] [role="tab"][data-tab="usage"]')?.getAttribute('aria-selected') === 'true'`), 5000);
+  check('usage-manage-opens-settings', manageOpened);
+  await js(`document.querySelector('dialog.settings[open] .dialog-header button')?.click()`);
 
   // --- title bar: no system frame; the KDE decoration's buttons, from its
   // Aurorae theme, in kwinrc's order (XM left, IA right; M is not offered).

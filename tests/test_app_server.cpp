@@ -1041,7 +1041,35 @@ private Q_SLOTS:
         r = s.call(QStringLiteral("session/setModel"), with({{QStringLiteral("model"), QStringLiteral("claude:sonnet")}}));
         QCOMPARE(errorData(r).value(QStringLiteral("kind")).toString(), QStringLiteral("model_unavailable"));
         r = s.call(QStringLiteral("session/requestUsage"), with({}));
-        QVERIFY(r.contains(QStringLiteral("error")));
+        QVERIFY(r.contains(QStringLiteral("result")));
+        const auto usage = s.waitMethod("session/usage");
+        QVERIFY(usage);
+        QCOMPARE(usage->value(QStringLiteral("params")).toObject().value(QStringLiteral("report")).toObject()
+                     .value(QStringLiteral("limits")).toArray().size(), 3);
+        s.call(QStringLiteral("shutdown"));
+        QVERIFY(s.waitExit(8000));
+    }
+
+    void accountUsageWithoutSession()
+    {
+        Server s({{QStringLiteral("FAKE_CLAUDE_FIXTURE"), synthetic("synthetic-usage.jsonl")}});
+        QVERIFY(s.initialize());
+        const QJsonObject codex = s.result(QStringLiteral("runtime/requestUsage"), {{QStringLiteral("runtime"), QStringLiteral("codex")}});
+        const QJsonObject report = codex.value(QStringLiteral("report")).toObject();
+        QCOMPARE(report.value(QStringLiteral("subscription_type")).toString(), QStringLiteral("plus"));
+        QVERIFY(report.value(QStringLiteral("rate_limits_available")).toBool());
+        QCOMPARE(report.value(QStringLiteral("credits")).toObject().value(QStringLiteral("balance")).toString(), QStringLiteral("0"));
+        QCOMPARE(codex.value(QStringLiteral("models")).toArray().size(), 2);
+        const QJsonArray limits = report.value(QStringLiteral("limits")).toArray();
+        QCOMPARE(limits.size(), 3);
+        const QJsonObject hourly = limits.at(0).toObject();
+        QCOMPARE(hourly.value(QStringLiteral("used_percent")).toInt(), 27);
+        QCOMPARE(hourly.value(QStringLiteral("window_minutes")).toInt(), 300);
+        QCOMPARE(hourly.value(QStringLiteral("resets_at")).toString(), QStringLiteral("2099-01-01T00:00:00Z"));
+        QCOMPARE(limits.at(2).toObject().value(QStringLiteral("model")).toString(), QStringLiteral("gpt-fake-mini"));
+        const QJsonObject claude = s.result(QStringLiteral("runtime/requestUsage"), {{QStringLiteral("runtime"), QStringLiteral("claude")}});
+        QCOMPARE(claude.value(QStringLiteral("report")).toObject().value(QStringLiteral("limits")).toArray().size(), 2);
+        QCOMPARE(s.result(QStringLiteral("session/list")).value(QStringLiteral("sessions")).toArray().size(), 0);
         s.call(QStringLiteral("shutdown"));
         QVERIFY(s.waitExit(8000));
     }

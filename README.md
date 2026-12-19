@@ -134,6 +134,10 @@ and under your KDE title bar buttons:
   runtime, launch, state, the Session and Working tree diffs and usage
   limits. It starts hidden. **Compact context** in the session actions or Controls runs the runtime’s own compaction between turns.
 
+The usage ring in the lower-left sidebar shows the remaining quota for the
+selected model. Hover for the limit summary, or click for reset times, credits
+and a link to **Settings → Usage**, where both runtimes' reported quotas appear.
+
 The welcome screen has the same composer: sending starts a private chat with
 that prompt. **Open project…** opens a folder; **New chat** starts a chat in an empty
 temporary folder that is removed when the chat closes. Folders given on the
@@ -232,7 +236,7 @@ at once, and whatever you were typing stays in the prompt:
 | `/plan` | Switch to Plan mode |
 | `/diff [N\|PATH\|all]` | The Session diff: what changed since Licode started |
 | `/diff tree [N\|PATH\|all]` | The Working tree diff: staged, unstaged and untracked changes against Git |
-| `/usage` | Fetch live account usage limits, how much quota is left, and reset times from Claude Code |
+| `/usage` | Fetch live account usage limits, how much quota is left, and reset times from the current runtime |
 | `/compact` | Compact the model context between turns, keeping the transcript and Session diff. |
 | `/clear` | Start a new conversation. The Session diff keeps its starting point. |
 | `/help`, `/exit`, `/quit` | |

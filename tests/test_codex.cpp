@@ -392,7 +392,14 @@ private Q_SLOTS:
         QVERIFY2(s.requestEffort(ReasoningEffort::Low, &err), qPrintable(err));
         QVERIFY(!s.requestModel(QStringLiteral("gpt-fake-hidden"), &err));
         QVERIFY(!s.requestMode(PermissionMode::AcceptEdits, &err));
-        QVERIFY(!s.requestUsage(&err));
+        std::optional<UsageReport> usage;
+        connect(&s, &AgentSession::usageReceived, this, [&](const UsageReport &r) { usage = r; });
+        QVERIFY(s.requestUsage(&err));
+        QVERIFY(!s.requestUsage(&err)); // one account read in flight
+        QVERIFY(waitFor([&] { return usage.has_value(); }));
+        QCOMPARE(usage->limits.size(), 3);
+        QCOMPARE(usage->limits.first().usedPercent, 27.0);
+        QCOMPARE(usage->limits.last().model, QStringLiteral("gpt-fake-mini"));
         outcome.reset();
         QVERIFY(s.sendPrompt(QStringLiteral("again")));
         QVERIFY(waitFor([&] { return outcome.has_value(); }));

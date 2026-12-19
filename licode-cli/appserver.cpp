@@ -98,7 +98,7 @@ QJsonValue optionalNumber(const std::optional<double> &v)
 QJsonObject usageReportToJson(const UsageReport &r)
 {
     QJsonArray limits;
-    for (const ClaudeUsageLimit &l : r.limits) {
+    for (const UsageLimit &l : r.limits) {
         limits.append(QJsonObject{{QStringLiteral("kind"), l.kind},
                                   {QStringLiteral("group"), l.group},
                                   {QStringLiteral("scope"), l.scope},
@@ -106,7 +106,11 @@ QJsonObject usageReportToJson(const UsageReport &r)
                                   {QStringLiteral("precise"), l.hasPrecise},
                                   {QStringLiteral("severity"), l.severity},
                                   {QStringLiteral("resets_at"), l.resetsAt},
-                                  {QStringLiteral("active"), l.isActive}});
+                                  {QStringLiteral("active"), l.isActive},
+                                  {QStringLiteral("bucket_id"), l.bucketId},
+                                  {QStringLiteral("bucket_name"), l.bucketName},
+                                  {QStringLiteral("model"), l.model},
+                                  {QStringLiteral("window_minutes"), l.windowMinutes}});
     }
     QJsonObject out{{QStringLiteral("subscription_type"), r.subscriptionType},
                     {QStringLiteral("rate_limits_available"), r.rateLimitsAvailable},
@@ -116,6 +120,11 @@ QJsonObject usageReportToJson(const UsageReport &r)
                      r.hasSessionCost ? QJsonValue(r.sessionCostUsd) : QJsonValue(QJsonValue::Null)},
                     {QStringLiteral("session_duration_ms"), r.sessionDurationMs},
                     {QStringLiteral("session_api_duration_ms"), r.sessionApiDurationMs}};
+    if (r.credits) {
+        out.insert(QStringLiteral("credits"), QJsonObject{{QStringLiteral("balance"), r.credits->balance},
+                                                         {QStringLiteral("unlimited"), r.credits->unlimited},
+                                                         {QStringLiteral("has_credits"), r.credits->hasCredits}});
+    }
     if (r.extraUsage) {
         const ClaudeExtraUsage &e = *r.extraUsage;
         out.insert(QStringLiteral("extra_usage"),
@@ -476,6 +485,8 @@ private:
             return configWrite(p);
         if (m == QLatin1String("runtime/check"))
             return runtimeCheck(p);
+        if (m == QLatin1String("runtime/requestUsage"))
+            return runtimeRequestUsage(p, id);
         if (m == QLatin1String("developer/setEnabled"))
             return developerSetEnabled(p);
         if (m == QLatin1String("project/inspect"))
@@ -989,7 +1000,7 @@ private:
         return std::nullopt;
     }
 
-    void createAgent(ServerSession &s)
+    void constructAgent(ServerSession &s, bool usageOnly = false)
     {
         // The imported session is continued by the first conversation only;
         // session/clear starts a new one.
@@ -998,6 +1009,7 @@ private:
         ++s.conversation;
         if (s.launch.runtime == Runtime::Codex) {
             CodexRunOptions o;
+            o.usageOnly = usageOnly;
             o.executable = s.launch.executable;
             o.workingDirectory = s.launch.project.launchDir;
             o.untrustedRoots = s.launch.codexUntrustedRoots;
@@ -1021,6 +1033,11 @@ private:
             o.environment = s.launch.environment.environment;
             s.agent = std::make_unique<ClaudeSession>(o);
         }
+    }
+
+    void createAgent(ServerSession &s)
+    {
+        constructAgent(s);
         AgentSession *c = s.agent.get();
         const QString id = s.id;
         auto find = [this, id]() -> ServerSession * {
@@ -1258,6 +1275,53 @@ private:
         return QJsonObject{{QStringLiteral("turn"), agent.turnCount()}};
     }
 
+    // Fetch account-wide limits even when no conversation is open. The
+    // temporary restricted runtime receives no prompt and is removed afterwards.
+    std::optional<QJsonValue> runtimeRequestUsage(const Params &p, const QJsonValue &id)
+    {
+        const Runtime runtime = runtimeParam(p, "runtime").value_or(Runtime::Claude);
+        if (m_usageSessions.contains(runtime))
+            throw wrongState(QStringLiteral("usage_unavailable"), QStringLiteral("a usage request is already in flight"));
+        auto s = std::make_unique<ServerSession>();
+        // Like runtime/check, run account queries from the filesystem root,
+        // independent of project configuration and temporary folder ancestry.
+        s->launch = prepareLaunch(runtime, QDir::rootPath(), PermissionMode::Manual, true);
+        if (!s->launch.ok())
+            throw refusal(LaunchRefused, s->launch.code, s->launch.kind, s->launch.message);
+        constructAgent(*s, true);
+        AgentSession *agent = s->agent.get();
+        m_usageSessions.emplace(runtime, std::move(s));
+        auto finish = [this, runtime, id, agent](const QJsonObject &result, const QString &error) {
+            QTimer::singleShot(0, this, [this, runtime, id, agent, result, error] {
+                auto it = m_usageSessions.find(runtime);
+                if (m_quitting || it == m_usageSessions.end() || it->second->agent.get() != agent)
+                    return;
+                if (error.isEmpty())
+                    respond(id, result);
+                else
+                    respondError(id, wrongState(QStringLiteral("usage_unavailable"), error));
+                stopAgent(*it->second);
+                m_usageSessions.erase(it);
+            });
+        };
+        connect(agent, &AgentSession::ready, this, [agent, finish] {
+            QString why;
+            if (!agent->requestUsage(&why))
+                finish({}, why);
+        });
+        connect(agent, &AgentSession::usageReceived, this, [agent, finish](const UsageReport &report) {
+            finish({{QStringLiteral("report"), usageReportToJson(report)},
+                    {QStringLiteral("models"), modelsToJson(agent->models())}}, {});
+        });
+        connect(agent, &AgentSession::controlFailed, this, [finish](const QString &message) { finish({}, message); });
+        connect(agent, &AgentSession::ended, this, [finish](int, const QString &message) {
+            finish({}, message.isEmpty() ? QStringLiteral("runtime stopped before reporting usage") : message);
+        });
+        QTimer::singleShot(45000, agent, [finish] { finish({}, QStringLiteral("usage request timed out")); });
+        agent->start();
+        return std::nullopt;
+    }
+
     QJsonValue sessionRequestUsage(const Params &p)
     {
         ServerSession &s = session(p);
@@ -1364,6 +1428,12 @@ private:
                 running << s->agent.get();
             }
         }
+        for (auto &[runtime, s] : m_usageSessions) {
+            if (s->agent->state() != AgentSession::State::Ended) {
+                s->agent->disconnect(this);
+                running << s->agent.get();
+            }
+        }
         running += QList<AgentSession *>(m_stopping.begin(), m_stopping.end());
         if (!running.isEmpty()) {
             QEventLoop wait;
@@ -1383,6 +1453,7 @@ private:
             if (any)
                 wait.exec();
         }
+        m_usageSessions.clear();
         m_sessions.clear(); // kills what is left and removes scratch folders
         m_loop.quit();
     }
@@ -1399,6 +1470,7 @@ private:
     int m_nextSession = 1;
     int m_nextChat = 0;
     std::map<QString, std::unique_ptr<ServerSession>> m_sessions;
+    std::map<Runtime, std::unique_ptr<ServerSession>> m_usageSessions;
     QSet<AgentSession *> m_stopping;
 };
 

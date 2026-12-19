@@ -9,9 +9,11 @@
 #include "codex/codexversion.h"
 #include "exitcode.h"
 
+#include <QDateTime>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QRegularExpression>
+#include <QTimeZone>
 
 namespace licode {
 
@@ -27,6 +29,50 @@ QString str(const QJsonObject &o, const char *key)
 QString method(const char *name)
 {
     return QString::fromLatin1(name);
+}
+
+UsageReport parseRateLimits(const QJsonObject &result)
+{
+    UsageReport report;
+    const QJsonObject primary = result.value(QStringLiteral("rateLimits")).toObject();
+    report.subscriptionType = Redactor::redact(str(primary, "planType"));
+    const QJsonObject credits = primary.value(QStringLiteral("credits")).toObject();
+    if (!credits.isEmpty()) {
+        report.credits = UsageCredits{Redactor::redact(str(credits, "balance")),
+                                      credits.value(QStringLiteral("unlimited")).toBool(),
+                                      credits.value(QStringLiteral("hasCredits")).toBool()};
+    }
+    QJsonObject buckets = result.value(QStringLiteral("rateLimitsByLimitId")).toObject();
+    const QString primaryId = str(primary, "limitId").isEmpty() ? QStringLiteral("codex") : str(primary, "limitId");
+    if (!primary.isEmpty() && !buckets.contains(primaryId))
+        buckets.insert(primaryId, primary);
+    for (auto it = buckets.constBegin(); it != buckets.constEnd(); ++it) {
+        const QJsonObject bucket = it.value().toObject();
+        for (const char *key : {"primary", "secondary"}) {
+            const QJsonObject window = bucket.value(QLatin1StringView(key)).toObject();
+            if (!window.value(QStringLiteral("usedPercent")).isDouble())
+                continue;
+            UsageLimit limit;
+            limit.bucketId = Redactor::redact(it.key());
+            limit.bucketName = Redactor::redact(str(bucket, "limitName"));
+            limit.model = Redactor::redact(str(bucket, "normalModelSlug"));
+            limit.windowMinutes = window.value(QStringLiteral("windowDurationMins")).toInt();
+            limit.kind = limit.windowMinutes == 300 ? QStringLiteral("session")
+                : limit.windowMinutes == 10080 ? QStringLiteral("weekly_all") : QString::fromLatin1(key);
+            limit.group = limit.windowMinutes == 10080 ? QStringLiteral("weekly") : QStringLiteral("session");
+            limit.usedPercent = window.value(QStringLiteral("usedPercent")).toDouble();
+            limit.severity = limit.usedPercent >= 90 ? QStringLiteral("critical")
+                : limit.usedPercent >= 75 ? QStringLiteral("warning") : QStringLiteral("normal");
+            const QJsonValue reset = window.value(QStringLiteral("resetsAt"));
+            if (reset.isDouble())
+                limit.resetsAt = QDateTime::fromSecsSinceEpoch(reset.toInteger(), QTimeZone::UTC).toString(Qt::ISODate);
+            report.limits.append(limit);
+        }
+    }
+    report.rateLimitsAvailable = !report.limits.isEmpty();
+    if (!report.rateLimitsAvailable)
+        report.rateLimitsUnavailableReason = QStringLiteral("Codex did not report rate-limit windows.");
+    return report;
 }
 
 // What a tool item is, for the event log and approval cards.
@@ -347,6 +393,12 @@ void CodexSession::handleResponse(const QJsonObject &message)
             m_modelsReported = true;
         }
         if (m_state == State::Starting) {
+            if (m_options.usageOnly) {
+                m_handshakeTimer.stop();
+                m_state = State::Idle;
+                emit ready();
+                return;
+            }
             if (!m_options.extraSkillRoots.isEmpty())
                 sendRequest(method(codex::kSkillsExtraRootsSet),
                             {{QStringLiteral("extraRoots"), QJsonArray::fromStringList(m_options.extraSkillRoots)}},
@@ -400,6 +452,14 @@ void CodexSession::handleResponse(const QJsonObject &message)
                                             str(result, "approvalPolicy")}});
         m_state = State::Idle;
         emit ready();
+        return;
+    }
+    if (purpose == QLatin1String("usage")) {
+        if (isError) {
+            emit controlFailed(QStringLiteral("Codex could not fetch usage: %1").arg(errorText));
+        } else {
+            emit usageReceived(parseRateLimits(result));
+        }
         return;
     }
     if (purpose == QLatin1String("compact")) {
@@ -725,7 +785,7 @@ void CodexSession::beginTurn(const QString &text, bool compact)
 
 bool CodexSession::sendPrompt(const QString &text)
 {
-    if (m_state != State::Idle || text.trimmed().isEmpty())
+    if (m_state != State::Idle || m_options.usageOnly || text.trimmed().isEmpty())
         return false;
     beginTurn(text, false);
     const CodexModeSupport support = codexModeSupport(m_options.mode, !m_options.headless);
@@ -746,7 +806,7 @@ bool CodexSession::sendPrompt(const QString &text)
 
 bool CodexSession::requestCompact(QString *error)
 {
-    if (m_state != State::Idle) {
+    if (m_state != State::Idle || m_options.usageOnly) {
         if (error)
             *error = QStringLiteral("compaction is available between turns");
         return false;
@@ -908,9 +968,21 @@ bool CodexSession::requestEffort(std::optional<ReasoningEffort> effort, QString 
 
 bool CodexSession::requestUsage(QString *error)
 {
-    if (error)
-        *error = QStringLiteral("Codex usage limits are not shown by Licode yet; token counts appear after each turn");
-    return false;
+    if (m_state != State::Idle && m_state != State::Busy) {
+        if (error)
+            *error = QStringLiteral("Codex is not ready to check usage");
+        return false;
+    }
+    if (m_pendingRequests.values().contains(QStringLiteral("usage"))) {
+        if (error)
+            *error = QStringLiteral("a usage request is already in flight");
+        return false;
+    }
+    QJsonObject params{{QStringLiteral("excludeResetCreditDetails"), true}};
+    if (!m_threadId.isEmpty())
+        params.insert(QStringLiteral("threadId"), m_threadId);
+    sendRequest(method(codex::kAccountRateLimitsRead), params, QStringLiteral("usage"));
+    return true;
 }
 
 void CodexSession::stop()

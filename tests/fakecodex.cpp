@@ -274,6 +274,22 @@ int appServer()
             out({{QStringLiteral("id"), id}, {QStringLiteral("result"), modelList()}});
         } else if (method == QLatin1String("account/read")) {
             out({{QStringLiteral("id"), id}, {QStringLiteral("result"), QJsonDocument::fromJson(account.toUtf8()).object()}});
+        } else if (method == QLatin1String("account/rateLimits/read")) {
+            const QJsonObject limits = QJsonDocument::fromJson(R"({
+                "rateLimits": {
+                    "limitId": "codex", "planType": "plus",
+                    "primary": {"usedPercent": 27, "windowDurationMins": 300, "resetsAt": 4070908800},
+                    "secondary": {"usedPercent": 4, "windowDurationMins": 10080, "resetsAt": 4070995200},
+                    "credits": {"balance": "0", "unlimited": false, "hasCredits": false}
+                },
+                "rateLimitsByLimitId": {
+                    "gpt-fake-mini": {
+                        "limitId": "gpt-fake-mini", "limitName": "Fake Mini", "normalModelSlug": "gpt-fake-mini",
+                        "primary": {"usedPercent": 45, "windowDurationMins": 300, "resetsAt": 4070908800}
+                    }
+                }
+            })").object();
+            out({{QStringLiteral("id"), id}, {QStringLiteral("result"), limits}});
         } else if (method == QLatin1String("skills/extraRoots/set")) {
             out({{QStringLiteral("id"), id}, {QStringLiteral("result"), QJsonObject{}}});
         } else if (method == QLatin1String("thread/start") || method == QLatin1String("thread/fork")) {

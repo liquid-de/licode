@@ -72,6 +72,7 @@ export const BRIDGE_METHODS: Record<string, Record<string, Field>> = {
   'session/setEffort': { session_id: SESSION_ID, effort: { type: 'string-or-null', required: true, values: EFFORTS } },
   'session/compact': { session_id: SESSION_ID },
   'session/requestUsage': { session_id: SESSION_ID },
+  'runtime/requestUsage': { runtime: { type: 'string', required: true, values: RUNTIMES } },
   'turn/start': { session_id: SESSION_ID, text: { type: 'string', required: true, max: 1024 * 1024 } },
   'turn/interrupt': { session_id: SESSION_ID },
   'approval/answer': {

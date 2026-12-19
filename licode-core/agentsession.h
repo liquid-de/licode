@@ -94,6 +94,10 @@ struct UsageLimit {
     QString severity;      // "normal", "warning", "critical"
     QString resetsAt;      // ISO-8601, may be empty
     bool isActive = false;
+    QString bucketId;      // provider quota identifier
+    QString bucketName;
+    QString model;         // model slug for a dedicated quota, if reported
+    int windowMinutes = 0;
 };
 
 struct ExtraUsage {
@@ -106,12 +110,19 @@ struct ExtraUsage {
     QString disabledReason;
 };
 
+struct UsageCredits {
+    QString balance;
+    bool unlimited = false;
+    bool hasCredits = false;
+};
+
 struct UsageReport {
     QString subscriptionType;
     bool rateLimitsAvailable = false;
     QString rateLimitsUnavailableReason;
     QList<UsageLimit> limits;
     std::optional<ExtraUsage> extraUsage;
+    std::optional<UsageCredits> credits;
     bool hasSessionCost = false;
     double sessionCostUsd = 0.0;
     qint64 sessionDurationMs = 0;

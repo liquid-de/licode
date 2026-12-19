@@ -32,6 +32,8 @@ struct CodexRunOptions {
     std::optional<ReasoningEffort> effort; // nullopt: Codex's default
     // Headless (`licode -p`): approvalPolicy "never", every request denied.
     bool headless = false;
+    // Account-only query: initialize and list models without starting a thread.
+    bool usageOnly = false;
     // An existing thread in the user's CODEX_HOME to continue. It is forked
     // with `ephemeral: true`, so the original rollout file is never written
     // (verified, spikes/codex/user_home.py fork-ephemeral-path).
