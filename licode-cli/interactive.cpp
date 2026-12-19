@@ -233,6 +233,7 @@ private:
             opts.extraSkillRoots = m_launch.codexExtraSkillRoots;
             opts.mode = m_mode;
             opts.model = model;
+            opts.systemPrompt = m_launch.systemPrompt();
             opts.effort = m_effort;
             opts.forkThreadId = resume;
             opts.environment = m_launch.environment.environment;
@@ -243,6 +244,7 @@ private:
             opts.workingDirectory = m_launch.project.launchDir;
             opts.mode = m_mode;
             opts.model = model;
+            opts.systemPrompt = m_launch.systemPrompt();
             opts.effort = m_effort;
             opts.resumeSessionId = resume;
             opts.environment = m_launch.environment.environment;

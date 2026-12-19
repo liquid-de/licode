@@ -48,6 +48,12 @@ struct RuntimeLaunch {
     QStringList codexExtraSkillRoots;
 
     bool ok() const { return code == ExitSuccess; }
+    QString systemPrompt() const
+    {
+        if (config.shareSystemPrompt)
+            return config.sharedSystemPrompt;
+        return runtime == Runtime::Codex ? config.codexSystemPrompt : config.claudeSystemPrompt;
+    }
 };
 
 RuntimeLaunch prepareLaunch(Runtime runtime, const QString &directory, PermissionMode mode, bool interactive);

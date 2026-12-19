@@ -401,12 +401,22 @@ inside the project (including through symlinks).
   "allowBypassPermissions": false,
   "diffMaxFileBytes": 1048576,
   "diffMaxTotalBytes": 67108864,
-  "desktopAppearance": "system"
+  "desktopAppearance": "system",
+  "shareSystemPrompt": true,
+  "sharedSystemPrompt": "",
+  "claudeSystemPrompt": "",
+  "codexSystemPrompt": ""
 }
 ```
 
 `desktopAppearance` is the desktop app's light or dark mode: `system`
 (follow the desktop, the default), `light` or `dark`.
+
+Settings → System prompts lets you share custom instructions across all models
+(`shareSystemPrompt: true`, the default) or use a separate prompt for Claude Code
+and Codex (`false`). The selected prompt supplements the runtime's built-in
+instructions when a session starts. Each prompt can be left empty or contain up
+to 32,768 characters.
 
 `diffMaxFileBytes` and `diffMaxTotalBytes` are the Session diff snapshot's
 limits per file and in total, in bytes (positive whole numbers).

@@ -8,6 +8,8 @@
 
 namespace licode {
 
+inline constexpr qsizetype kMaxSystemPromptChars = 32768;
+
 // User configuration shared by the CLI and (later) the desktop app.
 // Lives only in the user's config directory: Licode reads no
 // project-supplied Licode configuration.
@@ -31,6 +33,10 @@ struct UserConfig {
     // licode-desktop's colours: "system" (follow the desktop), "light" or
     // "dark". A wrong value is only a warning: it changes nothing but looks.
     QString desktopAppearance = QStringLiteral("system");
+    bool shareSystemPrompt = true;
+    QString sharedSystemPrompt;
+    QString claudeSystemPrompt;
+    QString codexSystemPrompt;
     QString claudePathOverride;     // empty when not set
     bool claudeOverrideSet = false; // a "path" key was present, even if invalid
     QString codexPathOverride;      // providers.json {"codex": {"path": ...}}
@@ -52,8 +58,7 @@ UserConfig loadUserConfig(const QString &directory = configDirectory());
 
 // Writes settings.json or providers.json privately (0700 dir, 0600 file).
 // An empty `claudePath` removes the override from providers.json.
-bool saveUserSettings(bool allowBypassPermissions, qint64 diffMaxFileBytes, qint64 diffMaxTotalBytes,
-                      const QString &desktopAppearance, QString *error, const QString &directory = configDirectory());
+bool saveUserSettings(const UserConfig &config, QString *error, const QString &directory = configDirectory());
 bool isDesktopAppearance(const QString &value);
 bool saveClaudeProviderOverride(const QString &claudePath, QString *error,
                                 const QString &directory = configDirectory());

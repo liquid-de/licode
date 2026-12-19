@@ -31,6 +31,10 @@ export const BRIDGE_METHODS: Record<string, Record<string, Field>> = {
     claude_path: { type: 'string', max: 4096 },
     codex_path: { type: 'string', max: 4096 },
     appearance: { type: 'string', values: ['system', 'light', 'dark'] },
+    share_system_prompt: { type: 'boolean' },
+    shared_system_prompt: { type: 'string', max: 32768 },
+    claude_system_prompt: { type: 'string', max: 32768 },
+    codex_system_prompt: { type: 'string', max: 32768 },
   },
   'runtime/check': {
     runtime: { type: 'string', values: RUNTIMES },

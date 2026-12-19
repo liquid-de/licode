@@ -80,6 +80,14 @@ QStringList ClaudeHeadlessRun::claudeArguments(const ClaudeRunOptions &o)
     return args;
 }
 
+QJsonObject ClaudeHeadlessRun::initializeRequest(const ClaudeRunOptions &options)
+{
+    QJsonObject request{{QStringLiteral("subtype"), QStringLiteral("initialize")}};
+    if (!options.systemPrompt.isEmpty())
+        request.insert(QStringLiteral("appendSystemPrompt"), options.systemPrompt);
+    return request;
+}
+
 void ClaudeHeadlessRun::start()
 {
     m_process.setProgram(m_options.executable);
@@ -93,7 +101,7 @@ void ClaudeHeadlessRun::start()
         return;
     send({{QStringLiteral("type"), QStringLiteral("control_request")},
           {QStringLiteral("request_id"), QStringLiteral("licode-init")},
-          {QStringLiteral("request"), QJsonObject{{QStringLiteral("subtype"), QStringLiteral("initialize")}}}});
+          {QStringLiteral("request"), initializeRequest(m_options)}});
     m_handshakeTimer.start(m_options.handshakeTimeoutMs);
 }
 

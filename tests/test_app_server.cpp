@@ -733,6 +733,60 @@ private Q_SLOTS:
         QCOMPARE(c.value(QStringLiteral("appearance")).toString(), QStringLiteral("system"));
     }
 
+    void systemPrompts_data()
+    {
+        QTest::addColumn<bool>("shared");
+        QTest::addColumn<QString>("claudeExpected");
+        QTest::addColumn<QString>("codexExpected");
+        QTest::newRow("shared") << true << QStringLiteral("Shared\nInstructions") << QStringLiteral("Shared\nInstructions");
+        QTest::newRow("separate") << false << QStringLiteral("Claude instructions") << QStringLiteral("Codex instructions");
+    }
+
+    void systemPrompts()
+    {
+        QFETCH(bool, shared);
+        QFETCH(QString, claudeExpected);
+        QFETCH(QString, codexExpected);
+        Server s(fixture(synthetic("synthetic-interactive.jsonl")));
+        s.writeFakeCodex({});
+        QVERIFY(s.initialize());
+        const QJsonObject defaults = s.result(QStringLiteral("config/read"));
+        QVERIFY(defaults.value(QStringLiteral("share_system_prompt")).toBool());
+        QVERIFY(defaults.value(QStringLiteral("shared_system_prompt")).toString().isEmpty());
+
+        const QJsonObject prompts{{QStringLiteral("share_system_prompt"), shared},
+                                  {QStringLiteral("shared_system_prompt"), QStringLiteral("Shared\nInstructions")},
+                                  {QStringLiteral("claude_system_prompt"), QStringLiteral("Claude instructions")},
+                                  {QStringLiteral("codex_system_prompt"), QStringLiteral("Codex instructions")}};
+        QVERIFY(!s.result(QStringLiteral("config/write"), prompts).isEmpty());
+        const QJsonObject saved = s.result(QStringLiteral("config/write"), {{QStringLiteral("appearance"), QStringLiteral("dark")}});
+        for (auto it = prompts.begin(); it != prompts.end(); ++it)
+            QCOMPARE(saved.value(it.key()), it.value());
+        QCOMPARE(errorCode(s.call(QStringLiteral("config/write"), {{QStringLiteral("claude_system_prompt"), true}})), -32602);
+
+        QVERIFY(s.start({{QStringLiteral("runtime"), QStringLiteral("claude")}}).contains(QStringLiteral("result")));
+        QVERIFY(s.waitState("idle"));
+        QJsonObject init;
+        for (const QJsonObject &line : s.sb.fakeLog()) {
+            const QJsonObject m = QJsonDocument::fromJson(line.value(QStringLiteral("stdin")).toString().toUtf8()).object();
+            const QJsonObject request = m.value(QStringLiteral("request")).toObject();
+            if (request.value(QStringLiteral("subtype")).toString() == QLatin1String("initialize"))
+                init = request;
+        }
+        QCOMPARE(init.value(QStringLiteral("appendSystemPrompt")).toString(), claudeExpected);
+
+        s.notes.clear();
+        QVERIFY(s.start({{QStringLiteral("runtime"), QStringLiteral("codex")}}).contains(QStringLiteral("result")));
+        QVERIFY(s.waitState("idle"));
+        QJsonObject thread;
+        for (const QJsonObject &r : s.sb.codexRequests()) {
+            if (r.value(QStringLiteral("method")).toString() == QLatin1String("thread/start"))
+                thread = r.value(QStringLiteral("params")).toObject();
+        }
+        QCOMPARE(thread.value(QStringLiteral("developerInstructions")).toString(), codexExpected);
+        QVERIFY(!thread.contains(QStringLiteral("baseInstructions")));
+    }
+
     void settingsWithoutBackend()
     {
         // Provider settings open when Claude Code cannot be used (here: the

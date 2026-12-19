@@ -189,6 +189,38 @@ async function main(): Promise<void> {
   check('bridge-refuses-unlisted', refused.every((r) => r.ok === false && r.error?.code === -32602), refused.map((r) => r.error?.message));
   const cfg = await req('config/read', {});
   check('bridge-passes-listed', cfg.ok === true, cfg.error);
+  await js(`document.getElementById('welcome-settings').click()`);
+  const promptSettingsOpened = await waitFor(async () => await js<boolean>(`!!document.querySelector('dialog.settings[open] [data-tab="system-prompts"]')`), 5000);
+  check('system-prompt-settings-open', promptSettingsOpened);
+  if (promptSettingsOpened) {
+    const switched = await js<boolean>(`(() => {
+      document.querySelector('[role="tab"][data-tab="system-prompts"]').click();
+      const mode = document.getElementById('system-prompt-mode');
+      const shared = document.getElementById('shared-system-prompt');
+      const claude = document.getElementById('claude-system-prompt');
+      const codex = document.getElementById('codex-system-prompt');
+      shared.value = 'Shared instructions';
+      mode.value = 'provider';
+      mode.dispatchEvent(new Event('change'));
+      const separate = shared.parentElement.hidden && !claude.parentElement.hidden;
+      claude.value = 'Claude instructions';
+      codex.value = 'Codex instructions';
+      mode.value = 'shared';
+      mode.dispatchEvent(new Event('change'));
+      const retained = !shared.parentElement.hidden && claude.parentElement.hidden && shared.value === 'Shared instructions';
+      mode.value = 'provider';
+      mode.dispatchEvent(new Event('change'));
+      document.querySelector('dialog.settings button.primary').click();
+      return separate && retained && claude.value === 'Claude instructions' && codex.value === 'Codex instructions';
+    })()`);
+    check('system-prompt-mode-switch', switched);
+    const saved = await waitFor(async () => {
+      const r = await req('config/read', {});
+      return r.ok && !r.result.share_system_prompt && r.result.shared_system_prompt === 'Shared instructions' &&
+        r.result.claude_system_prompt === 'Claude instructions' && r.result.codex_system_prompt === 'Codex instructions';
+    }, 5000);
+    check('system-prompts-saved', saved);
+  }
 
   // --- title bar: no system frame; the KDE decoration's buttons, from its
   // Aurorae theme, in kwinrc's order (XM left, IA right; M is not offered).

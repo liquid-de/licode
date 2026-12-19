@@ -150,6 +150,7 @@ int runCodexHeadless(const Request &req, const RuntimeLaunch &launch, ResultInfo
     opts.extraSkillRoots = launch.codexExtraSkillRoots;
     opts.mode = req.mode;
     opts.model = req.model;
+    opts.systemPrompt = launch.systemPrompt();
     opts.effort = req.effort;
     opts.headless = true;
     opts.forkThreadId = req.resumeId;
@@ -295,6 +296,7 @@ int runHeadless(const Request &req)
     opts.prompt = req.prompt;
     opts.mode = req.mode;
     opts.model = req.model;
+    opts.systemPrompt = launch.systemPrompt();
     opts.effort = req.effort;
     opts.environment = env.environment;
     if (req.effort)

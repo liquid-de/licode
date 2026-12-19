@@ -1635,6 +1635,28 @@ async function openSettings(): Promise<void> {
       const maxTotal = h('input', { type: 'number', id: 'diff-total', value: String(mib(c.diff_max_total_bytes)) }) as HTMLInputElement;
       maxFile.min = maxTotal.min = '1';
       const message = h('div', { 'aria-live': 'polite' });
+      const promptMode = h('select', { id: 'system-prompt-mode', 'aria-label': 'System prompt scope' },
+        h('option', { value: 'shared' }, 'Shared across all models'),
+        h('option', { value: 'provider' }, 'Separate by provider'));
+      promptMode.value = c.share_system_prompt ? 'shared' : 'provider';
+      const sharedPrompt = h('textarea', { id: 'shared-system-prompt', class: 'system-prompt', value: c.shared_system_prompt });
+      const claudePrompt = h('textarea', { id: 'claude-system-prompt', class: 'system-prompt', value: c.claude_system_prompt });
+      const codexPrompt = h('textarea', { id: 'codex-system-prompt', class: 'system-prompt', value: c.codex_system_prompt });
+      for (const prompt of [sharedPrompt, claudePrompt, codexPrompt]) {
+        prompt.rows = 6;
+        prompt.maxLength = 32768;
+      }
+      const sharedFields = h('div', null,
+        h('label', { for: sharedPrompt.id }, 'Shared system prompt'), sharedPrompt);
+      const providerFields = h('div', null,
+        h('label', { for: claudePrompt.id }, 'Claude Code'), claudePrompt,
+        h('label', { for: codexPrompt.id }, 'Codex'), codexPrompt);
+      const showPromptMode = () => {
+        sharedFields.hidden = promptMode.value !== 'shared';
+        providerFields.hidden = !sharedFields.hidden;
+      };
+      promptMode.addEventListener('change', showPromptMode);
+      showPromptMode();
       const check = async () => {
         clear(status);
         status.appendChild(h('span', { class: 'muted' }, 'Checking…'));
@@ -1650,6 +1672,10 @@ async function openSettings(): Promise<void> {
           allow_bypass_permissions: bypass.checked,
           diff_max_file_bytes: Math.max(1, Number(maxFile.value) || 1) * 1024 * 1024,
           diff_max_total_bytes: Math.max(1, Number(maxTotal.value) || 1) * 1024 * 1024,
+          share_system_prompt: promptMode.value === 'shared',
+          shared_system_prompt: sharedPrompt.value,
+          claude_system_prompt: claudePrompt.value,
+          codex_system_prompt: codexPrompt.value,
         });
         if (!r.ok) message.appendChild(h('p', { class: 'notice error' }, errorText(r.error)));
         else {
@@ -1705,6 +1731,18 @@ async function openSettings(): Promise<void> {
             h('label', { for: 'claude-path' }, 'Path (optional)'),
             h('div', { class: 'row' }, path, h('button', { onclick: () => void check() }, 'Check')),
             status,
+          ],
+        ],
+        [
+          'system-prompts',
+          'System prompts',
+          'compose',
+          [
+            h('h3', null, 'System prompt scope'),
+            promptMode,
+            h('p', { class: 'muted small' }, 'Custom instructions are added to the provider’s built-in instructions for new sessions. Leave a prompt blank to use the provider’s defaults.'),
+            sharedFields,
+            providerFields,
           ],
         ],
         [

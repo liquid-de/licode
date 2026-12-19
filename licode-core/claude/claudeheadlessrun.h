@@ -24,6 +24,7 @@ struct ClaudeRunOptions {
     QString executable;
     QString workingDirectory;
     QString prompt;
+    QString systemPrompt;
     PermissionMode mode = PermissionMode::Manual;
     QString model;                 // empty: Claude Code's default
     std::optional<ReasoningEffort> effort; // nullopt: Claude Code's default
@@ -58,6 +59,7 @@ public:
 
     // The exact arguments passed to Claude Code (without the executable).
     static QStringList claudeArguments(const ClaudeRunOptions &options);
+    static QJsonObject initializeRequest(const ClaudeRunOptions &options);
 
     void start();
     // First call: ask Claude to stop the turn. Second call: kill the process.

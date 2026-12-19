@@ -136,6 +136,8 @@ QJsonObject codexThreadParams(const CodexRunOptions &o)
                   {QStringLiteral("config"), codexThreadConfig(o.untrustedRoots)}};
     if (!o.model.isEmpty())
         p.insert(QStringLiteral("model"), o.model);
+    if (!o.systemPrompt.isEmpty())
+        p.insert(QStringLiteral("developerInstructions"), o.systemPrompt);
     if (!o.forkThreadId.isEmpty()) {
         p.insert(QStringLiteral("threadId"), o.forkThreadId);
         // Codex requires excludeTurns for an ephemeral fork of a paginated

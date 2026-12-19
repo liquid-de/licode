@@ -144,6 +144,21 @@ private Q_SLOTS:
                  QStringLiteral("high"));
     }
 
+    void systemPrompt()
+    {
+        Sandbox sb;
+        sb.setClaudePath(fakeClaude());
+        const QString prompt = QStringLiteral("Personal\nClaude instructions");
+        sb.setSettings({{QStringLiteral("shareSystemPrompt"), false},
+                        {QStringLiteral("sharedSystemPrompt"), QStringLiteral("Shared")},
+                        {QStringLiteral("claudeSystemPrompt"), prompt}});
+        const Run r = runLicode(json("x"), withFixture(sb, recorded("e05-manual-deny.jsonl")), sb.project);
+        QCOMPARE(r.exitCode, 0);
+        QCOMPARE(sentToClaude(sb).first().value(QStringLiteral("request")).toObject()
+                     .value(QStringLiteral("appendSystemPrompt")).toString(), prompt);
+        QVERIFY(!runArgv(sb).contains(prompt));
+    }
+
     void planDelivered()
     {
         Sandbox sb;

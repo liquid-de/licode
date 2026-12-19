@@ -168,12 +168,15 @@ private Q_SLOTS:
         QCOMPARE(projects.value(QStringLiteral("/")).toObject().value(QStringLiteral("trust_level")).toString(),
                  QStringLiteral("untrusted"));
         QVERIFY(!p.contains(QStringLiteral("threadId")));
+        QVERIFY(!p.contains(QStringLiteral("developerInstructions")));
 
         o.forkThreadId = kCodexId;
+        o.systemPrompt = QStringLiteral("Custom instructions");
         const QJsonObject f = codexThreadParams(o);
         QCOMPARE(f.value(QStringLiteral("threadId")).toString(), kCodexId);
         QVERIFY(f.value(QStringLiteral("excludeTurns")).toBool());
         QVERIFY(f.value(QStringLiteral("ephemeral")).toBool());
+        QCOMPARE(f.value(QStringLiteral("developerInstructions")).toString(), o.systemPrompt);
     }
 
     void userTrustedFoldersAreFound()
@@ -621,6 +624,7 @@ private Q_SLOTS:
     void headlessModelAndEffort()
     {
         Sandbox sb;
+        sb.setSettings({{QStringLiteral("sharedSystemPrompt"), QStringLiteral("Shared instructions")}});
         const Run r = runLicode({QStringLiteral("-p"), QStringLiteral("hi"), QStringLiteral("--model"),
                                  QStringLiteral("codex:gpt-fake-1"), QStringLiteral("--effort"), QStringLiteral("high"),
                                  QStringLiteral("--output-format"), QStringLiteral("stream-json")},
@@ -634,6 +638,9 @@ private Q_SLOTS:
         QCOMPARE(requestFor(sb.codexRequests(), QStringLiteral("thread/start"))
                      .value(QStringLiteral("params")).toObject().value(QStringLiteral("model")).toString(),
                  QStringLiteral("gpt-fake-1"));
+        QCOMPARE(requestFor(sb.codexRequests(), QStringLiteral("thread/start"))
+                     .value(QStringLiteral("params")).toObject().value(QStringLiteral("developerInstructions")).toString(),
+                 QStringLiteral("Shared instructions"));
     }
 
     void headlessRecordedOutcomes_data()

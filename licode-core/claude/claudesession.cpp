@@ -226,7 +226,7 @@ void ClaudeSession::start()
     m_process.start(QIODevice::ReadWrite);
     if (m_state == State::Ended)
         return; // failed to start
-    sendControl(kInitId, {{QStringLiteral("subtype"), QStringLiteral("initialize")}});
+    sendControl(kInitId, ClaudeHeadlessRun::initializeRequest(m_options));
     m_handshakeTimer.start(m_options.handshakeTimeoutMs);
 }
 

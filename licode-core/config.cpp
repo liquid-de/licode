@@ -57,6 +57,23 @@ UserConfig loadUserConfig(const QString &directory)
                 else
                     cfg.warnings << QStringLiteral("settings.json: desktopAppearance must be \"system\", \"light\" or \"dark\"; "
                                                    "following the system");
+            } else if (it.key() == QLatin1String("shareSystemPrompt")) {
+                if (it->isBool())
+                    cfg.shareSystemPrompt = it->toBool();
+                else
+                    cfg.problems.append({QStringLiteral("settings.json"), QStringLiteral("shareSystemPrompt must be true or false")});
+            } else if (it.key() == QLatin1String("sharedSystemPrompt") || it.key() == QLatin1String("claudeSystemPrompt")
+                       || it.key() == QLatin1String("codexSystemPrompt")) {
+                if (!it->isString() || it->toString().size() > kMaxSystemPromptChars) {
+                    cfg.problems.append({QStringLiteral("settings.json"),
+                                         QStringLiteral("%1 must be a string of at most %2 characters").arg(it.key()).arg(kMaxSystemPromptChars)});
+                } else if (it.key() == QLatin1String("sharedSystemPrompt")) {
+                    cfg.sharedSystemPrompt = it->toString();
+                } else if (it.key() == QLatin1String("claudeSystemPrompt")) {
+                    cfg.claudeSystemPrompt = it->toString();
+                } else {
+                    cfg.codexSystemPrompt = it->toString();
+                }
             } else {
                 cfg.warnings << QStringLiteral("settings.json: unknown key \"%1\" ignored").arg(it.key());
             }
@@ -94,17 +111,24 @@ bool isDesktopAppearance(const QString &value)
     return value == QLatin1String("system") || value == QLatin1String("light") || value == QLatin1String("dark");
 }
 
-bool saveUserSettings(bool allowBypassPermissions, qint64 diffMaxFileBytes, qint64 diffMaxTotalBytes,
-                      const QString &desktopAppearance, QString *error, const QString &directory)
+bool saveUserSettings(const UserConfig &config, QString *error, const QString &directory)
 {
     QJsonObject obj;
-    if (isDesktopAppearance(desktopAppearance) && desktopAppearance != QLatin1String("system"))
-        obj.insert(QStringLiteral("desktopAppearance"), desktopAppearance);
-    obj.insert(QStringLiteral("allowBypassPermissions"), allowBypassPermissions);
-    if (diffMaxFileBytes > 0)
-        obj.insert(QStringLiteral("diffMaxFileBytes"), double(diffMaxFileBytes));
-    if (diffMaxTotalBytes > 0)
-        obj.insert(QStringLiteral("diffMaxTotalBytes"), double(diffMaxTotalBytes));
+    if (isDesktopAppearance(config.desktopAppearance) && config.desktopAppearance != QLatin1String("system"))
+        obj.insert(QStringLiteral("desktopAppearance"), config.desktopAppearance);
+    obj.insert(QStringLiteral("allowBypassPermissions"), config.allowBypassPermissions);
+    if (config.diffMaxFileBytes > 0)
+        obj.insert(QStringLiteral("diffMaxFileBytes"), double(config.diffMaxFileBytes));
+    if (config.diffMaxTotalBytes > 0)
+        obj.insert(QStringLiteral("diffMaxTotalBytes"), double(config.diffMaxTotalBytes));
+    if (!config.shareSystemPrompt)
+        obj.insert(QStringLiteral("shareSystemPrompt"), false);
+    if (!config.sharedSystemPrompt.isEmpty())
+        obj.insert(QStringLiteral("sharedSystemPrompt"), config.sharedSystemPrompt);
+    if (!config.claudeSystemPrompt.isEmpty())
+        obj.insert(QStringLiteral("claudeSystemPrompt"), config.claudeSystemPrompt);
+    if (!config.codexSystemPrompt.isEmpty())
+        obj.insert(QStringLiteral("codexSystemPrompt"), config.codexSystemPrompt);
     return PrivateFiles::writeJson(directory + QStringLiteral("/settings.json"), obj, error);
 }
 

@@ -28,6 +28,7 @@ struct CodexRunOptions {
     QStringList untrustedRoots;
     PermissionMode mode = PermissionMode::Manual;
     QString model;                         // empty: Codex's default
+    QString systemPrompt;
     std::optional<ReasoningEffort> effort; // nullopt: Codex's default
     // Headless (`licode -p`): approvalPolicy "never", every request denied.
     bool headless = false;

@@ -580,6 +580,10 @@ private:
             {QStringLiteral("claude_path"), c.claudeOverrideSet ? c.claudePathOverride : QString()},
             {QStringLiteral("codex_path"), c.codexOverrideSet ? c.codexPathOverride : QString()},
             {QStringLiteral("appearance"), c.desktopAppearance},
+            {QStringLiteral("share_system_prompt"), c.shareSystemPrompt},
+            {QStringLiteral("shared_system_prompt"), c.sharedSystemPrompt},
+            {QStringLiteral("claude_system_prompt"), c.claudeSystemPrompt},
+            {QStringLiteral("codex_system_prompt"), c.codexSystemPrompt},
             {QStringLiteral("problems"), problems},
             {QStringLiteral("warnings"), QJsonArray::fromStringList(c.warnings)},
         };
@@ -588,19 +592,25 @@ private:
     QJsonValue configWrite(const Params &p)
     {
         requireSafeProfile();
-        const UserConfig c = loadUserConfig();
-        const bool bypass = p.boolean("allow_bypass_permissions").value_or(c.allowBypassPermissions);
+        UserConfig c = loadUserConfig();
+        c.allowBypassPermissions = p.boolean("allow_bypass_permissions").value_or(c.allowBypassPermissions);
         const qint64 kMax = qint64(1) << 40;
-        const qint64 maxFile = p.integer("diff_max_file_bytes", 1024, kMax).value_or(c.diffMaxFileBytes);
-        const qint64 maxTotal = p.integer("diff_max_total_bytes", 1024, kMax).value_or(c.diffMaxTotalBytes);
-        QString appearance = c.desktopAppearance;
+        c.diffMaxFileBytes = p.integer("diff_max_file_bytes", 1024, kMax).value_or(c.diffMaxFileBytes);
+        c.diffMaxTotalBytes = p.integer("diff_max_total_bytes", 1024, kMax).value_or(c.diffMaxTotalBytes);
         if (p.o.contains(QStringLiteral("appearance"))) {
-            appearance = p.string("appearance", false);
-            if (!isDesktopAppearance(appearance))
+            c.desktopAppearance = p.string("appearance", false);
+            if (!isDesktopAppearance(c.desktopAppearance))
                 Params::bad(QStringLiteral("\"appearance\" must be \"system\", \"light\" or \"dark\""));
         }
+        c.shareSystemPrompt = p.boolean("share_system_prompt").value_or(c.shareSystemPrompt);
+        if (p.o.contains(QStringLiteral("shared_system_prompt")))
+            c.sharedSystemPrompt = p.string("shared_system_prompt", true, kMaxSystemPromptChars);
+        if (p.o.contains(QStringLiteral("claude_system_prompt")))
+            c.claudeSystemPrompt = p.string("claude_system_prompt", true, kMaxSystemPromptChars);
+        if (p.o.contains(QStringLiteral("codex_system_prompt")))
+            c.codexSystemPrompt = p.string("codex_system_prompt", true, kMaxSystemPromptChars);
         QString err;
-        if (!saveUserSettings(bypass, maxFile, maxTotal, appearance, &err))
+        if (!saveUserSettings(c, &err))
             throw refusal(Refused, ExitFailure, QStringLiteral("config_error"), err);
         if (p.o.contains(QStringLiteral("claude_path"))) {
             const QString path = p.string("claude_path", false);
@@ -994,6 +1004,7 @@ private:
             o.extraSkillRoots = s.launch.codexExtraSkillRoots;
             o.mode = s.mode;
             o.model = s.model;
+            o.systemPrompt = s.launch.systemPrompt();
             o.effort = s.effort;
             o.forkThreadId = resume;
             o.environment = s.launch.environment.environment;
@@ -1004,6 +1015,7 @@ private:
             o.workingDirectory = s.launch.project.launchDir;
             o.mode = s.mode;
             o.model = s.model;
+            o.systemPrompt = s.launch.systemPrompt();
             o.effort = s.effort;
             o.resumeSessionId = resume;
             o.environment = s.launch.environment.environment;
