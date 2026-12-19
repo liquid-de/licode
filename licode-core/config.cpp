@@ -68,20 +68,22 @@ UserConfig loadUserConfig(const QString &directory)
         cfg.problems.append({QStringLiteral("providers.json"), providers.problem});
     } else if (providers.ok) {
         for (auto it = providers.object.begin(); it != providers.object.end(); ++it) {
-            if (it.key() != QLatin1String("claude")) {
+            const bool claude = it.key() == QLatin1String("claude");
+            const bool codex = it.key() == QLatin1String("codex");
+            if (!claude && !codex) {
                 cfg.warnings << QStringLiteral("providers.json: \"%1\" is not used by this release").arg(it.key());
                 continue;
             }
-            const QJsonObject claude = it->toObject();
-            if (claude.contains(QStringLiteral("path"))) {
-                cfg.claudeOverrideSet = true;
-                const QJsonValue path = claude.value(QStringLiteral("path"));
-                if (path.isString())
-                    cfg.claudePathOverride = path.toString();
-                else
-                    cfg.problems.append({QStringLiteral("providers.json"),
-                                         QStringLiteral("claude.path must be a string")});
-            }
+            const QJsonObject entry = it->toObject();
+            if (!entry.contains(QStringLiteral("path")))
+                continue;
+            (claude ? cfg.claudeOverrideSet : cfg.codexOverrideSet) = true;
+            const QJsonValue path = entry.value(QStringLiteral("path"));
+            if (path.isString())
+                (claude ? cfg.claudePathOverride : cfg.codexPathOverride) = path.toString();
+            else
+                cfg.problems.append({QStringLiteral("providers.json"),
+                                     QStringLiteral("%1.path must be a string").arg(it.key())});
         }
     }
     return cfg;
@@ -108,6 +110,11 @@ bool saveUserSettings(bool allowBypassPermissions, qint64 diffMaxFileBytes, qint
 
 bool saveClaudeProviderOverride(const QString &claudePath, QString *error, const QString &directory)
 {
+    return saveProviderOverride(QStringLiteral("claude"), claudePath, error, directory);
+}
+
+bool saveProviderOverride(const QString &provider, const QString &path, QString *error, const QString &directory)
+{
     const QString filePath = directory + QStringLiteral("/providers.json");
     QJsonObject obj;
     const auto existing = PrivateFiles::readJson(filePath);
@@ -119,13 +126,13 @@ bool saveClaudeProviderOverride(const QString &claudePath, QString *error, const
         return false;
     }
 
-    const QString trimmed = claudePath.trimmed();
+    const QString trimmed = path.trimmed();
     if (trimmed.isEmpty()) {
-        obj.remove(QStringLiteral("claude"));
+        obj.remove(provider);
     } else {
-        QJsonObject claude = obj.value(QStringLiteral("claude")).toObject();
-        claude.insert(QStringLiteral("path"), trimmed);
-        obj.insert(QStringLiteral("claude"), claude);
+        QJsonObject entry = obj.value(provider).toObject();
+        entry.insert(QStringLiteral("path"), trimmed);
+        obj.insert(provider, entry);
     }
     return PrivateFiles::writeJson(filePath, obj, error);
 }

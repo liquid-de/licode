@@ -123,4 +123,46 @@ QList<ProjectSource> inspectClaudeSources(const ProjectLocation &project)
     return out;
 }
 
+QList<ProjectSource> inspectCodexSources(const ProjectLocation &project)
+{
+    struct Probe {
+        const char *rel;
+        const char *kind;
+        bool executable;
+    };
+    static const Probe probes[] = {
+        {"AGENTS.md", "instructions", false},
+        {"AGENTS.override.md", "instructions", false},
+        {".codex/config.toml", "settings", true},
+        {".codex/hooks.json", "hooks", true},
+        {".codex/rules", "rules", true},
+        {".codex/skills", "skills", true},
+        {".agents/skills", "skills", true},
+    };
+    QList<ProjectSource> out;
+    const QString stopAt = project.gitRoot.isEmpty() ? project.launchDir : project.gitRoot;
+    const QDir launch(project.launchDir);
+    QDir d(project.launchDir);
+    while (true) {
+        for (const Probe &p : probes) {
+            const QString abs = d.filePath(QString::fromLatin1(p.rel));
+            if (QFileInfo::exists(abs))
+                out.append({launch.relativeFilePath(abs), QString::fromLatin1(p.kind), p.executable});
+        }
+        if (d.canonicalPath() == stopAt || !d.cdUp() || !isInsideAny(d.canonicalPath(), {stopAt}))
+            break;
+    }
+    return out;
+}
+
+QStringList codexRepositorySkillFolders(const QList<ProjectSource> &codexSources)
+{
+    QStringList out;
+    for (const ProjectSource &s : codexSources) {
+        if (s.kind == QLatin1String("skills"))
+            out << s.path;
+    }
+    return out;
+}
+
 } // namespace licode

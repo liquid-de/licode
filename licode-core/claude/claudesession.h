@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include "agentsession.h"
 #include "claude/claudeheadlessrun.h"
 #include "claude/claudeoutcome.h"
 #include "effort.h"
@@ -22,83 +23,13 @@
 
 namespace licode {
 
-// A model Claude Code offers in its `initialize` response (`models`).
-struct ClaudeModelInfo {
-    QString value;         // what set_model and --model take, e.g. "haiku"
-    QString resolvedModel; // e.g. "claude-haiku-5-5"
-    QString displayName;   // e.g. "Haiku 5.5"
-    QString description;
-    bool supportsEffort = false;
-    QList<ReasoningEffort> supportedEfforts;
-};
-
-// One `can_use_tool` request as the person sees it. Everything shown is
-// redacted; the raw input stays in the session (memory only) because an
-// allow answer echoes it back as `updatedInput`.
-struct ClaudeApproval {
-    QString requestId;
-    QString toolUseId;
-    QString tool;
-    QString description;      // Claude's short description, redacted
-    QString decisionReason;   // why Claude asks, redacted, may be empty
-    QJsonObject input;        // redacted
-    // Claude's `permission_suggestions` of type setMode for this session
-    // that Licode can honour, as Licode modes (e.g. Accept edits).
-    QList<PermissionMode> modeSuggestions;
-    // Suggestions Licode does not offer (rules written to Claude's settings
-    // files), described for the card. Redacted.
-    QStringList otherSuggestions;
-    bool requiresUserInteraction = false; // e.g. ExitPlanMode, AskUserQuestion
-};
-
-enum class ApprovalChoice {
-    Allow,
-    Deny,
-    // Allow, then switch the session to `mode` (a setMode suggestion, or
-    // the mode to continue in after approving a plan).
-    AllowAndSwitchMode,
-};
-
-struct ClaudeTurnOutcome {
-    QString status;       // "success", "error" or "interrupted"
-    QString errorKind;
-    QString errorMessage; // redacted
-    QJsonObject usage;
-    int denials = 0;
-};
-
-struct ClaudeUsageLimit {
-    QString kind;          // e.g. "session", "weekly_all", "weekly_sonnet", "weekly_opus"
-    QString group;         // e.g. "session", "weekly"
-    QString scope;         // optional scope
-    double usedPercent = 0.0;
-    bool hasPrecise = false;
-    QString severity;      // "normal", "warning", "critical"
-    QString resetsAt;      // ISO-8601 timestamp, may be empty
-    bool isActive = false;
-};
-
-struct ClaudeExtraUsage {
-    bool enabled = false;
-    bool spendLimitReached = false;
-    std::optional<double> usedAmount;
-    std::optional<double> limitAmount;
-    std::optional<double> usedPercent;
-    QString currency;
-    QString disabledReason;
-};
-
-struct ClaudeUsageReport {
-    QString subscriptionType; // e.g. "pro", "max", "team", "enterprise"
-    bool rateLimitsAvailable = false;
-    QString rateLimitsUnavailableReason;
-    QList<ClaudeUsageLimit> limits;
-    std::optional<ClaudeExtraUsage> extraUsage;
-    bool hasSessionCost = false;
-    double sessionCostUsd = 0.0;
-    qint64 sessionDurationMs = 0;
-    qint64 sessionApiDurationMs = 0;
-};
+// The shared session types under their 0.1 names.
+using ClaudeModelInfo = ModelInfo;
+using ClaudeApproval = Approval;
+using ClaudeTurnOutcome = TurnOutcome;
+using ClaudeUsageLimit = UsageLimit;
+using ClaudeExtraUsage = ExtraUsage;
+using ClaudeUsageReport = UsageReport;
 
 // An interactive Claude Code session: one runtime process, several turns.
 //
@@ -113,74 +44,49 @@ struct ClaudeUsageReport {
 // If Claude reports a permission mode Licode did not request (or, after an
 // approved plan, one other than Manual or the chosen mode), or a result
 // fails validation, the runtime is stopped: its guarantees no longer hold.
-class ClaudeSession : public QObject
+class ClaudeSession : public AgentSession
 {
     Q_OBJECT
 public:
-    enum class State {
-        NotStarted,
-        Starting,     // waiting for the initialize response
-        Idle,         // ready for a prompt
-        Busy,         // a turn is running
-        Interrupting, // interrupt sent, waiting for the turn's result
-        Ended,        // the runtime is gone; start a new session to continue
-    };
-
     explicit ClaudeSession(ClaudeRunOptions options, QObject *parent = nullptr);
     ~ClaudeSession() override;
 
-    void start();
+    Runtime runtime() const override { return Runtime::Claude; }
+    void start() override;
     // Idle only. Returns false (and does nothing) otherwise.
-    bool sendPrompt(const QString &text);
+    bool sendPrompt(const QString &text) override;
+    bool requestCompact(QString *error) override;
     // Answers an open approval. `mode` is used with AllowAndSwitchMode.
     // Answers for a request that is no longer open are dropped.
-    void answer(const QString &requestId, ApprovalChoice choice, PermissionMode mode = PermissionMode::Manual);
+    void answer(const QString &requestId, ApprovalChoice choice, PermissionMode mode = PermissionMode::Manual) override;
     // Busy: ask Claude to stop the turn and cancel its open approvals.
     // Interrupting, or no result within the grace period: stop the runtime.
-    void interrupt();
+    void interrupt() override;
     // Between turns only. On success the change is applied when Claude
     // confirms it (modelChanged / modeChanged / effortChanged); `error` says why not.
-    bool requestModel(const QString &value, QString *error);
-    bool requestMode(PermissionMode mode, QString *error);
-    bool requestEffort(std::optional<ReasoningEffort> effort, QString *error);
+    bool requestModel(const QString &value, QString *error) override;
+    bool requestMode(PermissionMode mode, QString *error) override;
+    bool requestEffort(std::optional<ReasoningEffort> effort, QString *error) override;
     // Fetches live account usage and rate limits from Claude Code (`get_usage`).
     // Works between turns, and during a turn when Claude advertises
     // `get_usage_detached_v1`. Emits `usageReceived` or `controlFailed`.
-    bool requestUsage(QString *error);
+    bool requestUsage(QString *error) override;
     // Closes stdin and stops the runtime.
-    void stop();
+    void stop() override;
 
-    State state() const { return m_state; }
-    bool isTurnActive() const { return m_state == State::Busy || m_state == State::Interrupting; }
-    PermissionMode mode() const { return m_mode; }
-    QString model() const { return m_model; }               // as Claude reports it
-    std::optional<ReasoningEffort> effort() const { return m_effort; }
-    QList<ReasoningEffort> supportedEfforts() const;
-    QList<ClaudeModelInfo> models() const { return m_models; }
-    bool modelsReported() const { return m_modelsReported; }
-    QString runtimeVersion() const { return m_runtimeVersion; }
-    QList<ClaudeApproval> openApprovals() const { return m_open.values(); }
-    const SessionRecord &record() const { return m_record; }
-    QStringList stderrTail() const { return m_stderrTail; }
-    int turnCount() const { return m_turns; }
-
-Q_SIGNALS:
-    void eventRecorded(const licode::Event &event);
-    void ready();
-    void turnStarted();
-    void turnFinished(const licode::ClaudeTurnOutcome &outcome);
-    void approvalRequested(const licode::ClaudeApproval &approval);
-    // reason: "cancelled_by_runtime", "interrupted", "turn_ended", "runtime_exited"
-    void approvalClosed(const QString &requestId, const QString &reason);
-    void modelChanged(const QString &model);
-    void modeChanged(licode::PermissionMode mode);
-    void effortChanged(std::optional<licode::ReasoningEffort> effort);
-    void usageReceived(const licode::ClaudeUsageReport &report);
-    // A model or mode change Claude refused, or a control request that failed.
-    void controlFailed(const QString &message);
-    // The runtime is gone. `exitCode` follows the headless codes: 5 for a
-    // failed start or handshake, 6 for a mode not preserved, 1 otherwise.
-    void ended(int exitCode, const QString &message);
+    State state() const override { return m_state; }
+    PermissionMode mode() const override { return m_mode; }
+    QString model() const override { return m_model; }               // as Claude reports it
+    std::optional<ReasoningEffort> effort() const override { return m_effort; }
+    QList<ReasoningEffort> supportedEfforts() const override;
+    QList<ModelInfo> models() const override { return m_models; }
+    bool modelsReported() const override { return m_modelsReported; }
+    QString runtimeVersion() const override { return m_runtimeVersion; }
+    QString runtimeSessionId() const override { return m_runtimeSessionId; }
+    QList<Approval> openApprovals() const override { return m_open.values(); }
+    const SessionRecord &record() const override { return m_record; }
+    QStringList stderrTail() const override { return m_stderrTail; }
+    int turnCount() const override { return m_turns; }
 
 private:
     struct Pending {
@@ -235,6 +141,7 @@ private:
     bool m_effortCapabilitiesReported = false;
     bool m_usageDetachedSupported = false;
     QString m_runtimeVersion;
+    QString m_runtimeSessionId;
     QMap<QString, ClaudeApproval> m_open;
     QMap<QString, QJsonObject> m_rawInputs; // request id -> raw tool input, memory only
     QSet<QString> m_closed;                 // request ids no longer open
@@ -243,6 +150,8 @@ private:
     int m_turns = 0;
     int m_turnDenials = 0;
     bool m_interruptRequested = false;
+    bool m_compactionRequested = false;
+    bool m_compactionSeen = false;
     bool m_inputClosed = false;
     bool m_endedEmitted = false;
     int m_endCode = 1;

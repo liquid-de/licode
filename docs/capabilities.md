@@ -221,6 +221,31 @@ Every thread starts read-only, per E04. The mock model asks for an escalated wri
 - E03 changes during a running session.
 - Live ChatGPT sign-in (blocked by E06).
 
+## Codex 0.178
+
+Codex 0.178.0 is the installed version since 2026-12-18; Licode 0.2 accepts 0.177.4 and 0.178.0. Schema: [`protocol/codex/0.178.0/`](../protocol/codex/0.178.0/NOTES.md).
+
+**Reruns.** `e01_e04_e06.py`, `workflow.py` and `e08_delegation.py` were rerun against 0.178.0 with the same synthetic setup. Every recorded result is identical to 0.177.4, including the E06 failure (trusted hooks still receive `ACCESS_TOKEN`). Evidence: [`spikes/evidence/codex/0.178.0/`](../spikes/evidence/codex/0.178.0/).
+
+### The user's own `CODEX_HOME`
+
+0.2 runs Codex with the user's existing Codex login (below), which means the user's own `CODEX_HOME`, with the user's folder trust, history and settings. These checks ran against a synthetic home that trusts the fixture folder, with the local mock model:
+
+- Reproduce: `python3 spikes/codex/user_home.py [--only CASE ...]`
+- Evidence: [`spikes/evidence/codex/0.178.0/user-home.json`](../spikes/evidence/codex/0.178.0/user-home.json)
+
+| Capability | Result | Observation | Case |
+|---|---|---|---|
+| Folder trusted in the home, no override | Verified: project loads | Project MCP servers start and project hooks are listed. The user's trust applies to Licode's threads unless Licode overrides it. | `user-trust-baseline` |
+| Per-thread pin `config.projects."<folder>".trust_level = "untrusted"` on `thread/start` | Verified | No project MCP servers, hooks or markers, and `config.toml` is not changed. Licode sends this pin for the project root and for every ancestor the home trusts. | `user-trust-thread-override` |
+| The same pin with `-c` on the app-server command line | Verified | Same result. Not used: the per-thread pin covers it. | `user-trust-cli-override` |
+| Ephemeral fork of a saved thread (`thread/fork` by `threadId`, `ephemeral: true`, `excludeTurns: true`) | Verified | The history reaches the model; the original rollout file is unchanged; no new session file. Forking by `path` needs the experimental API. | `fork-ephemeral-path` |
+| `skills/extraRoots/set` with a `~/.claude/skills`-style folder | Partly verified | Set before `thread/start`, the skill is listed by `skills/list` (scope `user`) and `config.toml` is unchanged. Its description did **not** reach the mock model's request, so whether Codex offers extra-root skills to the model is open. | `skills-extra-root` |
+
+### Live check (2026-12-19)
+
+One `licode -p --runtime codex --effort low` turn in a scratch project under `~/.cache/licode-phase0/`, signed in with Codex's own ChatGPT login: answered in about 3 s, exit `0`, token usage reported, cost not reported. Afterwards `~/.codex/sessions` and `session_index.jsonl` had no new entries, and `auth.json` and `config.toml` were unchanged.
+
 ## E07 · Terminal
 
 Two disposable prototypes in [`spikes/terminal/`](../spikes/terminal/) share one recorded conversation (`replay.cpp`) on Qt's event loop. `e07-line` is a raw-mode line editor read through `QSocketNotifier`. `e07-ftxui` uses FTXUI v7.0.3 in `TerminalOutput` mode, pumped by a 10 ms `QTimer` calling `ftxui::Loop::RunOnce()`. A pty driver runs the same script against both: submit, type a draft while text streams, resize, answer the approval with the draft still typed, submit the draft as turn 2, Ctrl+C turn 2, `/exit`. Recorded 2026-12-14 on Qt 6.12.1.
@@ -276,3 +301,22 @@ The child check runs an independent second session next to the parent, cancels i
 - **Parent results:** the private MCP bridge is the path that works stably on both runtimes. Claude's in-process SDK server avoids a helper process. Codex's dynamic tools avoid one too, but depend on an experimental API.
 - **Native sub-agents:** both runtimes have their own. Codex offers a `multi_agent_v1` tool namespace to the model by default, and Claude has its Task tool. Neither was exercised here, and Licode-managed children don't depend on them.
 
+
+
+## Compaction (0.2)
+
+Recorded 2026-12-19, in temporary projects using the existing sign-in, a synthetic word and restricted launch. The older binaries were extracted from the package cache without installation.
+
+| Runtime | Manual protocol | Result |
+|---|---|---|
+| Claude 2.1.346 | stream-json user message containing `/compact`; `system/compact_boundary` with `compact_metadata.trigger: manual`, `pre_tokens: 25007`, `post_tokens: 8449` | Verified: successful result, the next prompt recalled the synthetic word. |
+| Claude 2.1.353 (unverified runtime patch) | Same message, token counts 25146 → 8417 | Same successful result and recall. |
+| Codex 0.177.4 and 0.178.0 | `thread/compact/start {threadId}`, empty acknowledgement, `turn/started`, `item/started` and `item/completed` of type `contextCompaction`, `turn/completed` | Verified on both versions: ephemeral thread, successful compaction turn and successful follow-up. Neither pinned item schema reports boundary token counts. |
+
+A second live check through Licode's app-server used Claude 2.1.353 and Codex 0.178.0. Both kept the model, Manual mode and Session diff. A subsequent edit/command asked for approval and was denied. The test file stayed unchanged. Codex interrupted a compaction turn normally. Claude acknowledged an interrupted compaction with a successful result and no boundary. Licode now reports that as interrupted. Empty context produced no Claude boundary (reported as an unconfirmed compaction). Codex completed it with a boundary. Both remained usable. Explicit failure results and interrupted requests are covered by the synthetic fixtures.
+
+The compaction interval itself created no transcript for the Claude or Codex test session and changed no checked profile/configuration files. Claude's normal run changed `~/.claude.json` outside the compaction interval. A concurrent Codex transcript changed, but neither an original nor a new transcript belonging to the ephemeral test thread was found. These checks cover Claude's project transcripts, history, settings and profile, and Codex's sessions, session index, config and auth file metadata.
+
+**Automatic compaction.** Claude uses the same boundary shape with trigger `auto`. The restricted launch does not set an auto-compaction disabling flag. Inherited `DISABLE_*` environment variables are filtered by the same runtime environment policy as other host controls. Codex's pinned schema contains `model_auto_compact_token_limit` and `model_auto_compact_token_limit_scope`. Licode's thread configuration leaves these unset. The canonical event is emitted for a completed `contextCompaction` item within an ordinary turn, with trigger `auto`. Tests in `test_session` and `test_codex` replay an automatic boundary with an approval open, then finish the same turn and continue. A live full-context trigger (which would consume substantial context) remains unverified and is reported in doctor.
+
+Fixtures: `tests/fixtures/synthetic-compaction-claude.jsonl` and `tests/fixtures/synthetic-compaction-codex.jsonl`. Run with `ctest --test-dir build -R 'test_session|test_codex|test_interactive|test_app_server|test_desktop_e18'`.

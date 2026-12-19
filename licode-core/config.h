@@ -15,7 +15,8 @@ namespace licode {
 //   ~/.config/licode/settings.json   {"allowBypassPermissions": false,
 //                                     "diffMaxFileBytes": 1048576, "diffMaxTotalBytes": 67108864,
 //                                     "desktopAppearance": "system"}
-//   ~/.config/licode/providers.json  {"claude": {"path": "/abs/path/to/claude"}}
+//   ~/.config/licode/providers.json  {"claude": {"path": "/abs/path/to/claude"},
+//                                     "codex": {"path": "/abs/path/to/codex"}}
 struct ConfigProblem {
     QString file;    // "settings.json" or "providers.json"
     QString message;
@@ -32,6 +33,8 @@ struct UserConfig {
     QString desktopAppearance = QStringLiteral("system");
     QString claudePathOverride;     // empty when not set
     bool claudeOverrideSet = false; // a "path" key was present, even if invalid
+    QString codexPathOverride;      // providers.json {"codex": {"path": ...}}
+    bool codexOverrideSet = false;
     // A file that exists but is not private or not valid. Its settings are
     // ignored and the problem is a critical configuration error.
     QList<ConfigProblem> problems;
@@ -54,5 +57,8 @@ bool saveUserSettings(bool allowBypassPermissions, qint64 diffMaxFileBytes, qint
 bool isDesktopAppearance(const QString &value);
 bool saveClaudeProviderOverride(const QString &claudePath, QString *error,
                                 const QString &directory = configDirectory());
+// The same for any provider key ("claude", "codex").
+bool saveProviderOverride(const QString &provider, const QString &path, QString *error,
+                          const QString &directory = configDirectory());
 
 } // namespace licode

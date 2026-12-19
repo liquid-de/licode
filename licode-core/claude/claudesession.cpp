@@ -172,7 +172,7 @@ ClaudeUsageReport parseUsageReport(const QJsonObject &body)
 } // namespace
 
 ClaudeSession::ClaudeSession(ClaudeRunOptions options, QObject *parent)
-    : QObject(parent)
+    : AgentSession(parent)
     , m_options(std::move(options))
 {
     m_options.includePartialMessages = true;
@@ -258,12 +258,23 @@ bool ClaudeSession::sendPrompt(const QString &text)
     m_turnDenials = 0;
     m_deltaSeen = false;
     m_interruptRequested = false;
+    m_compactionRequested = text == QLatin1String("/compact");
+    m_compactionSeen = false;
     record(EventType::TurnStarted, {{QStringLiteral("turn"), m_turns}, {QStringLiteral("text"), Redactor::redact(text)}});
     send({{QStringLiteral("type"), QStringLiteral("user")},
           {QStringLiteral("message"), QJsonObject{{QStringLiteral("role"), QStringLiteral("user")},
                                                   {QStringLiteral("content"), text}}}});
     emit turnStarted();
     return true;
+}
+
+bool ClaudeSession::requestCompact(QString *error)
+{
+    if (sendPrompt(QStringLiteral("/compact")))
+        return true;
+    if (error)
+        *error = QStringLiteral("compaction is available between turns");
+    return false;
 }
 
 QStringList ClaudeSession::allowedReportedModes() const
@@ -359,9 +370,14 @@ void ClaudeSession::handleLine(const QByteArray &line)
                 record(EventType::TextDelta, {{QStringLiteral("text"), rest}});
             break;
         }
+        case EventType::Compaction:
+            if (data.value(QStringLiteral("trigger")).toString() == QLatin1String("manual"))
+                m_compactionSeen = true;
+            break;
         case EventType::SessionStarted:
             m_model = data.value(QStringLiteral("model")).toString();
             m_runtimeVersion = data.value(QStringLiteral("runtime_version")).toString();
+            m_runtimeSessionId = data.value(QStringLiteral("runtime_session_id")).toString();
             break;
         case EventType::ApprovalCancelled: {
             const QString id = data.value(QStringLiteral("request_id")).toString();
@@ -544,6 +560,7 @@ void ClaudeSession::handleApprovalRequest(const QJsonObject &message)
         return;
     }
     ClaudeApproval a;
+    a.runtime = Runtime::Claude;
     a.requestId = id;
     a.toolUseId = str(req, "tool_use_id");
     a.tool = str(req, "tool_name");
@@ -788,9 +805,22 @@ void ClaudeSession::finishTurn(const QJsonObject &result)
     o.status = outcome.status;
     o.errorKind = outcome.errorKind;
     o.errorMessage = outcome.errorMessage;
+    if (m_compactionRequested && !m_compactionSeen && o.status == QLatin1String("success")) {
+        // Claude can acknowledge an interrupted /compact with a successful
+        // result but without a boundary (observed with 2.1.353).
+        if (m_interruptRequested) {
+            o.status = QStringLiteral("interrupted");
+            o.errorKind = QStringLiteral("interrupted");
+            o.errorMessage = QStringLiteral("Compaction interrupted");
+        } else {
+            o.status = QStringLiteral("error");
+            o.errorKind = QStringLiteral("compaction_unconfirmed");
+            o.errorMessage = QStringLiteral("Claude Code finished without reporting a compaction boundary");
+        }
+    }
     if (o.status == QLatin1String("error") && o.errorMessage.isEmpty())
         o.errorMessage = QStringLiteral("Claude Code reported an error");
-    if (o.status == QLatin1String("error") && isValidClaudeResult(result)) {
+    if (o.status == QLatin1String("error") && isValidClaudeResult(result) && o.errorKind != QLatin1String("compaction_unconfirmed")) {
         // The runtime's own error text, when it gives one.
         const QJsonValue text = result.value(QStringLiteral("result"));
         if (text.isString() && !text.toString().isEmpty())
@@ -802,6 +832,8 @@ void ClaudeSession::finishTurn(const QJsonObject &result)
             break;
         }
     }
+    if (const QJsonValue text = result.value(QStringLiteral("result")); text.isString() && o.status != QLatin1String("error"))
+        o.resultText = Redactor::redact(text.toString());
     o.denials = qMax<int>(m_turnDenials, result.value(QStringLiteral("permission_denials")).toArray().size());
     closeApprovals(QStringLiteral("turn_ended"));
     m_state = State::Idle;

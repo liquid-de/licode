@@ -16,13 +16,18 @@ QString usageText()
         "  licode -C DIR [options] [PROMPT]  The same, with the folder given explicitly\n"
         "  licode -p PROMPT [options]        Run one headless turn and exit\n"
         "  licode doctor [--json]            Diagnose provider setup and exit\n"
+        "  licode import [sessions|projects|skills] [--runtime R] [--json]\n"
+        "                                    List your Claude Code and Codex history and skills\n"
+        "  licode import show RUNTIME:ID [--json]  Show an imported transcript (redacted)\n"
         "  licode app-server                 JSON-RPC over stdio for graphical clients (licode-desktop)\n"
         "  licode --desktop [DIR]            Open the desktop app for DIR (default: current folder)\n"
         "  licode --help | --version\n"
         "\n"
         "Options:\n"
         "  -C, --directory DIR          Project folder (default: current folder)\n"
-        "  --model MODEL                Model to request from the runtime\n"
+        "  --runtime RUNTIME            claude (default) or codex\n"
+        "  --model MODEL                Model to request; \"codex:MODEL\" also selects Codex\n"
+        "  --resume RUNTIME:ID          Continue a session from your Claude Code or Codex history\n"
         "  --effort LEVEL               Reasoning effort: low, medium, high, xhigh, max\n"
         "  --permission-mode MODE       manual (default), accept-edits, auto, plan, bypass\n"
         "  --output-format FORMAT       text (default), json, stream-json (with -p only)\n"
@@ -37,7 +42,7 @@ namespace {
 
 bool isReservedSubcommand(const QString &word)
 {
-    return word == QLatin1String("doctor") || word == QLatin1String("app-server");
+    return word == QLatin1String("doctor") || word == QLatin1String("app-server") || word == QLatin1String("import");
 }
 
 bool looksLikePath(const QString &arg)
@@ -93,6 +98,42 @@ Request parseArguments(const QStringList &args)
         return r;
     }
 
+    if (!args.isEmpty() && args.first() == QLatin1String("import")) {
+        r.kind = Request::Kind::Import;
+        bool whatSet = false;
+        for (qsizetype i = 1; i < args.size(); ++i) {
+            const QString &a = args.at(i);
+            if (a == QLatin1String("--json")) {
+                r.importJson = true;
+            } else if (a == QLatin1String("-h") || a == QLatin1String("--help")) {
+                r.kind = Request::Kind::Help;
+            } else if (a == QLatin1String("--runtime")) {
+                if (i + 1 >= args.size())
+                    return fail(QStringLiteral("--runtime needs a value"));
+                const auto rt = parseRuntime(args.at(++i));
+                if (!rt)
+                    return fail(QStringLiteral("unknown runtime \"%1\" (expected claude, codex)").arg(args.at(i)));
+                r.runtime = rt;
+            } else if (!whatSet && (a == QLatin1String("sessions") || a == QLatin1String("projects")
+                                    || a == QLatin1String("skills") || a == QLatin1String("show"))) {
+                r.importWhat = a;
+                whatSet = true;
+                if (a == QLatin1String("show")) {
+                    if (i + 1 >= args.size())
+                        return fail(QStringLiteral("import show needs RUNTIME:ID"));
+                    r.importRef = args.at(++i);
+                    Runtime rt;
+                    QString id;
+                    if (!parseSessionReference(r.importRef, &rt, &id))
+                        return fail(QStringLiteral("\"%1\" is not RUNTIME:ID (e.g. codex:0193…)").arg(r.importRef));
+                }
+            } else {
+                return fail(QStringLiteral("import: unexpected argument \"%1\"").arg(a));
+            }
+        }
+        return r;
+    }
+
     bool promptSet = false, help = false, version = false, desktop = false;
     bool formatSet = false;
     QStringList positional;
@@ -132,6 +173,33 @@ Request parseArguments(const QStringList &args)
         } else if (a == QLatin1String("--model")) {
             if (!value(&r.model) || r.model.isEmpty())
                 return fail(QStringLiteral("--model needs a value"));
+            const QualifiedModel q = splitQualifiedModel(r.model);
+            if (q.runtime) {
+                if (r.runtime && *r.runtime != *q.runtime)
+                    return fail(QStringLiteral("--model %1 names a different runtime than --runtime").arg(r.model));
+                r.runtime = q.runtime;
+                r.model = q.model;
+                if (r.model.isEmpty())
+                    return fail(QStringLiteral("--model needs a model after \"%1:\"").arg(runtimeName(*q.runtime)));
+            }
+        } else if (a == QLatin1String("--runtime")) {
+            QString v;
+            if (!value(&v) || v.isEmpty())
+                return fail(QStringLiteral("--runtime needs a value"));
+            const auto rt = parseRuntime(v);
+            if (!rt)
+                return fail(QStringLiteral("unknown runtime \"%1\" (expected claude, codex)").arg(v));
+            if (r.runtime && *r.runtime != *rt)
+                return fail(QStringLiteral("--runtime %1 conflicts with the runtime --model names").arg(v));
+            r.runtime = rt;
+        } else if (a == QLatin1String("--resume")) {
+            QString v;
+            if (!value(&v) || v.isEmpty())
+                return fail(QStringLiteral("--resume needs RUNTIME:ID (list them with licode import sessions)"));
+            Runtime rt;
+            if (!parseSessionReference(v, &rt, &r.resumeId))
+                return fail(QStringLiteral("--resume: \"%1\" is not RUNTIME:ID (e.g. claude:4f1c…)").arg(v));
+            r.resumeRuntime = rt;
         } else if (a == QLatin1String("--effort")) {
             QString v;
             if (!value(&v) || v.isEmpty())
@@ -216,6 +284,12 @@ Request parseArguments(const QStringList &args)
         return r;
     }
 
+    if (r.resumeRuntime) {
+        if (r.runtime && *r.runtime != *r.resumeRuntime)
+            return fail(QStringLiteral("--resume names a %1 session but the runtime is %2")
+                            .arg(runtimeName(*r.resumeRuntime), runtimeName(*r.runtime)));
+        r.runtime = r.resumeRuntime;
+    }
     if (promptSet) {
         if (r.prompt.trimmed().isEmpty())
             return fail(QStringLiteral("-p needs a non-empty prompt"));

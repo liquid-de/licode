@@ -1,0 +1,57 @@
+{
+ "codex": "0.178.0",
+ "model": "local mock",
+ "user-trust-baseline": {
+  "start_error": null,
+  "hooks": [
+   [
+    "sessionStart",
+    "project",
+    "untrusted"
+   ]
+  ],
+  "mcp_status": [],
+  "markers": [
+   "codex-project-mcp"
+  ],
+  "warnings": [],
+  "stderr_trust_notice": false
+ },
+ "user-trust-thread-override": {
+  "start_error": null,
+  "hooks": [],
+  "mcp_status": [],
+  "markers": [],
+  "warnings": [],
+  "stderr_trust_notice": false
+ },
+ "user-trust-cli-override": {
+  "start_error": null,
+  "hooks": [],
+  "mcp_status": [],
+  "markers": [],
+  "warnings": [],
+  "stderr_trust_notice": false
+ },
+ "fork-ephemeral-path": {
+  "fork_error": null,
+  "fork_ephemeral": true,
+  "fork_turns_returned": 0,
+  "fork_path": false,
+  "history_sent_to_model": true,
+  "original_rollout_unchanged": true,
+  "new_session_files": 0
+ },
+ "skills-extra-root": {
+  "set_error": null,
+  "listed": [
+   {
+    "name": "claude-user-skill",
+    "scope": "user"
+   }
+  ],
+  "offered_to_model": false,
+  "repo_skill_offered_to_model": false,
+  "config_toml_changed": false
+ }
+}

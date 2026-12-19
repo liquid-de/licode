@@ -18,6 +18,7 @@ interface Field {
 const SESSION_ID: Field = { type: 'string', required: true, max: 64 };
 const MODES = ['manual', 'accept-edits', 'auto', 'plan', 'bypass'] as const;
 const EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'] as const;
+const RUNTIMES = ['claude', 'codex'] as const;
 
 // Every method the renderer may call. `initialize` and `shutdown` belong to
 // the main process only.
@@ -28,13 +29,19 @@ export const BRIDGE_METHODS: Record<string, Record<string, Field>> = {
     diff_max_file_bytes: { type: 'integer' },
     diff_max_total_bytes: { type: 'integer' },
     claude_path: { type: 'string', max: 4096 },
+    codex_path: { type: 'string', max: 4096 },
     appearance: { type: 'string', values: ['system', 'light', 'dark'] },
   },
-  'runtime/check': { claude_path: { type: 'string', max: 4096 } },
+  'runtime/check': {
+    runtime: { type: 'string', values: RUNTIMES },
+    claude_path: { type: 'string', max: 4096 },
+    codex_path: { type: 'string', max: 4096 },
+  },
   'developer/setEnabled': { enabled: { type: 'boolean', required: true } },
   'project/inspect': {
     directory: { type: 'string', required: true, max: 4096 },
     mode: { type: 'string', values: MODES },
+    runtime: { type: 'string', values: RUNTIMES },
   },
   'session/start': {
     directory: { type: 'string', max: 4096 },
@@ -43,7 +50,15 @@ export const BRIDGE_METHODS: Record<string, Record<string, Field>> = {
     model: { type: 'string', max: 200 },
     effort: { type: 'string-or-null', values: EFFORTS },
     trust: { type: 'string', values: ['open_restricted', 'trust_project'] },
+    runtime: { type: 'string', values: RUNTIMES },
+    resume: { type: 'string', max: 200 },
   },
+  'import/list': {
+    what: { type: 'string', values: ['sessions', 'projects', 'skills'] },
+    runtime: { type: 'string', values: RUNTIMES },
+    limit: { type: 'integer' },
+  },
+  'import/read': { ref: { type: 'string', required: true, max: 200 } },
   'session/list': {},
   'session/close': { session_id: SESSION_ID },
   'session/clear': { session_id: SESSION_ID },
@@ -51,6 +66,7 @@ export const BRIDGE_METHODS: Record<string, Record<string, Field>> = {
   'session/setModel': { session_id: SESSION_ID, model: { type: 'string', required: true, max: 200 } },
   'session/setMode': { session_id: SESSION_ID, mode: { type: 'string', required: true, values: MODES } },
   'session/setEffort': { session_id: SESSION_ID, effort: { type: 'string-or-null', required: true, values: EFFORTS } },
+  'session/compact': { session_id: SESSION_ID },
   'session/requestUsage': { session_id: SESSION_ID },
   'turn/start': { session_id: SESSION_ID, text: { type: 'string', required: true, max: 1024 * 1024 } },
   'turn/interrupt': { session_id: SESSION_ID },

@@ -31,6 +31,10 @@ struct ClaudeRunOptions {
     int interruptGraceMs = 10000;  // wait for the interrupted turn's result
     int exitGraceMs = 5000;        // wait for exit after the result
     bool includePartialMessages = false; // text deltas (stream-json output)
+    // An existing Claude Code session to continue (an imported transcript).
+    // Passed as `--resume <id> --fork-session`: with --no-session-persistence
+    // the fork is never saved, so the original transcript is left as it is.
+    QString resumeSessionId;
     // Use runtimeEnvironment() with the project's roots; never the raw
     // environment of the launching shell.
     QProcessEnvironment environment = defaultRuntimeEnvironment();

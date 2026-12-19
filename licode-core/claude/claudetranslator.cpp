@@ -99,6 +99,23 @@ void translateSystem(const QJsonObject &m, ClaudeTranslation &t)
                           {QStringLiteral("runtime_permission_mode"), str(m, "permissionMode")}}});
         return;
     }
+    if (m.contains(QStringLiteral("permissionMode")))
+        t.reportedMode = str(m, "permissionMode");
+    if (subtype == QLatin1String("compact_boundary")) {
+        const QJsonObject metadata = m.value(QStringLiteral("compact_metadata")).toObject();
+        const QString trigger = str(metadata, "trigger");
+        if (trigger == QLatin1String("manual") || trigger == QLatin1String("auto")) {
+            QJsonObject data{{QStringLiteral("trigger"), trigger}};
+            const QJsonValue before = metadata.value(QStringLiteral("pre_tokens"));
+            const QJsonValue after = metadata.value(QStringLiteral("post_tokens"));
+            if (before.isDouble())
+                data.insert(QStringLiteral("tokens_before"), before);
+            if (after.isDouble())
+                data.insert(QStringLiteral("tokens_after"), after);
+            t.events.append({EventType::Compaction, data});
+            return;
+        }
+    }
     if (subtype == QLatin1String("permission_denied")) {
         t.events.append({EventType::ApprovalDenied,
                          {{QStringLiteral("tool"), str(m, "tool_name")},
@@ -107,8 +124,6 @@ void translateSystem(const QJsonObject &m, ClaudeTranslation &t)
                           {QStringLiteral("reason"), Redactor::redact(str(m, "decision_reason"))}}});
         return;
     }
-    if (m.contains(QStringLiteral("permissionMode")))
-        t.reportedMode = str(m, "permissionMode");
     t.events.append({EventType::Raw, rawEvent(QStringLiteral("system/") + subtype, m)});
 }
 

@@ -6,6 +6,8 @@
 #include "launch.h"
 
 #include "claude/claudeheadlessrun.h"
+#include "codex/codexsession.h"
+#include "import/runtimestores.h"
 #include "claude/claudeprobe.h"
 #include "claude/claudeversion.h"
 #include "config.h"
@@ -124,22 +126,153 @@ void describeDenials(const QJsonArray &denials)
                    .arg(tools.join(QStringLiteral(", "))));
 }
 
+bool installSignalPipe()
+{
+    if (::pipe2(g_signalPipe, O_CLOEXEC | O_NONBLOCK) != 0)
+        return false;
+    struct sigaction sa{};
+    sa.sa_handler = onSignal;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = SA_RESTART;
+    sigaction(SIGINT, &sa, nullptr);
+    sigaction(SIGTERM, &sa, nullptr);
+    return true;
+}
+
+// `licode -p` with Codex: one turn over `codex app-server`, every approval
+// declined (approvalPolicy "never").
+int runCodexHeadless(const Request &req, const RuntimeLaunch &launch, ResultInfo info)
+{
+    CodexRunOptions opts;
+    opts.executable = launch.executable;
+    opts.workingDirectory = launch.project.launchDir;
+    opts.untrustedRoots = launch.codexUntrustedRoots;
+    opts.extraSkillRoots = launch.codexExtraSkillRoots;
+    opts.mode = req.mode;
+    opts.model = req.model;
+    opts.effort = req.effort;
+    opts.headless = true;
+    opts.forkThreadId = req.resumeId;
+    opts.environment = launch.environment.environment;
+    if (req.effort)
+        info.runtime.insert(QStringLiteral("effort"), reasoningEffortName(*req.effort));
+    CodexSession session(opts);
+
+    if (req.format == OutputFormat::StreamJson) {
+        writeJsonLine({{QStringLiteral("schema"), kEventSchemaVersion},
+                       {QStringLiteral("seq"), 0},
+                       {QStringLiteral("type"), QStringLiteral("run_started")},
+                       {QStringLiteral("permission_mode"), permissionModeName(req.mode)},
+                       {QStringLiteral("project_configuration"), info.projectConfiguration},
+                       {QStringLiteral("runtime"), info.runtime}});
+    }
+    QJsonArray denials;
+    QObject::connect(&session, &AgentSession::eventRecorded, [&](const Event &e) {
+        if (e.type == EventType::ApprovalDenied)
+            denials.append(QJsonObject{{QStringLiteral("tool"), e.data.value(QStringLiteral("tool"))},
+                                       {QStringLiteral("tool_use_id"), e.data.value(QStringLiteral("tool_use_id"))},
+                                       {QStringLiteral("input"), e.data.value(QStringLiteral("input"))}});
+        if (req.format == OutputFormat::StreamJson && e.type != EventType::Raw)
+            writeJsonLine(e.toJson());
+    });
+
+    if (!installSignalPipe())
+        return refuse(req, info, ExitFailure, QStringLiteral("internal"), QStringLiteral("cannot install signal handlers"));
+    QSocketNotifier notifier(g_signalPipe[0], QSocketNotifier::Read);
+    QObject::connect(&notifier, &QSocketNotifier::activated, [&session] {
+        char buf[16];
+        while (::read(g_signalPipe[0], buf, sizeof buf) > 0) {
+        }
+        session.interrupt();
+    });
+
+    std::optional<TurnOutcome> outcome;
+    int endCode = ExitFailure;
+    QString endMessage;
+    QEventLoop loop;
+    QObject::connect(&session, &AgentSession::ready, [&] {
+        if (!session.sendPrompt(req.prompt))
+            session.stop();
+    });
+    QObject::connect(&session, &AgentSession::turnFinished, [&](const TurnOutcome &o) {
+        outcome = o;
+        session.stop();
+    });
+    QObject::connect(&session, &AgentSession::ended, [&](int code, const QString &message) {
+        endCode = code;
+        endMessage = message;
+        loop.quit();
+    });
+    session.start();
+    if (session.state() != AgentSession::State::Ended)
+        loop.exec();
+    signal(SIGINT, SIG_DFL);
+    signal(SIGTERM, SIG_DFL);
+
+    info.runtime.insert(QStringLiteral("session_id"), session.runtimeSessionId());
+    if (!session.model().isEmpty())
+        info.runtime.insert(QStringLiteral("model"), session.model());
+    if (!req.resumeId.isEmpty())
+        info.runtime.insert(QStringLiteral("forked_from"), req.resumeId);
+    info.denials = denials;
+    if (outcome) {
+        info.code = codexTurnExitCode(*outcome);
+        info.status = outcome->status;
+        if (!outcome->errorKind.isEmpty())
+            info.error = errorObject(outcome->errorKind, outcome->errorMessage);
+        if (!outcome->resultText.isEmpty())
+            info.resultText = outcome->resultText;
+        info.denialsComplete = outcome->denialsComplete;
+        if (!outcome->usage.isEmpty())
+            info.usage = outcome->usage;
+        info.numTurns = 1;
+    } else {
+        info.code = ExitCode(endCode == 0 ? ExitFailure : endCode);
+        info.status = info.code == ExitInterrupted ? QStringLiteral("interrupted") : QStringLiteral("error");
+        const QString message = endMessage.isEmpty() ? QStringLiteral("Codex ended without finishing the turn") : endMessage;
+        info.error = errorObject(info.code == ExitBackendUnavailable ? QStringLiteral("backend_unavailable")
+                                                                     : QStringLiteral("missing_result"),
+                                 message);
+        diagnostic(message);
+        for (const QString &line : session.stderrTail())
+            diagnosticRaw(QStringLiteral("  codex: ") + line + QLatin1Char('\n'));
+    }
+    describeDenials(info.denials);
+    if (outcome && info.code != ExitSuccess)
+        diagnostic(outcome->errorMessage);
+    emitResult(req, info);
+    return info.code;
+}
+
 } // namespace
 
 int runHeadless(const Request &req)
 {
     ResultInfo info;
     info.mode = req.mode;
+    const Runtime runtime = chooseRuntime(req.runtime, req.model);
+    info.runtime.insert(QStringLiteral("name"), runtimeName(runtime));
 
-    // 1-6. Project, profile folders, configuration, Bypass opt-in,
-    // discovery, version and mode (launch.h).
-    const ClaudeLaunch launch = prepareClaudeLaunch(req.directory, req.mode, false);
+    // 1-7. Project, profile folders, configuration, Bypass opt-in,
+    // discovery, version and mode (runtimelaunch.h).
+    const RuntimeLaunch launch = prepareLaunch(runtime, req.directory, req.mode, false);
     const QList<ProjectSource> &sources = launch.sources;
     info.projectConfiguration = projectConfigurationJson(sources);
     if (!launch.version.isEmpty())
         info.runtime.insert(QStringLiteral("version"), launch.version);
+    if (!launch.verifiedVersions.isEmpty())
+        info.runtime.insert(QStringLiteral("version_status"), versionStatusName(launch.versionStatus));
     if (!launch.ok())
         return refuse(req, info, launch.code, launch.kind, launch.message);
+    if (launch.versionStatus == VersionStatus::Unverified)
+        diagnostic(unverifiedVersionNotice(runtime, launch.version, launch.verifiedVersions));
+
+    // An imported session must exist in the user's own store.
+    if (!req.resumeId.isEmpty()) {
+        QString error;
+        if (!findImportedSession(RuntimeStores::fromEnvironment(launch.environment.environment), runtime, req.resumeId, &error))
+            return refuse(req, info, ExitInvalidArguments, QStringLiteral("unknown_session"), error);
+    }
     const ProjectLocation &project = launch.project;
     const RuntimeEnvironment &env = launch.environment;
 
@@ -151,8 +284,12 @@ int runHeadless(const Request &req)
                                   "available yet): %1").arg(names.join(QStringLiteral(", "))));
     }
 
-    // 7. Run.
+    if (runtime == Runtime::Codex)
+        return runCodexHeadless(req, launch, info);
+
+    // 8. Run.
     ClaudeRunOptions opts;
+    opts.resumeSessionId = req.resumeId;
     opts.executable = launch.executable;
     opts.workingDirectory = project.launchDir;
     opts.prompt = req.prompt;
@@ -179,14 +316,8 @@ int runHeadless(const Request &req)
     }
 
     // Ctrl+C / SIGTERM: interrupt the turn; a second signal kills Claude.
-    if (::pipe2(g_signalPipe, O_CLOEXEC | O_NONBLOCK) != 0)
+    if (!installSignalPipe())
         return refuse(req, info, ExitFailure, QStringLiteral("internal"), QStringLiteral("cannot install signal handlers"));
-    struct sigaction sa{};
-    sa.sa_handler = onSignal;
-    sigemptyset(&sa.sa_mask);
-    sa.sa_flags = SA_RESTART;
-    sigaction(SIGINT, &sa, nullptr);
-    sigaction(SIGTERM, &sa, nullptr);
     QSocketNotifier notifier(g_signalPipe[0], QSocketNotifier::Read);
     QObject::connect(&notifier, &QSocketNotifier::activated, [&run] {
         char buf[16];
@@ -215,8 +346,8 @@ int runHeadless(const Request &req)
     info.planDelivered = run.planDelivered();
     info.denials = run.denials();
     info.denialsComplete = run.denialsComplete();
-    const QJsonObject runtime = run.runtimeInfo();
-    for (auto it = runtime.begin(); it != runtime.end(); ++it)
+    const QJsonObject runtimeInfo = run.runtimeInfo();
+    for (auto it = runtimeInfo.begin(); it != runtimeInfo.end(); ++it)
         info.runtime.insert(it.key(), *it);
     const QJsonObject usage = run.usage();
     if (!usage.isEmpty())

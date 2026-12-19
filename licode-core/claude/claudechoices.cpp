@@ -4,6 +4,7 @@
 #include "claude/claudechoices.h"
 
 #include "claude/claudeversion.h"
+#include "codex/codexversion.h"
 
 #include <QJsonArray>
 
@@ -55,6 +56,15 @@ QJsonObject ApprovalOption::toJson() const
 QList<ApprovalOption> approvalOptions(const ClaudeApproval &a)
 {
     QList<ApprovalOption> out;
+    if (a.runtime == Runtime::Codex) {
+        // Codex's decisions "accept" and "decline" (E05-equivalent workflow,
+        // approval-accept/approval-decline). "acceptForSession" and execpolicy
+        // amendments would change what later turns may do without asking, so
+        // they are not offered.
+        out << ApprovalOption{QLatin1Char('y'), QStringLiteral("allow"), ApprovalChoice::Allow, PermissionMode::Manual};
+        out << ApprovalOption{QLatin1Char('n'), QStringLiteral("deny"), ApprovalChoice::Deny, PermissionMode::Manual};
+        return out;
+    }
     if (a.tool == QLatin1String("ExitPlanMode")) {
         out << ApprovalOption{QLatin1Char('y'), QStringLiteral("approve, continue in Manual"),
                               ApprovalChoice::AllowAndSwitchMode, PermissionMode::Manual};
@@ -97,8 +107,17 @@ const ApprovalOption *findApprovalOption(const QList<ApprovalOption> &options, A
 
 QString interactiveModeUnavailableReason(PermissionMode mode, const UserConfig &config)
 {
+    return interactiveModeUnavailableReason(Runtime::Claude, mode, config);
+}
+
+QString interactiveModeUnavailableReason(Runtime runtime, PermissionMode mode, const UserConfig &config)
+{
     if (mode == PermissionMode::Bypass && !config.allowBypassPermissions)
         return QStringLiteral("needs \"allowBypassPermissions\": true in settings.json");
+    if (runtime == Runtime::Codex) {
+        const CodexModeSupport s = codexModeSupport(mode, true);
+        return s.supported ? QString() : s.reason;
+    }
     const ClaudeModeSupport s = claudeInteractiveModeSupport(mode);
     return s.supported ? QString() : s.reason;
 }
@@ -111,7 +130,8 @@ QJsonObject approvalToJson(const ClaudeApproval &a)
     QJsonArray other;
     for (const QString &s : a.otherSuggestions)
         other.append(s);
-    return {{QStringLiteral("request_id"), a.requestId},
+    return {{QStringLiteral("runtime"), runtimeName(a.runtime)},
+            {QStringLiteral("request_id"), a.requestId},
             {QStringLiteral("tool_use_id"), a.toolUseId},
             {QStringLiteral("tool"), a.tool},
             {QStringLiteral("description"), a.description},

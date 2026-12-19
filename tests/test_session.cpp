@@ -115,6 +115,47 @@ class TestSession : public QObject
 {
     Q_OBJECT
 private Q_SLOTS:
+    void compactionTurns()
+    {
+        Harness h(synthetic("synthetic-compaction-claude.jsonl"));
+        QVERIFY(QTest::qWaitFor([&] { return h.ready; }, 10000));
+        QString error;
+        QVERIFY(h.session->requestCompact(&error));
+        QVERIFY(!h.session->requestCompact(&error));
+        QVERIFY(QTest::qWaitFor([&] { return h.turns.size() == 1; }, 10000));
+        QCOMPARE(h.turns.first().status, QStringLiteral("success"));
+        QVERIFY(h.session->sendPrompt(QStringLiteral("after compact")));
+        QVERIFY(QTest::qWaitFor([&] { return h.approvals.size() == 1; }, 10000));
+        QCOMPARE(h.turns.size(), 1);
+        QCOMPARE(h.session->openApprovals().size(), 1);
+        h.session->answer(h.approvals.first().requestId, ApprovalChoice::Deny);
+        QVERIFY(QTest::qWaitFor([&] { return h.turns.size() == 2; }, 10000));
+        QCOMPARE(h.turns.last().status, QStringLiteral("success"));
+        QCOMPARE(h.session->mode(), PermissionMode::Manual);
+        QCOMPARE(h.session->model(), QStringLiteral("claude-haiku-5-5"));
+        QList<QJsonObject> boundaries;
+        for (const Event &e : h.session->record().events()) {
+            if (e.type == EventType::Compaction)
+                boundaries << e.data;
+        }
+        QCOMPARE(boundaries.size(), 2);
+        QCOMPARE(boundaries.at(0).value(QStringLiteral("trigger")).toString(), QStringLiteral("manual"));
+        QCOMPARE(boundaries.at(0).value(QStringLiteral("tokens_before")).toInt(), 25000);
+        QCOMPARE(boundaries.at(0).value(QStringLiteral("tokens_after")).toInt(), 8400);
+        QCOMPARE(boundaries.at(1).value(QStringLiteral("trigger")).toString(), QStringLiteral("auto"));
+        QVERIFY(h.session->requestCompact(&error));
+        QVERIFY(QTest::qWaitFor([&] { return h.turns.size() == 3; }, 10000));
+        QCOMPARE(h.turns.last().status, QStringLiteral("error"));
+        QVERIFY(h.session->requestCompact(&error));
+        h.session->interrupt();
+        QVERIFY(QTest::qWaitFor([&] { return h.turns.size() == 4; }, 10000));
+        QCOMPARE(h.turns.last().status, QStringLiteral("interrupted"));
+        QVERIFY(h.session->sendPrompt(QStringLiteral("continue")));
+        QVERIFY(QTest::qWaitFor([&] { return h.turns.size() == 5; }, 10000));
+        QCOMPARE(h.turns.last().status, QStringLiteral("success"));
+        QVERIFY(h.mismatches().isEmpty());
+    }
+
     void twoTurnsApprovalModelAndMode()
     {
         Harness h(synthetic("synthetic-interactive.jsonl"));

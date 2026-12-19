@@ -75,6 +75,8 @@ QStringList ClaudeHeadlessRun::claudeArguments(const ClaudeRunOptions &o)
         args << QStringLiteral("--model") << o.model;
     if (o.effort)
         args << QStringLiteral("--effort") << reasoningEffortName(*o.effort);
+    if (!o.resumeSessionId.isEmpty())
+        args << QStringLiteral("--resume") << o.resumeSessionId << QStringLiteral("--fork-session");
     return args;
 }
 

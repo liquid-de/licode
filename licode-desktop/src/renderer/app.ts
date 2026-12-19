@@ -9,6 +9,10 @@
 import type {
   Approval,
   ApprovalOption,
+  ImportedSession,
+  ImportedTranscript,
+  ModelInfo,
+  RuntimeName,
   BridgeResult,
   DiffFile,
   DiffView,
@@ -58,6 +62,14 @@ interface SessionUI {
 }
 
 const sessions = new Map<string, SessionUI>();
+// The runtime and model a new chat or project starts with (picked on the
+// welcome screen's model button), and the models Codex offers.
+let preferred: { runtime: RuntimeName; model: string } = { runtime: 'claude', model: '' };
+let codexModels: ModelInfo[] = [];
+let codexUsable = false;
+// The user's own Claude Code and Codex history (import/list).
+let imported: ImportedSession[] = [];
+let importedTotal = 0;
 let current: string | null = null;
 let developerMode = false;
 let serverDown = false;
@@ -106,6 +118,14 @@ function stateLabel(s: SessionSnapshot, ui: SessionUI): string {
     case 'ended':
       return 'Stopped';
   }
+}
+
+function runtimeTitle(name: string): string {
+  return name === 'codex' ? 'Codex' : 'Claude Code';
+}
+
+function rt(ui: SessionUI): string {
+  return runtimeTitle(ui.snap.runtime.name);
 }
 
 function errorText(e: RpcError): string {
@@ -230,10 +250,11 @@ function sourceList(sources: ProjectSource[]): HTMLElement {
   );
 }
 
-// The trust prompt: what Claude Code would load from this folder.
-function trustPrompt(directory: string, sources: ProjectSource[], trust: TrustInfo): Promise<'open_restricted' | null> {
+// The trust prompt: what the runtime would load from this folder.
+function trustPrompt(directory: string, sources: ProjectSource[], trust: TrustInfo, runtime: RuntimeName = preferred.runtime): Promise<'open_restricted' | null> {
+  const name = runtimeTitle(runtime);
   return showDialog<'open_restricted' | null>(
-    'This folder has configuration Claude Code would load',
+    `This folder has configuration ${name} would load`,
     (_body, close) => {
       const openBtn = h('button', { class: 'primary', onclick: () => close('open_restricted') }, 'Open restricted');
       queueMicrotask(() => openBtn.focus());
@@ -243,7 +264,7 @@ function trustPrompt(directory: string, sources: ProjectSource[], trust: TrustIn
         h(
           'p',
           null,
-          'Open restricted keeps all of it inactive: Claude Code starts without the project’s instructions, settings, hooks, MCP servers or helpers.',
+          `Open restricted keeps all of it inactive: ${name} starts without the project’s instructions, settings, hooks, MCP servers or helpers.`,
         ),
         trust.trust_project_available ? null : h('p', { class: 'muted' }, trust.trust_project_unavailable_reason),
         buttonRow(
@@ -266,11 +287,24 @@ function trustPrompt(directory: string, sources: ProjectSource[], trust: TrustIn
 
 // ------------------------------------------------------------------ sessions
 
-async function openProject(directory?: string | null, prompt?: string): Promise<void> {
+// `extra`: runtime, model or resume for this start; otherwise the runtime
+// and model picked on the welcome screen.
+function startChoice(extra: Record<string, unknown> = {}): Record<string, unknown> {
+  const out: Record<string, unknown> = { ...extra };
+  if (!out.runtime && !out.resume) {
+    out.runtime = preferred.runtime;
+    if (preferred.model && !out.model) out.model = preferred.model;
+  }
+  return out;
+}
+
+async function openProject(directory?: string | null, prompt?: string, extra: Record<string, unknown> = {}): Promise<void> {
   if (serverDown) return;
   const dir = directory ?? (await bridge.chooseDirectory());
   if (!dir) return;
-  const inspect = await call('project/inspect', { directory: dir });
+  const choice = startChoice(extra);
+  const runtime = (choice.runtime ?? String(choice.resume ?? '').split(':')[0] ?? 'claude') as RuntimeName;
+  const inspect = await call('project/inspect', { directory: dir, runtime });
   if (!inspect.ok) {
     await showLaunchError(inspect.error);
     return;
@@ -280,18 +314,18 @@ async function openProject(directory?: string | null, prompt?: string): Promise<
     await showLaunchError({ code: -32001, message: info.message, data: info });
     return;
   }
-  const params: Record<string, unknown> = { directory: dir };
+  const params: Record<string, unknown> = { directory: dir, ...choice };
   if (info.trust.required) {
-    const decision = await trustPrompt(info.project.launch_dir, info.sources, info.trust);
+    const decision = await trustPrompt(info.project.launch_dir, info.sources, info.trust, runtime);
     if (!decision) return;
     params.trust = decision;
   }
   await startSession(params, prompt);
 }
 
-async function newChat(prompt?: string): Promise<void> {
+async function newChat(prompt?: string, extra: Record<string, unknown> = {}): Promise<void> {
   if (serverDown) return;
-  await startSession({ scratch: true }, prompt);
+  await startSession({ scratch: true, ...startChoice(extra) }, prompt);
 }
 
 async function startSession(params: Record<string, unknown>, prompt?: string): Promise<void> {
@@ -301,7 +335,7 @@ async function startSession(params: Record<string, unknown>, prompt?: string): P
   if (!r.ok) {
     if (r.error.data?.kind === 'trust_required' && r.error.data.sources && r.error.data.trust) {
       // The folder changed since it was inspected: ask again.
-      const decision = await trustPrompt(String(params.directory), r.error.data.sources, r.error.data.trust);
+      const decision = await trustPrompt(String(params.directory), r.error.data.sources, r.error.data.trust, (params.runtime as RuntimeName) ?? 'claude');
       if (decision) await startSession({ ...params, trust: decision }, prompt);
       return;
     }
@@ -327,6 +361,7 @@ async function startSession(params: Record<string, unknown>, prompt?: string): P
     });
     const ui = sessions.get(snap.session_id)!;
     for (const note of snap.capture_notes) notice(ui, 'info', `Diff baseline: ${note}`);
+    if (snap.resumed_from) notice(ui, 'info', `Continuing ${snap.resumed_from} from your ${runtimeTitle(snap.runtime.name)} history. Licode works on a copy; the original session is not changed.`);
     void refreshChanges(ui);
   }
   const ui = sessions.get(snap.session_id)!;
@@ -338,7 +373,7 @@ async function startSession(params: Record<string, unknown>, prompt?: string): P
   sendPending(ui);
 }
 
-// Sends the prompt typed on the welcome screen once Claude Code is ready.
+// Sends the prompt typed on the welcome screen once the runtime is ready.
 function sendPending(ui: SessionUI): void {
   if (!ui.pending || ui.snap.state !== 'idle') return;
   const text = ui.pending;
@@ -376,7 +411,7 @@ async function closeSession(id: string): Promise<void> {
     const ok = await showDialog<boolean>(
       'Close this session?',
       (_b, close) => [
-        h('p', null, 'A turn is running. Closing stops Claude Code and discards this conversation.'),
+        h('p', null, `A turn is running. Closing stops ${rt(ui)} and discards this conversation.`),
         buttonRow(h('button', { onclick: () => close(false) }, 'Cancel'), h('button', { class: 'danger', onclick: () => close(true) }, 'Close session')),
       ],
       false,
@@ -471,6 +506,107 @@ function renderSidebar(): void {
     }
     list.appendChild(h('div', { class: 'session-group', role: 'listitem' }, header, items));
   }
+  renderImported(list);
+}
+
+// The user's own Claude Code and Codex sessions, read only: open one to see
+// its (redacted) transcript and continue it in the matching runtime.
+function renderImported(list: HTMLElement): void {
+  if (!imported.length) return;
+  const key = '\u0001imported';
+  const collapsed = !collapsedGroups.has(key + ':open');
+  const header = h(
+    'div',
+    { class: 'group-header' },
+    h(
+      'button',
+      {
+        class: 'group-toggle',
+        'aria-expanded': String(!collapsed),
+        title: 'Sessions from your Claude Code and Codex history (read only)',
+        onclick: () => {
+          if (collapsed) collapsedGroups.add(key + ':open');
+          else collapsedGroups.delete(key + ':open');
+          renderSidebar();
+        },
+      },
+      h('span', { class: 'group-name' }, `History (${importedTotal})`),
+      icon('chevron'),
+    ),
+    h('button', { class: 'tool-button small-icon', title: 'Reload your history', 'aria-label': 'Reload your history', onclick: () => void refreshImported() }, icon('search')),
+  );
+  const items = h('div', { class: 'group-items', role: 'group', hidden: collapsed });
+  for (const se of imported) {
+    const when = (se.updated_at || se.started_at).slice(0, 10);
+    items.appendChild(
+      h(
+        'div',
+        { class: 'session-item', role: 'listitem' },
+        h(
+          'button',
+          {
+            class: 'session-open',
+            title: `${runtimeTitle(se.runtime)} · ${when} · ${se.project || 'unknown folder'}`,
+            onclick: () => void openImported(se),
+          },
+          h('span', { class: 'session-icon' }, se.runtime === 'codex' ? modelIcon('codex', 'model-icon tiny') : runtimeIcon('claude-code', 'model-icon tiny')),
+          h('span', { class: 'session-name' }, visibleText(se.title || '(untitled)')),
+        ),
+      ),
+    );
+  }
+  list.appendChild(h('div', { class: 'session-group imported', role: 'listitem' }, header, items));
+}
+
+async function refreshImported(): Promise<void> {
+  const r = await call<{ sessions: ImportedSession[]; total: number }>('import/list', { what: 'sessions', limit: 100 });
+  if (!r.ok) return;
+  imported = r.result.sessions;
+  importedTotal = r.result.total;
+  renderSidebar();
+}
+
+async function openImported(se: ImportedSession): Promise<void> {
+  const r = await call<ImportedTranscript>('import/read', { ref: se.ref });
+  if (!r.ok) {
+    await showLaunchError(r.error);
+    return;
+  }
+  const t = r.result;
+  const choice = await showDialog<'resume' | null>(
+    t.session.title || `${runtimeTitle(se.runtime)} session`,
+    (_body, close) => {
+      const entries = h('div', { class: 'imported-transcript' });
+      for (const e of t.entries) {
+        if (e.role === 'tool')
+          entries.appendChild(h('div', { class: 'tool' }, h('strong', null, visibleText(e.tool ?? 'tool')), ' ', h('span', { class: 'muted' }, visibleText(e.text.slice(0, 300)))));
+        else
+          entries.appendChild(
+            h('div', { class: `msg ${e.role}` }, h('div', { class: 'msg-head' }, e.role === 'user' ? 'You' : runtimeTitle(se.runtime)), h('div', { class: 'msg-body' }, visibleText(e.text))),
+          );
+      }
+      const where = se.project_exists ? `${se.project} (confirm it in the folder dialog)` : se.project ? `a private chat (${se.project} no longer exists)` : 'a private chat';
+      const resume = h('button', { class: 'primary', onclick: () => close('resume') }, `Continue in ${runtimeTitle(se.runtime)}`);
+      return [
+        h('p', { class: 'muted' }, visibleText(`${runtimeTitle(se.runtime)} ${se.runtime_version} · ${se.model || 'model unknown'} · ${(se.updated_at || se.started_at).slice(0, 16).replace('T', ' ')}`)),
+        entries,
+        t.truncated ? h('p', { class: 'muted' }, 'Only the start of this transcript is shown.') : null,
+        h('p', { class: 'muted small' }, visibleText(`Continues in ${where}, restricted, on a copy: the original session is not changed.`)),
+        buttonRow(h('button', { onclick: () => close(null) }, 'Close'), resume),
+      ];
+    },
+    null,
+    true,
+  );
+  if (choice !== 'resume') return;
+  if (!se.project_exists) {
+    await newChat(undefined, { resume: se.ref });
+    return;
+  }
+  // The folder comes from the runtime's own files: the person confirms it
+  // in the folder dialog, like any project.
+  const dir = await bridge.chooseDirectory(se.project);
+  if (dir) await openProject(dir, undefined, { resume: se.ref });
 }
 
 // ------------------------------------------------------------------ main view
@@ -501,7 +637,7 @@ function renderMain(): void {
       'p',
       { class: 'lead' },
       visibleText(s.scratch ? 'A private chat in an empty folder' : folderName(s.project.launch_dir)),
-      ` · Claude Code ${s.runtime.version} · restricted launch`,
+      ` · ${rt(ui)} ${s.runtime.version}${s.runtime.version_status === "unverified" ? " (not verified)" : ""} · restricted launch`,
     ),
   );
   view.append(hero, ui.transcript, h('div', { id: 'approval-area' }), h('div', { id: 'composer', class: 'composer' }));
@@ -527,7 +663,16 @@ function renderTitlebar(ui: SessionUI | undefined): void {
   clear(title);
   clear(menuBox);
   if (!ui) {
-    title.appendChild(h('button', { class: 'model-button', disabled: true, title: 'Open a project or start a chat to choose a model' }, runtimeIcon('claude-code'), h('span', { class: 'model-name' }, 'Claude Code')));
+    const label = preferred.runtime === 'codex' ? codexModels.find((m) => m.value === preferred.model)?.display_name || preferred.model || 'Codex' : 'Claude Code';
+    const button = h(
+      'button',
+      { class: 'model-button', 'aria-haspopup': 'menu', title: 'The runtime and model new chats and projects start with' },
+      preferred.runtime === 'codex' ? modelIcon(`codex ${label}`) : runtimeIcon('claude-code'),
+      h('span', { class: 'model-name' }, visibleText(label)),
+      icon('chevron'),
+    );
+    button.addEventListener('click', () => showMenu(button, startMenu()));
+    title.appendChild(button);
     return;
   }
   const s = ui.snap;
@@ -546,6 +691,8 @@ function renderTitlebar(ui: SessionUI | undefined): void {
   );
   picker.addEventListener('click', () => showMenu(picker, modelMenu(ui)));
   title.appendChild(picker);
+  if (s.runtime.version_status === 'unverified')
+    title.appendChild(h('span', { class: 'badge warn', title: `${rt(ui)} ${s.runtime.version} is not verified with this Licode` }, 'not verified'));
   const button = h('button', { class: 'tool-button', title: 'Session actions', 'aria-label': 'Session actions', 'aria-haspopup': 'menu' }, icon('more'));
   button.addEventListener('click', () => showMenu(button, sessionActions(ui), 'end'));
   menuBox.appendChild(button);
@@ -572,7 +719,24 @@ function modelMenu(ui: SessionUI): MenuItem[] {
       });
     }
   } else {
-    items.push({ label: s.model || 'Default model', checked: true, disabled: true, detail: 'Claude Code did not report which models it offers, so the model cannot change in this session.' });
+    items.push({ label: s.model || 'Default model', checked: true, disabled: true, detail: `${rt(ui)} did not report which models it offers, so the model cannot change in this session.` });
+  }
+  // The other runtime's models start a new chat in the same place: one
+  // runtime per session.
+  const place = s.scratch ? null : s.project.launch_dir;
+  const startElsewhere = (extra: Record<string, unknown>) => (place ? openProject(place, undefined, extra) : newChat(undefined, extra));
+  if (s.runtime.name === 'claude' && codexUsable && codexModels.length) {
+    items.push({ separator: true, label: '' }, { heading: true, label: 'Codex (new chat)' });
+    for (const m of codexModels)
+      items.push({
+        label: m.display_name || m.value,
+        image: modelIcon(`codex ${m.value} ${m.display_name}`),
+        detail: m.description,
+        run: () => void startElsewhere({ runtime: 'codex', model: m.value }),
+      });
+  } else if (s.runtime.name === 'codex') {
+    items.push({ separator: true, label: '' }, { heading: true, label: 'Claude Code (new chat)' });
+    items.push({ label: 'Claude Code', image: runtimeIcon('claude-code'), run: () => void startElsewhere({ runtime: 'claude' }) });
   }
   items.push({ separator: true, label: '' }, { heading: true, label: 'Reasoning effort' });
   const efforts = ['', ...s.supported_efforts];
@@ -586,6 +750,32 @@ function modelMenu(ui: SessionUI): MenuItem[] {
         if (!r.ok) notice(ui, 'error', `Reasoning effort: ${errorText(r.error)}`);
       },
     });
+  }
+  return items;
+}
+
+// The welcome screen's picker: which runtime and model new chats use.
+function startMenu(): MenuItem[] {
+  const pick = (runtime: RuntimeName, model: string) => {
+    preferred = { runtime, model };
+    renderMain();
+  };
+  const items: MenuItem[] = [
+    { heading: true, label: 'Claude Code' },
+    { label: 'Claude Code', image: runtimeIcon('claude-code'), checked: preferred.runtime === 'claude', run: () => pick('claude', '') },
+  ];
+  items.push({ separator: true, label: '' }, { heading: true, label: 'Codex' });
+  if (!codexUsable || !codexModels.length) {
+    items.push({ label: 'Codex', disabled: true, detail: 'Codex is not installed, not verified with this Licode or not signed in (see Settings).' });
+  } else {
+    for (const m of codexModels)
+      items.push({
+        label: m.display_name || m.value,
+        image: modelIcon(`codex ${m.value} ${m.display_name}`),
+        detail: m.description,
+        checked: preferred.runtime === 'codex' && (preferred.model === m.value || (!preferred.model && !!m.is_default)),
+        run: () => pick('codex', m.value),
+      });
   }
   return items;
 }
@@ -614,6 +804,7 @@ function sessionActions(ui: SessionUI): MenuItem[] {
   if (developerMode) items.push({ label: 'Events…', icon: 'events', run: () => openDebug(ui) });
   items.push(
     { separator: true, label: '' },
+    { label: 'Compact context', icon: 'refresh', disabled: s.state !== 'idle', run: () => void compactContext(ui) },
     { label: 'New conversation', icon: 'refresh', disabled: s.state === 'busy' || s.state === 'interrupting', run: () => void clearConversation(ui) },
     { label: 'Close session', icon: 'close', danger: true, run: () => void closeSession(s.session_id) },
   );
@@ -763,7 +954,7 @@ function renderDetails(ui: SessionUI | undefined): void {
     h('h3', { class: 'details-heading' }, 'Session'),
     group(
       detailRow('folder', visibleText(s.scratch ? 'Private chat folder' : folderName(s.project.launch_dir)), visibleText(s.scratch ? 'Removed when the chat closes' : s.project.launch_dir)),
-      detailRow('runtime', `Claude Code ${s.runtime.version}`, `${modelLabel(s)}${s.effort ? ` · ${s.effort} effort` : ''}`),
+      detailRow('runtime', `${rt(ui)} ${s.runtime.version}${s.runtime.version_status === "unverified" ? " (not verified)" : ""}`, `${modelLabel(s)}${s.effort ? ` · ${s.effort} effort` : ''}`),
       detailRow('shield', 'Restricted launch', restricted),
       detailRow('state', h('span', null, h('span', { class: `dot inline state-${ui.approvals.length ? 'waiting' : s.state}` }), stateLabel(s, ui)), plural(s.turn_count, 'turn')),
     ),
@@ -790,6 +981,7 @@ function renderDetails(ui: SessionUI | undefined): void {
     h(
       'div',
       { class: 'details-actions' },
+      h('button', { disabled: s.state !== 'idle', onclick: () => void compactContext(ui) }, 'Compact context'),
       h('button', { disabled: s.state === 'busy' || s.state === 'interrupting', title: 'The Session diff keeps its start', onclick: () => void clearConversation(ui) }, 'New conversation'),
       h('button', { class: 'danger-outline', onclick: () => void closeSession(s.session_id) }, 'Close session'),
     ),
@@ -802,6 +994,11 @@ async function refreshChanges(ui: SessionUI): Promise<void> {
   if (!r.ok || !r.result.available) return;
   ui.changes = { added: r.result.added ?? 0, removed: r.result.removed ?? 0, files: r.result.files.length };
   if (ui.snap.session_id === current) renderDetails(ui);
+}
+
+async function compactContext(ui: SessionUI): Promise<void> {
+  const r = await call('session/compact', { session_id: ui.snap.session_id });
+  if (!r.ok) notice(ui, 'error', errorText(r.error));
 }
 
 async function clearConversation(ui: SessionUI): Promise<void> {
@@ -838,10 +1035,10 @@ function renderComposer(ui: SessionUI): void {
   const busy = s.state === 'busy' || s.state === 'interrupting';
   const input = h('textarea', {
     id: 'composer-input',
-    'aria-label': 'Message to Claude Code',
+    'aria-label': `Message to ${rt(ui)}`,
     disabled: s.state === 'ended',
   }) as HTMLTextAreaElement;
-  input.placeholder = s.state === 'ended' ? 'Claude Code has stopped. Start a new conversation to continue.' : 'How can I help you today?';
+  input.placeholder = s.state === 'ended' ? `${rt(ui)} has stopped. Start a new conversation to continue.` : 'How can I help you today?';
   input.value = draft;
   const send = async () => {
     const text = input.value;
@@ -877,7 +1074,7 @@ function renderComposer(ui: SessionUI): void {
       'div',
       { class: 'composer-status', 'aria-live': 'polite' },
       h('span', { class: `dot inline state-${ui.approvals.length ? 'waiting' : s.state}` }),
-      ui.pending ? 'Starting Claude Code…' : stateLabel(s, ui),
+      ui.pending ? `Starting ${rt(ui)}…` : stateLabel(s, ui),
       h('span', { class: 'sep' }, '·'),
       visibleText(s.scratch ? 'Private chat' : folderName(s.project.launch_dir)),
       h('span', { class: 'sep' }, '·'),
@@ -897,7 +1094,7 @@ function renderWelcome(): void {
   const existing = document.getElementById('welcome-input') as HTMLTextAreaElement | null;
   const draft = existing?.value ?? '';
   clear(box);
-  const input = h('textarea', { id: 'welcome-input', 'aria-label': 'Message to Claude Code', disabled: serverDown }) as HTMLTextAreaElement;
+  const input = h('textarea', { id: 'welcome-input', 'aria-label': `Message to ${runtimeTitle(preferred.runtime)}`, disabled: serverDown }) as HTMLTextAreaElement;
   input.placeholder = 'How can I help you today?';
   input.value = draft;
   const send = () => {
@@ -942,7 +1139,8 @@ function notice(ui: SessionUI, level: 'info' | 'warn' | 'error', text: string, .
 function toolSummary(ui: SessionUI, tool: string, input: Record<string, unknown>): string {
   const s = (k: string) => (typeof input[k] === 'string' ? (input[k] as string) : '');
   const base = ui.snap.project.launch_dir;
-  if (tool === 'Bash') return s('command').split('\n')[0] ?? '';
+  if (tool === 'Bash' || tool === 'command') return s('command').split('\n')[0] ?? '';
+  if (Array.isArray(input.paths)) return (input.paths as unknown[]).map((p) => relativeTo(base, String(p))).join(', ');
   if (s('file_path')) return relativeTo(base, s('file_path'));
   if (s('notebook_path')) return relativeTo(base, s('notebook_path'));
   if (s('pattern')) return s('pattern') + (s('path') ? ` in ${relativeTo(base, s('path'))}` : '');
@@ -987,7 +1185,7 @@ function onEvent(ui: SessionUI, e: SessionEvent): void {
   const t = ui.transcript;
   switch (e.type) {
     case 'session_started':
-      notice(ui, 'info', `Claude Code ${String(e.runtime_version ?? '')} started · model ${String(e.model ?? '')}`);
+      notice(ui, 'info', `${rt(ui)} ${String(e.runtime_version ?? '')} started · model ${String(e.model ?? '')}`);
       break;
     case 'turn_started': {
       finishStream(ui);
@@ -1091,14 +1289,14 @@ function onEvent(ui: SessionUI, e: SessionEvent): void {
     }
     case 'approval_denied': {
       const card = ui.tools.get(String(e.tool_use_id ?? ''));
-      const by = e.decided_by === 'claude' ? 'Claude Code' : e.decided_by === 'licode' ? 'Licode' : 'you';
+      const by = e.decided_by === 'claude' ? 'Claude Code' : e.decided_by === 'codex' ? 'Codex' : e.decided_by === 'licode' ? 'Licode' : 'you';
       const reason = e.reason ? `: ${String(e.reason)}` : '';
       const line = h('div', { class: 'decision denied' }, visibleText(`✗ Denied by ${by}${reason}`));
       stickToBottom(ui, () => (card ?? t).appendChild(line));
       break;
     }
     case 'approval_cancelled':
-      notice(ui, 'info', e.cancelled_by === 'cancelled_by_runtime' ? 'Claude Code withdrew an approval request.' : 'Approval request closed.');
+      notice(ui, 'info', e.cancelled_by === 'cancelled_by_runtime' || e.cancelled_by === 'codex' ? `${rt(ui)} withdrew an approval request.` : 'Approval request closed.');
       break;
     case 'mode_changed':
       notice(ui, 'info', `Permission mode: ${String(e.mode ?? '')}`);
@@ -1109,10 +1307,21 @@ function onEvent(ui: SessionUI, e: SessionEvent): void {
     case 'effort_changed':
       notice(ui, 'info', `Reasoning effort: ${String(e.effort ?? '')}`);
       break;
+    case 'compaction': {
+      finishStream(ui);
+      const tokens = typeof e.tokens_before === 'number' && typeof e.tokens_after === 'number'
+        ? ` · ${formatTokens(e.tokens_before)} → ${formatTokens(e.tokens_after)} tokens` : '';
+      const text = `Context compacted (${String(e.trigger)})${tokens}`;
+      if (ui.response && ui.response.isConnected)
+        stickToBottom(ui, () => responseBody(ui).appendChild(h('div', { class: 'notice info' }, text)));
+      else
+        notice(ui, 'info', text);
+      break;
+    }
     case 'usage': {
       const tokens = (e.tokens ?? {}) as Record<string, number>;
       const parts = [`${formatTokens(tokens.input_tokens ?? 0)} in`, `${formatTokens(tokens.output_tokens ?? 0)} out`];
-      if (typeof e.cost_usd === 'number') parts.push(`$${e.cost_usd.toFixed(4)} (estimated by Claude Code)`);
+      if (typeof e.cost_usd === 'number') parts.push(`$${e.cost_usd.toFixed(4)} (estimated by ${rt(ui)})`);
       stickToBottom(ui, () => {
         // The model Claude Code reported for the turn, now known.
         const name = ui.response?.querySelector('.msg-model');
@@ -1196,8 +1405,8 @@ function renderApproval(ui: SessionUI): void {
   );
   const card = h(
     'section',
-    { class: 'approval', role: 'alertdialog', 'aria-label': `Claude Code asks to use ${a.tool}`, tabindex: -1 },
-    h('div', { class: 'approval-title' }, icon('shield'), h('span', null, 'Claude Code asks to use ', h('strong', null, visibleText(a.tool))), a.description ? h('span', { class: 'muted' }, visibleText(a.description)) : null),
+    { class: 'approval', role: 'alertdialog', 'aria-label': `${rt(ui)} asks to use ${a.tool}`, tabindex: -1 },
+    h('div', { class: 'approval-title' }, icon('shield'), h('span', null, `${rt(ui)} asks to use `, h('strong', null, visibleText(a.tool))), a.description ? h('span', { class: 'muted' }, visibleText(a.description)) : null),
     h(
       'div',
       { class: 'approval-body' },
@@ -1559,13 +1768,22 @@ function renderRuntimeCheck(box: HTMLElement, r: RuntimeCheck): void {
   if (r.version_error) box.appendChild(h('div', { class: 'notice error' }, visibleText(`Version: ${r.version_error}`)));
   if (r.version)
     box.appendChild(
-      h('div', null, `Version ${r.version} `, r.tested ? h('span', { class: 'badge ok' }, 'verified') : h('span', { class: 'badge warn' }, `not verified (verified: ${r.tested_versions.join(', ')})`)),
+      h('div', null, `Version ${r.version} `, r.tested ? h('span', { class: 'badge ok' }, 'verified') : h('span', { class: 'badge warn' }, `${r.version_status === 'refused' ? 'refused' : 'not verified'} (verified: ${r.tested_versions.join(', ')})`)),
     );
   if (r.auth) {
     const a = r.auth;
     const text = a.logged_in === null ? `Sign-in status unknown${a.error ? ` (${a.error})` : ''}` : a.logged_in ? ['Signed in', a.auth_method, a.api_provider].filter(Boolean).join(' · ') : 'Not signed in: run "claude auth login" in a terminal';
     box.appendChild(h('div', null, visibleText(text)));
   }
+}
+
+// Codex: whether it can start, and the models it offers, for the pickers.
+async function refreshCodex(): Promise<void> {
+  const r = await call<RuntimeCheck>('runtime/check', { runtime: 'codex' });
+  if (!r.ok) return;
+  codexUsable = !!(r.result.found && (r.result.version_status === 'verified' || r.result.version_status === 'unverified') && r.result.auth?.logged_in);
+  codexModels = r.result.models ?? [];
+  if (!current) renderTitlebar(undefined);
 }
 
 async function refreshWelcome(): Promise<void> {
@@ -1581,7 +1799,7 @@ async function refreshWelcome(): Promise<void> {
   if (!c.found) el.textContent = 'Claude Code was not found. Install it, or set its path in Provider settings.';
   else if (!c.version) el.textContent = `Claude Code at ${c.path}: ${c.version_error ?? 'version unknown'}`;
   else
-    el.textContent = `Claude Code ${c.version}${c.tested ? '' : ' (not verified with this Licode; sessions are refused)'}${c.auth?.logged_in === false ? ' · not signed in' : c.auth?.logged_in ? ' · signed in' : ''}`;
+    el.textContent = `Claude Code ${c.version}${c.tested ? '' : c.version_status === 'refused' ? ' (not verified; sessions are refused)' : ' (not verified with this Licode)'}${c.auth?.logged_in === false ? ' · not signed in' : c.auth?.logged_in ? ' · signed in' : ''}`;
 }
 
 // ------------------------------------------------------------------ notifications
@@ -1659,7 +1877,7 @@ function onNotification(n: Notification): void {
       notice(
         ui,
         p.exit_code === 0 ? 'info' : 'error',
-        `Claude Code stopped${p.during_startup ? ' during start-up' : ''} (exit ${p.exit_code})${p.message ? `: ${p.message}` : ''}`,
+        `${rt(ui)} stopped${p.during_startup ? ' during start-up' : ''} (exit ${p.exit_code})${p.message ? `: ${p.message}` : ''}`,
         tail.length ? h('pre', { class: 'stderr' }, visibleText(tail.join('\n'))) : null,
         h('div', null, restart),
       );
@@ -1679,7 +1897,7 @@ function onNotification(n: Notification): void {
       notice(ui, 'info', 'New conversation. The Session diff still compares with the start of this session.');
       break;
     case 'session/controlFailed':
-      notice(ui, 'error', `Claude Code refused: ${String(p.message ?? '')}`);
+      notice(ui, 'error', `${rt(ui)} refused: ${String(p.message ?? '')}`);
       break;
     case 'session/usage':
       ui.usage = p.report as UsageReport;
@@ -1884,6 +2102,8 @@ function init(): void {
   renderSidebar();
   renderMain();
   void refreshWelcome();
+  void refreshCodex();
+  void refreshImported();
   void openPending();
 }
 

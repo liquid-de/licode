@@ -17,7 +17,9 @@ home=$scratch/home
 project=$scratch/project
 mkdir -p "$home/.config/licode" "$project/.git" "$scratch/runtime"
 chmod 700 "$home/.config/licode" "$scratch/runtime"
-printf '{"claude":{"path":"%s"}}\n' "$fake" >"$home/.config/licode/providers.json"
+# The fake codex sits next to the fake claude; without it the app's Codex
+# check would probe a real codex in /usr/bin.
+printf '{"claude":{"path":"%s"},"codex":{"path":"%s"}}\n' "$fake" "$(dirname "$fake")/fake-codex" >"$home/.config/licode/providers.json"
 chmod 600 "$home/.config/licode/providers.json"
 # The fake claude reads its settings next to HOME (Licode passes it a clean
 # environment).

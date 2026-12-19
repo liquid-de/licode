@@ -331,6 +331,17 @@ async function main(): Promise<void> {
   await js(`document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }))`);
   check('model-picker-menu', picker.open && picker.heading === 'Model' && picker.items >= 2 && picker.checked >= 1 &&
     picker.icon === 'data:image/svg+xml' && picker.svgs === 0, picker);
+  // Compact through the actual session menu; the boundary reaches the transcript.
+  const compactClicked = await js<boolean>(`(() => {
+    document.querySelector('#titlebar .caption-menu button[aria-label="Session actions"]').click();
+    const action = [...document.querySelectorAll('#menu button')].find((b) => b.textContent.includes('Compact context'));
+    if (!action || action.disabled) return false;
+    action.click();
+    return true;
+  })()`);
+  const compactVisible = await waitFor(async () =>
+    js<boolean>(`document.querySelector('.transcript')?.textContent.includes('Context compacted (manual)') ?? false`), 10000);
+  check('compact-context', compactClicked && compactVisible);
   // Copy goes through the bridge, with a size limit.
   const tooLong = await js<boolean>(`window.licode.copyText('x'.repeat(1024 * 1024 + 1))`);
   const copied = await js<boolean>(`window.licode.copyText('licode-e18-copy')`);

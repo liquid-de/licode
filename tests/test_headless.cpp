@@ -265,7 +265,7 @@ private Q_SLOTS:
         env.insert(QStringLiteral("ANTHROPIC_API_KEY"), QStringLiteral("sk-ant-api03-SYNTHETICENVKEY0000"));
         const Run r = runLicode({QStringLiteral("doctor"), QStringLiteral("--json")}, env, sb.project);
         QCOMPARE(r.exitCode, 0);
-        QVERIFY(r.out.contains("not passed to Claude Code: ANTHROPIC_API_KEY"));
+        QVERIFY(r.out.contains("not passed to the runtimes: ANTHROPIC_API_KEY"));
         QVERIFY(!r.out.contains("SYNTHETICENVKEY"));
         for (const QJsonObject &l : sb.fakeLog())
             QVERIFY(!l.value(QStringLiteral("env")).toObject().contains(QStringLiteral("ANTHROPIC_API_KEY")));
@@ -515,6 +515,34 @@ private Q_SLOTS:
         QCOMPARE(r.json().value(QStringLiteral("error")).toObject().value(QStringLiteral("kind")).toString(),
                  QStringLiteral("unverified_version"));
         QVERIFY(runArgv(sb).isEmpty());
+    }
+
+    void unreadableVersionRefused()
+    {
+        Sandbox sb;
+        sb.setClaudePath(fakeClaude());
+        QProcessEnvironment env = withFixture(sb, recorded("e05-manual-deny.jsonl"));
+        env.insert(QStringLiteral("FAKE_CLAUDE_VERSION"), QStringLiteral("unexpected output"));
+        const Run r = runLicode(json("x"), env, sb.project);
+        QCOMPARE(r.exitCode, 5);
+        QCOMPARE(r.json().value(QStringLiteral("runtime")).toObject().value(QStringLiteral("version_status")).toString(),
+                 QStringLiteral("refused"));
+        QCOMPARE(r.json().value(QStringLiteral("error")).toObject().value(QStringLiteral("kind")).toString(),
+                 QStringLiteral("unverified_version"));
+        QVERIFY(runArgv(sb).isEmpty());
+    }
+
+    void unverifiedPatchRuns()
+    {
+        Sandbox sb;
+        sb.setClaudePath(fakeClaude());
+        QProcessEnvironment env = withFixture(sb, recorded("e05-manual-deny.jsonl"));
+        env.insert(QStringLiteral("FAKE_CLAUDE_VERSION"), QStringLiteral("2.1.999 (Claude Code)"));
+        const Run r = runLicode(json("x"), env, sb.project);
+        QCOMPARE(r.exitCode, 0);
+        QCOMPARE(r.json().value(QStringLiteral("runtime")).toObject().value(QStringLiteral("version_status")).toString(),
+                 QStringLiteral("unverified"));
+        QVERIFY(r.err.contains("not verified with Licode"));
     }
 
     void backendMissing()

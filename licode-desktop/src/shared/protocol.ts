@@ -49,6 +49,7 @@ export interface ModelInfo {
   resolved_model: string;
   display_name: string;
   description: string;
+  is_default?: boolean;
   supports_effort: boolean;
   supported_efforts: string[];
 }
@@ -80,7 +81,9 @@ export interface SessionSnapshot {
   scratch: boolean;
   project: { launch_dir: string; git_root: string };
   sources: ProjectSource[];
-  runtime: { name: string; version: string };
+  runtime: { name: RuntimeName; version: string; version_status: VersionStatus; session_id?: string };
+  // "RUNTIME:ID" of an imported session this one continues.
+  resumed_from?: string | null;
   conversation: number;
   state: SessionState;
   mode: string;
@@ -105,6 +108,9 @@ export interface SessionEvent {
   seq: number;
   type: string;
   session_id: string;
+  trigger?: 'manual' | 'auto'; // compaction
+  tokens_before?: number;
+  tokens_after?: number;
   [key: string]: unknown;
 }
 
@@ -166,7 +172,36 @@ export interface RuntimeCheck {
   version?: string;
   version_error?: string;
   tested?: boolean;
-  auth?: { logged_in: boolean | null; auth_method: string; api_provider: string; error: string };
+  version_status?: VersionStatus;
+  auth?: { logged_in: boolean | null; auth_method: string; api_provider?: string; error: string };
+  // Codex only: the models it offers (model/list).
+  models?: ModelInfo[];
+  models_reported?: boolean;
+}
+
+export type RuntimeName = 'claude' | 'codex';
+export type VersionStatus = 'verified' | 'unverified' | 'refused';
+
+// A session from the user's own Claude Code or Codex history (import/list),
+// read only and redacted by the server.
+export interface ImportedSession {
+  runtime: RuntimeName;
+  id: string;
+  ref: string;
+  project: string;
+  project_exists: boolean;
+  title: string;
+  started_at: string;
+  updated_at: string;
+  messages: number;
+  runtime_version: string;
+  model: string;
+}
+
+export interface ImportedTranscript {
+  session: ImportedSession;
+  entries: { role: 'user' | 'assistant' | 'tool'; text: string; tool?: string; timestamp: string }[];
+  truncated: boolean;
 }
 
 export interface UsageReport {
@@ -206,7 +241,7 @@ export interface Notification {
 export interface LicodeBridge {
   request<T = any>(method: string, params?: Record<string, unknown>): Promise<BridgeResult<T>>;
   onNotification(callback: (n: Notification) => void): () => void;
-  chooseDirectory(): Promise<string | null>;
+  chooseDirectory(startAt?: string): Promise<string | null>;
   initialDirectory(): Promise<string | null>;
   openExternal(url: string): Promise<boolean>;
   reconnect(): Promise<BridgeResult<{ developer_mode: boolean }>>;

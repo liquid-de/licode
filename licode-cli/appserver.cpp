@@ -8,6 +8,10 @@
 #include "claude/claudeprobe.h"
 #include "claude/claudesession.h"
 #include "claude/claudeversion.h"
+#include "codex/codexprobe.h"
+#include "codex/codexsession.h"
+#include "codex/codexversion.h"
+#include "import/runtimestores.h"
 #include "config.h"
 #include "diff/diffjson.h"
 #include "diff/workspacesnapshot.h"
@@ -73,15 +77,15 @@ void onSignal(int sig)
     errno = saved;
 }
 
-QString sessionStateName(ClaudeSession::State s)
+QString sessionStateName(AgentSession::State s)
 {
     switch (s) {
-    case ClaudeSession::State::NotStarted:
-    case ClaudeSession::State::Starting: return QStringLiteral("starting");
-    case ClaudeSession::State::Idle: return QStringLiteral("idle");
-    case ClaudeSession::State::Busy: return QStringLiteral("busy");
-    case ClaudeSession::State::Interrupting: return QStringLiteral("interrupting");
-    case ClaudeSession::State::Ended: return QStringLiteral("ended");
+    case AgentSession::State::NotStarted:
+    case AgentSession::State::Starting: return QStringLiteral("starting");
+    case AgentSession::State::Idle: return QStringLiteral("idle");
+    case AgentSession::State::Busy: return QStringLiteral("busy");
+    case AgentSession::State::Interrupting: return QStringLiteral("interrupting");
+    case AgentSession::State::Ended: return QStringLiteral("ended");
     }
     return QStringLiteral("ended");
 }
@@ -91,7 +95,7 @@ QJsonValue optionalNumber(const std::optional<double> &v)
     return v ? QJsonValue(*v) : QJsonValue(QJsonValue::Null);
 }
 
-QJsonObject usageReportToJson(const ClaudeUsageReport &r)
+QJsonObject usageReportToJson(const UsageReport &r)
 {
     QJsonArray limits;
     for (const ClaudeUsageLimit &l : r.limits) {
@@ -273,14 +277,16 @@ QString profileProblem()
 class AppServer;
 
 // One desktop session: a project (or private scratch folder), its diff
-// baseline and the current conversation's Claude Code process.
+// baseline and the current conversation's runtime process (Claude Code or
+// Codex; one runtime per session).
 struct ServerSession {
     QString id;
     QString label;
-    ClaudeLaunch launch;
+    RuntimeLaunch launch;
     std::unique_ptr<QTemporaryDir> scratch; // a chat without a project folder
     WorkspaceSnapshot baseline;
-    std::unique_ptr<ClaudeSession> claude;
+    std::unique_ptr<AgentSession> agent;
+    QString resumeId; // an imported session the first conversation continues
     PermissionMode mode = PermissionMode::Manual;
     QString model;
     std::optional<ReasoningEffort> effort;
@@ -490,6 +496,8 @@ private:
             return sessionSetMode(p);
         if (m == QLatin1String("session/setEffort"))
             return sessionSetEffort(p);
+        if (m == QLatin1String("session/compact"))
+            return sessionCompact(p);
         if (m == QLatin1String("session/requestUsage"))
             return sessionRequestUsage(p);
         if (m == QLatin1String("turn/start"))
@@ -500,6 +508,10 @@ private:
             return approvalAnswer(p);
         if (m == QLatin1String("diff/get"))
             return diffGet(p);
+        if (m == QLatin1String("import/list"))
+            return importList(p);
+        if (m == QLatin1String("import/read"))
+            return importRead(p);
         throw RpcFailure{MethodNotFound, QStringLiteral("unknown method \"%1\"").arg(m)};
     }
 
@@ -527,9 +539,10 @@ private:
                            {QStringLiteral("server"), QJsonObject{{QStringLiteral("name"), QStringLiteral("licode")},
                                                                   {QStringLiteral("version"),
                                                                    QStringLiteral(LICODE_VERSION)}}},
-                           {QStringLiteral("runtimes"), QJsonArray{QStringLiteral("claude")}},
+                           {QStringLiteral("runtimes"), QJsonArray{QStringLiteral("claude"), QStringLiteral("codex")}},
                            {QStringLiteral("tested_versions"),
-                            QJsonObject{{QStringLiteral("claude"), QJsonArray::fromStringList(claudeTestedVersions())}}},
+                            QJsonObject{{QStringLiteral("claude"), QJsonArray::fromStringList(claudeTestedVersions())},
+                                        {QStringLiteral("codex"), QJsonArray::fromStringList(codexTestedVersions())}}},
                            {QStringLiteral("permission_modes"), modes},
                            {QStringLiteral("efforts"), QJsonArray::fromStringList(reasoningEffortNames())},
                            {QStringLiteral("developer_mode"), m_developerMode}};
@@ -565,6 +578,7 @@ private:
             {QStringLiteral("diff_max_total_bytes"),
              c.diffMaxTotalBytes > 0 ? c.diffMaxTotalBytes : DiffLimits{}.maxTotalBytes},
             {QStringLiteral("claude_path"), c.claudeOverrideSet ? c.claudePathOverride : QString()},
+            {QStringLiteral("codex_path"), c.codexOverrideSet ? c.codexPathOverride : QString()},
             {QStringLiteral("appearance"), c.desktopAppearance},
             {QStringLiteral("problems"), problems},
             {QStringLiteral("warnings"), QJsonArray::fromStringList(c.warnings)},
@@ -595,25 +609,37 @@ private:
             if (!saveClaudeProviderOverride(path, &err))
                 throw refusal(Refused, ExitFailure, QStringLiteral("config_error"), err);
         }
+        if (p.o.contains(QStringLiteral("codex_path"))) {
+            const QString path = p.string("codex_path", false);
+            if (!path.isEmpty() && !QDir::isAbsolutePath(path))
+                Params::bad(QStringLiteral("\"codex_path\" must be an absolute path"));
+            if (!saveProviderOverride(QStringLiteral("codex"), path, &err))
+                throw refusal(Refused, ExitFailure, QStringLiteral("config_error"), err);
+        }
         return configRead();
     }
 
     // Discovery, version and sign-in status, as `licode doctor` checks them;
-    // `claude_path` tries an override before it is saved.
+    // `claude_path` / `codex_path` tries an override before it is saved.
+    // For Codex the reply also lists the models Codex offers (model/list).
     QJsonValue runtimeCheck(const Params &p)
     {
         requireSafeProfile();
+        const Runtime runtime = runtimeParam(p, "runtime").value_or(Runtime::Claude);
+        const bool codex = runtime == Runtime::Codex;
         const UserConfig c = loadUserConfig();
-        bool overrideSet = c.claudeOverrideSet;
-        QString overridePath = c.claudePathOverride;
-        if (p.o.contains(QStringLiteral("claude_path"))) {
-            overridePath = p.string("claude_path", false);
+        bool overrideSet = codex ? c.codexOverrideSet : c.claudeOverrideSet;
+        QString overridePath = codex ? c.codexPathOverride : c.claudePathOverride;
+        const char *pathKey = codex ? "codex_path" : "claude_path";
+        if (p.o.contains(QLatin1StringView(pathKey))) {
+            overridePath = p.string(pathKey, false);
             overrideSet = !overridePath.isEmpty();
         }
-        QJsonObject out{{QStringLiteral("runtime"), QStringLiteral("claude")},
-                        {QStringLiteral("tested_versions"), QJsonArray::fromStringList(claudeTestedVersions())}};
+        QJsonObject out{{QStringLiteral("runtime"), runtimeName(runtime)},
+                        {QStringLiteral("tested_versions"),
+                         QJsonArray::fromStringList(codex ? codexTestedVersions() : claudeTestedVersions())}};
         const DiscoveryResult found = discoverExecutable(
-            DiscoveryOptions::defaults(QStringLiteral("claude"), {}, overrideSet, overridePath));
+            DiscoveryOptions::defaults(runtimeName(runtime), {}, overrideSet, overridePath));
         out.insert(QStringLiteral("found"), found.found());
         out.insert(QStringLiteral("path"), found.path);
         out.insert(QStringLiteral("source"), found.source);
@@ -621,13 +647,27 @@ private:
         if (!found.found())
             return out;
         const RuntimeEnvironment env = runtimeEnvironment(QProcessEnvironment::systemEnvironment(), {});
-        const ClaudeVersionProbe ver = probeClaudeVersion(found.path, 15000, env.environment);
-        if (!ver.version) {
-            out.insert(QStringLiteral("version_error"), ver.error);
+        const RuntimeVersionCheck version = checkRuntimeVersion(runtime, found.path, env.environment);
+        out.insert(QStringLiteral("version_status"), versionStatusName(version.status));
+        out.insert(QStringLiteral("tested"), version.status == VersionStatus::Verified);
+        if (version.text.isEmpty()) {
+            out.insert(QStringLiteral("version_error"), version.error);
             return out;
         }
-        out.insert(QStringLiteral("version"), ver.version->text());
-        out.insert(QStringLiteral("tested"), isClaudeVersionTested(*ver.version));
+        out.insert(QStringLiteral("version"), version.text);
+        if (!version.runnable())
+            return out;
+        if (codex) {
+            const CodexAccountProbe auth = probeCodexAccount(found.path, 20000, env.environment);
+            out.insert(QStringLiteral("auth"),
+                       QJsonObject{{QStringLiteral("logged_in"),
+                                    auth.loggedIn ? QJsonValue(*auth.loggedIn) : QJsonValue(QJsonValue::Null)},
+                                   {QStringLiteral("auth_method"), auth.accountType},
+                                   {QStringLiteral("error"), auth.error}});
+            out.insert(QStringLiteral("models"), modelsToJson(auth.models));
+            out.insert(QStringLiteral("models_reported"), auth.modelsReported);
+            return out;
+        }
         const ClaudeAuthProbe auth = probeClaudeAuth(found.path, 15000, env.environment);
         out.insert(QStringLiteral("auth"),
                    QJsonObject{{QStringLiteral("logged_in"),
@@ -638,14 +678,97 @@ private:
         return out;
     }
 
+    static std::optional<Runtime> runtimeParam(const Params &p, const char *key)
+    {
+        const QString name = p.string(key, false, 32);
+        if (name.isEmpty())
+            return std::nullopt;
+        const auto r = parseRuntime(name);
+        if (!r)
+            Params::bad(QStringLiteral("unknown runtime \"%1\" (expected claude or codex)").arg(name));
+        return r;
+    }
+
+    static QJsonArray modelsToJson(const QList<ModelInfo> &list)
+    {
+        QJsonArray models;
+        for (const ModelInfo &m : list) {
+            QJsonArray se;
+            for (ReasoningEffort e : m.supportedEfforts)
+                se.append(reasoningEffortName(e));
+            models.append(QJsonObject{{QStringLiteral("value"), m.value},
+                                      {QStringLiteral("resolved_model"), m.resolvedModel},
+                                      {QStringLiteral("display_name"), m.displayName},
+                                      {QStringLiteral("description"), m.description},
+                                      {QStringLiteral("is_default"), m.isDefault},
+                                      {QStringLiteral("supports_effort"), m.supportsEffort},
+                                      {QStringLiteral("supported_efforts"), se}});
+        }
+        return models;
+    }
+
+    // --------------------------------------------------------------- import
+
+    // The user's own Claude Code and Codex history and skills, read only
+    // and redacted (import/runtimestores.h).
+    QJsonValue importList(const Params &p)
+    {
+        requireSafeProfile();
+        const QString what = p.string("what", false, 32);
+        const std::optional<Runtime> runtime = runtimeParam(p, "runtime");
+        const RuntimeStores stores = RuntimeStores::fromEnvironment(
+            runtimeEnvironment(QProcessEnvironment::systemEnvironment(), {}).environment);
+        if (what == QLatin1String("skills")) {
+            QJsonArray a;
+            for (const ImportedSkill &sk : listImportedSkills(stores)) {
+                if (!runtime || sk.availableTo.contains(*runtime))
+                    a.append(sk.toJson());
+            }
+            return QJsonObject{{QStringLiteral("skills"), a}};
+        }
+        const QList<ImportedSession> sessions = listImportedSessions(stores, runtime);
+        if (what == QLatin1String("projects")) {
+            QJsonArray a;
+            for (const ImportedProject &pr : importedProjects(sessions))
+                a.append(pr.toJson());
+            return QJsonObject{{QStringLiteral("projects"), a}};
+        }
+        if (!what.isEmpty() && what != QLatin1String("sessions"))
+            Params::bad(QStringLiteral("\"what\" must be sessions, projects or skills"));
+        const qint64 limit = p.integer("limit", 1, 5000).value_or(200);
+        QJsonArray a;
+        for (const ImportedSession &se : sessions) {
+            if (a.size() >= limit)
+                break;
+            a.append(se.toJson());
+        }
+        return QJsonObject{{QStringLiteral("sessions"), a}, {QStringLiteral("total"), int(sessions.size())}};
+    }
+
+    QJsonValue importRead(const Params &p)
+    {
+        requireSafeProfile();
+        Runtime runtime;
+        QString id;
+        if (!parseSessionReference(p.string("ref", true, 200), &runtime, &id))
+            Params::bad(QStringLiteral("\"ref\" must be RUNTIME:ID"));
+        const RuntimeStores stores = RuntimeStores::fromEnvironment(
+            runtimeEnvironment(QProcessEnvironment::systemEnvironment(), {}).environment);
+        QString error;
+        const auto t = readImportedTranscript(stores, runtime, id, &error);
+        if (!t)
+            throw RpcFailure{InvalidParams, error};
+        return t->toJson();
+    }
+
     // ------------------------------------------------------------- projects
 
-    static QJsonObject projectJson(const ClaudeLaunch &l)
+    static QJsonObject projectJson(const RuntimeLaunch &l)
     {
         return {{QStringLiteral("launch_dir"), l.project.launchDir}, {QStringLiteral("git_root"), l.project.gitRoot}};
     }
 
-    static QJsonObject trustJson(const ClaudeLaunch &l)
+    static QJsonObject trustJson(const RuntimeLaunch &l)
     {
         return {{QStringLiteral("required"), !l.sources.isEmpty()},
                 {QStringLiteral("options"), QJsonArray{QStringLiteral("open_restricted")}},
@@ -659,7 +782,8 @@ private:
     {
         const QString dir = p.directory("directory");
         const PermissionMode mode = p.mode("mode", PermissionMode::Manual);
-        const ClaudeLaunch l = prepareClaudeLaunch(dir, mode, true);
+        const Runtime runtime = runtimeParam(p, "runtime").value_or(Runtime::Claude);
+        const RuntimeLaunch l = prepareLaunch(runtime, dir, mode, true);
         if (!l.ok())
             return QJsonObject{{QStringLiteral("ok"), false},
                                {QStringLiteral("exit_code"), int(l.code)},
@@ -669,8 +793,9 @@ private:
                            {QStringLiteral("project"), projectJson(l)},
                            {QStringLiteral("sources"), sourcesToJson(l.sources)},
                            {QStringLiteral("trust"), trustJson(l)},
-                           {QStringLiteral("runtime"), QJsonObject{{QStringLiteral("name"), QStringLiteral("claude")},
-                                                                   {QStringLiteral("version"), l.version}}}};
+                           {QStringLiteral("runtime"), QJsonObject{{QStringLiteral("name"), runtimeName(l.runtime)},
+                                                                   {QStringLiteral("version"), l.version},
+                                                                   {QStringLiteral("version_status"), versionStatusName(l.versionStatus)}}}};
     }
 
     // ------------------------------------------------------------- sessions
@@ -686,46 +811,40 @@ private:
 
     QJsonObject snapshot(const ServerSession &s) const
     {
-        const ClaudeSession *c = s.claude.get();
+        const AgentSession *c = s.agent.get();
         QJsonArray models;
         QJsonArray efforts;
         QJsonArray approvals;
         if (c) {
-            for (const ClaudeModelInfo &m : c->models()) {
-                QJsonArray se;
-                for (ReasoningEffort e : m.supportedEfforts)
-                    se.append(reasoningEffortName(e));
-                models.append(QJsonObject{{QStringLiteral("value"), m.value},
-                                          {QStringLiteral("resolved_model"), m.resolvedModel},
-                                          {QStringLiteral("display_name"), m.displayName},
-                                          {QStringLiteral("description"), m.description},
-                                          {QStringLiteral("supports_effort"), m.supportsEffort},
-                                          {QStringLiteral("supported_efforts"), se}});
-            }
+            models = modelsToJson(c->models());
             for (ReasoningEffort e : c->supportedEfforts())
                 efforts.append(reasoningEffortName(e));
-            for (const ClaudeApproval &a : c->openApprovals())
+            for (const Approval &a : c->openApprovals())
                 approvals.append(approvalToJson(a));
         }
         QJsonArray modes;
         for (const QString &name : permissionModeNames()) {
             const PermissionMode m = *parsePermissionMode(name);
-            const QString why = interactiveModeUnavailableReason(m, s.launch.config);
+            const QString why = interactiveModeUnavailableReason(s.launch.runtime, m, s.launch.config);
             modes.append(QJsonObject{{QStringLiteral("mode"), name},
                                      {QStringLiteral("title"), permissionModeTitle(m)},
                                      {QStringLiteral("available"), why.isEmpty()},
                                      {QStringLiteral("reason"), why}});
         }
-        const PermissionMode mode = c && c->state() != ClaudeSession::State::Ended ? c->mode() : s.mode;
-        const std::optional<ReasoningEffort> effort = c && c->state() != ClaudeSession::State::Ended ? c->effort() : s.effort;
+        const PermissionMode mode = c && c->state() != AgentSession::State::Ended ? c->mode() : s.mode;
+        const std::optional<ReasoningEffort> effort = c && c->state() != AgentSession::State::Ended ? c->effort() : s.effort;
         QJsonObject out{
             {QStringLiteral("session_id"), s.id},
             {QStringLiteral("label"), s.label},
             {QStringLiteral("scratch"), bool(s.scratch)},
             {QStringLiteral("project"), projectJson(s.launch)},
             {QStringLiteral("sources"), sourcesToJson(s.launch.sources)},
-            {QStringLiteral("runtime"), QJsonObject{{QStringLiteral("name"), QStringLiteral("claude")},
-                                                    {QStringLiteral("version"), s.launch.version}}},
+            {QStringLiteral("runtime"), QJsonObject{{QStringLiteral("name"), runtimeName(s.launch.runtime)},
+                                                    {QStringLiteral("version"), s.launch.version},
+                                                    {QStringLiteral("version_status"), versionStatusName(s.launch.versionStatus)},
+                                                    {QStringLiteral("session_id"), c ? c->runtimeSessionId() : QString()}}},
+            {QStringLiteral("resumed_from"), s.resumeId.isEmpty() ? QJsonValue(QJsonValue::Null)
+                                                                  : QJsonValue(runtimeName(s.launch.runtime) + QLatin1Char(':') + s.resumeId)},
             {QStringLiteral("conversation"), s.conversation},
             {QStringLiteral("state"), c ? sessionStateName(c->state()) : QStringLiteral("ended")},
             {QStringLiteral("mode"), permissionModeName(mode)},
@@ -756,7 +875,29 @@ private:
     {
         const bool scratch = p.boolean("scratch").value_or(false);
         const PermissionMode mode = p.mode("mode", PermissionMode::Manual);
-        const QString model = p.model("model", false);
+        QString model = p.model("model", false);
+        // "codex:gpt-…" picks the runtime as well as the model.
+        std::optional<Runtime> runtimeChoice = runtimeParam(p, "runtime");
+        const QualifiedModel qualified = splitQualifiedModel(model);
+        if (qualified.runtime) {
+            if (runtimeChoice && *runtimeChoice != *qualified.runtime)
+                Params::bad(QStringLiteral("\"model\" names a different runtime than \"runtime\""));
+            runtimeChoice = qualified.runtime;
+            model = qualified.model;
+        }
+        // "resume": "RUNTIME:ID" continues an imported session (a copy; the
+        // original is never written).
+        QString resumeId;
+        const QString resume = p.string("resume", false, 200);
+        if (!resume.isEmpty()) {
+            Runtime rr;
+            if (!parseSessionReference(resume, &rr, &resumeId))
+                Params::bad(QStringLiteral("\"resume\" must be RUNTIME:ID"));
+            if (runtimeChoice && *runtimeChoice != rr)
+                Params::bad(QStringLiteral("\"resume\" names a different runtime"));
+            runtimeChoice = rr;
+        }
+        const Runtime runtime = runtimeChoice.value_or(Runtime::Claude);
         bool effortGiven = false;
         const std::optional<ReasoningEffort> effort = effortParam(p, "effort", &effortGiven);
         const QString trust = p.string("trust", false, 64);
@@ -782,9 +923,16 @@ private:
         }
 
         // Exactly the checks `licode -p` and the terminal make (7, 1, 3, 5, 6).
-        s->launch = prepareClaudeLaunch(directory, mode, true);
+        s->launch = prepareLaunch(runtime, directory, mode, true);
         if (!s->launch.ok())
             throw refusal(LaunchRefused, s->launch.code, s->launch.kind, s->launch.message);
+        if (!resumeId.isEmpty()) {
+            QString error;
+            if (!findImportedSession(RuntimeStores::fromEnvironment(s->launch.environment.environment), runtime, resumeId,
+                                     &error))
+                throw RpcFailure{InvalidParams, error};
+            s->resumeId = resumeId;
+        }
         // Project configuration Claude Code would load: the person decides,
         // as at the terminal's prompt, before anything starts.
         if (!s->launch.sources.isEmpty()) {
@@ -792,8 +940,8 @@ private:
                                     {QStringLiteral("trust"), trustJson(s->launch)}};
             if (trust.isEmpty())
                 throw refusal(LaunchRefused, ExitTrustUnmet, QStringLiteral("trust_required"),
-                              QStringLiteral("This folder has configuration Claude Code would load; choose Open "
-                                             "restricted to keep it inactive."),
+                              QStringLiteral("This folder has configuration %1 would load; choose Open "
+                                             "restricted to keep it inactive.").arg(runtimeTitle(runtime)),
                               extra);
             if (trust == QLatin1String("trust_project"))
                 throw refusal(LaunchRefused, ExitTrustUnmet, QStringLiteral("trust_unavailable"),
@@ -824,49 +972,67 @@ private:
 
         ServerSession &ref = *s;
         m_sessions.emplace(s->id, std::move(s));
-        createClaude(ref);
+        createAgent(ref);
         // The client learns the session before any of its events.
         respond(id, QJsonObject{{QStringLiteral("session"), snapshot(ref)}});
-        ref.claude->start();
+        ref.agent->start();
         return std::nullopt;
     }
 
-    void createClaude(ServerSession &s)
+    void createAgent(ServerSession &s)
     {
-        ClaudeRunOptions o;
-        o.executable = s.launch.executable;
-        o.workingDirectory = s.launch.project.launchDir;
-        o.mode = s.mode;
-        o.model = s.model;
-        o.effort = s.effort;
-        o.environment = s.launch.environment.environment;
+        // The imported session is continued by the first conversation only;
+        // session/clear starts a new one.
+        const QString resume = s.conversation == 0 ? s.resumeId : QString();
         s.ended.reset();
         ++s.conversation;
-        s.claude = std::make_unique<ClaudeSession>(o);
-        ClaudeSession *c = s.claude.get();
+        if (s.launch.runtime == Runtime::Codex) {
+            CodexRunOptions o;
+            o.executable = s.launch.executable;
+            o.workingDirectory = s.launch.project.launchDir;
+            o.untrustedRoots = s.launch.codexUntrustedRoots;
+            o.extraSkillRoots = s.launch.codexExtraSkillRoots;
+            o.mode = s.mode;
+            o.model = s.model;
+            o.effort = s.effort;
+            o.forkThreadId = resume;
+            o.environment = s.launch.environment.environment;
+            s.agent = std::make_unique<CodexSession>(o);
+        } else {
+            ClaudeRunOptions o;
+            o.executable = s.launch.executable;
+            o.workingDirectory = s.launch.project.launchDir;
+            o.mode = s.mode;
+            o.model = s.model;
+            o.effort = s.effort;
+            o.resumeSessionId = resume;
+            o.environment = s.launch.environment.environment;
+            s.agent = std::make_unique<ClaudeSession>(o);
+        }
+        AgentSession *c = s.agent.get();
         const QString id = s.id;
         auto find = [this, id]() -> ServerSession * {
             auto it = m_sessions.find(id);
             return it == m_sessions.end() ? nullptr : it->second.get();
         };
-        connect(c, &ClaudeSession::eventRecorded, this, [this, id](const Event &e) {
+        connect(c, &AgentSession::eventRecorded, this, [this, id](const Event &e) {
             if (e.type == EventType::Raw && !m_developerMode)
                 return; // unknown runtime messages: Developer mode only
             QJsonObject ev = e.toJson();
             ev.insert(QStringLiteral("session_id"), id);
             notify(QStringLiteral("session/event"), ev);
         });
-        connect(c, &ClaudeSession::ready, this, [this, find] {
+        connect(c, &AgentSession::ready, this, [this, find] {
             if (ServerSession *s = find()) {
                 s->everReady = true;
                 publishState(*s);
             }
         });
-        connect(c, &ClaudeSession::turnStarted, this, [this, find] {
+        connect(c, &AgentSession::turnStarted, this, [this, find] {
             if (ServerSession *s = find())
                 publishState(*s);
         });
-        connect(c, &ClaudeSession::turnFinished, this, [this, find, id](const ClaudeTurnOutcome &o) {
+        connect(c, &AgentSession::turnFinished, this, [this, find, id](const TurnOutcome &o) {
             notify(QStringLiteral("turn/finished"),
                    {{QStringLiteral("session_id"), id},
                     {QStringLiteral("status"), o.status},
@@ -877,13 +1043,13 @@ private:
             if (ServerSession *s = find())
                 publishState(*s);
         });
-        connect(c, &ClaudeSession::approvalRequested, this, [this, find, id](const ClaudeApproval &a) {
+        connect(c, &AgentSession::approvalRequested, this, [this, find, id](const Approval &a) {
             notify(QStringLiteral("approval/requested"),
                    {{QStringLiteral("session_id"), id}, {QStringLiteral("approval"), approvalToJson(a)}});
             if (ServerSession *s = find())
                 publishState(*s);
         });
-        connect(c, &ClaudeSession::approvalClosed, this, [this, find, id](const QString &requestId, const QString &reason) {
+        connect(c, &AgentSession::approvalClosed, this, [this, find, id](const QString &requestId, const QString &reason) {
             notify(QStringLiteral("approval/closed"), {{QStringLiteral("session_id"), id},
                                                        {QStringLiteral("request_id"), requestId},
                                                        {QStringLiteral("reason"), reason}});
@@ -892,29 +1058,29 @@ private:
         });
         auto changed = [this, find] {
             if (ServerSession *s = find()) {
-                if (s->claude) {
-                    s->mode = s->claude->mode();
-                    s->effort = s->claude->effort();
+                if (s->agent) {
+                    s->mode = s->agent->mode();
+                    s->effort = s->agent->effort();
                 }
                 publishState(*s);
             }
         };
-        connect(c, &ClaudeSession::modelChanged, this, [this, find, changed](const QString &model) {
+        connect(c, &AgentSession::modelChanged, this, [this, find, changed](const QString &model) {
             if (ServerSession *s = find())
                 s->model = model;
             changed();
         });
-        connect(c, &ClaudeSession::modeChanged, this, changed);
-        connect(c, &ClaudeSession::effortChanged, this, changed);
-        connect(c, &ClaudeSession::usageReceived, this, [this, id](const ClaudeUsageReport &r) {
+        connect(c, &AgentSession::modeChanged, this, changed);
+        connect(c, &AgentSession::effortChanged, this, changed);
+        connect(c, &AgentSession::usageReceived, this, [this, id](const UsageReport &r) {
             notify(QStringLiteral("session/usage"),
                    {{QStringLiteral("session_id"), id}, {QStringLiteral("report"), usageReportToJson(r)}});
         });
-        connect(c, &ClaudeSession::controlFailed, this, [this, id](const QString &message) {
+        connect(c, &AgentSession::controlFailed, this, [this, id](const QString &message) {
             notify(QStringLiteral("session/controlFailed"),
                    {{QStringLiteral("session_id"), id}, {QStringLiteral("message"), message}});
         });
-        connect(c, &ClaudeSession::ended, this, [this, find, id](int code, const QString &message) {
+        connect(c, &AgentSession::ended, this, [this, find, id](int code, const QString &message) {
             ServerSession *s = find();
             if (!s)
                 return;
@@ -928,7 +1094,7 @@ private:
                     {QStringLiteral("message"), message},
                     {QStringLiteral("during_startup"), !s->everReady},
                     {QStringLiteral("stderr_tail"),
-                     QJsonArray::fromStringList(s->claude ? s->claude->stderrTail() : QStringList())}});
+                     QJsonArray::fromStringList(s->agent ? s->agent->stderrTail() : QStringList())}});
             publishState(*s);
         });
     }
@@ -945,26 +1111,26 @@ private:
     {
         ServerSession &s = session(p);
         const QString id = s.id;
-        stopClaude(s);
+        stopAgent(s);
         m_sessions.erase(id); // removes a scratch folder with it
         return QJsonObject{{QStringLiteral("closed"), true}};
     }
 
-    void stopClaude(ServerSession &s)
+    void stopAgent(ServerSession &s)
     {
-        if (!s.claude)
+        if (!s.agent)
             return;
-        s.claude->disconnect(this);
-        s.claude->stop();
-        if (s.claude->state() != ClaudeSession::State::Ended) {
+        s.agent->disconnect(this);
+        s.agent->stop();
+        if (s.agent->state() != AgentSession::State::Ended) {
             // Let it exit in its own time; the destructor kills it if needed.
-            ClaudeSession *raw = s.claude.release();
-            connect(raw, &ClaudeSession::ended, raw, &QObject::deleteLater);
+            AgentSession *raw = s.agent.release();
+            connect(raw, &AgentSession::ended, raw, &QObject::deleteLater);
             QTimer::singleShot(5000, raw, &QObject::deleteLater);
             m_stopping.insert(raw);
             connect(raw, &QObject::destroyed, this, [this, raw] { m_stopping.remove(raw); });
         } else {
-            s.claude.reset();
+            s.agent.reset();
         }
     }
 
@@ -973,18 +1139,18 @@ private:
     QJsonValue sessionClear(const Params &p)
     {
         ServerSession &s = session(p);
-        if (s.claude && s.claude->isTurnActive())
+        if (s.agent && s.agent->isTurnActive())
             throw wrongState(QStringLiteral("turn_active"), QStringLiteral("a turn is running; interrupt it first"));
-        if (s.claude && s.claude->state() != ClaudeSession::State::Ended) {
-            s.mode = s.claude->mode();
-            s.effort = s.claude->effort();
+        if (s.agent && s.agent->state() != AgentSession::State::Ended) {
+            s.mode = s.agent->mode();
+            s.effort = s.agent->effort();
         }
-        stopClaude(s);
+        stopAgent(s);
         s.everReady = false;
-        createClaude(s);
+        createAgent(s);
         notify(QStringLiteral("session/cleared"), {{QStringLiteral("session_id"), s.id},
                                                    {QStringLiteral("conversation"), s.conversation}});
-        s.claude->start();
+        s.agent->start();
         return QJsonObject{{QStringLiteral("session"), snapshot(s)}};
     }
 
@@ -992,8 +1158,8 @@ private:
     {
         ServerSession &s = session(p);
         QJsonArray out;
-        if (s.claude) {
-            for (const Event &e : s.claude->record().events()) {
+        if (s.agent) {
+            for (const Event &e : s.agent->record().events()) {
                 if (e.type == EventType::Raw && !m_developerMode)
                     continue;
                 QJsonObject ev = e.toJson();
@@ -1005,20 +1171,29 @@ private:
                            {QStringLiteral("events"), out}};
     }
 
-    ClaudeSession &liveClaude(ServerSession &s)
+    AgentSession &liveAgent(ServerSession &s)
     {
-        if (!s.claude || s.claude->state() == ClaudeSession::State::Ended)
+        if (!s.agent || s.agent->state() == AgentSession::State::Ended)
             throw wrongState(QStringLiteral("session_ended"),
-                             QStringLiteral("Claude Code has stopped; clear the session to start a new conversation"));
-        return *s.claude;
+                             QStringLiteral("%1 has stopped; clear the session to start a new conversation").arg(runtimeTitle(s.launch.runtime)));
+        return *s.agent;
     }
 
     QJsonValue sessionSetModel(const Params &p)
     {
         ServerSession &s = session(p);
-        const QString model = p.model("model", true);
+        QString model = p.model("model", true);
+        // A model of another runtime needs a new session (a new chat).
+        const QualifiedModel q = splitQualifiedModel(model);
+        if (q.runtime) {
+            if (*q.runtime != s.launch.runtime)
+                throw wrongState(QStringLiteral("model_unavailable"),
+                                 QStringLiteral("%1 models need a new chat: this session runs %2")
+                                     .arg(runtimeTitle(*q.runtime), runtimeTitle(s.launch.runtime)));
+            model = q.model;
+        }
         QString why;
-        if (!liveClaude(s).requestModel(model, &why))
+        if (!liveAgent(s).requestModel(model, &why))
             throw wrongState(QStringLiteral("model_unavailable"), why);
         return QJsonObject{{QStringLiteral("requested"), model}};
     }
@@ -1031,18 +1206,18 @@ private:
         if (!mode)
             Params::bad(QStringLiteral("unknown permission mode \"%1\"").arg(name));
         // The terminal's /permissions checks, including the Bypass opt-in.
-        const QString why = interactiveModeUnavailableReason(*mode, s.launch.config);
+        const QString why = interactiveModeUnavailableReason(s.launch.runtime, *mode, s.launch.config);
         if (!why.isEmpty())
             throw refusal(Refused, *mode == PermissionMode::Bypass ? ExitPermissionFailure : ExitModeUnsupported,
                           QStringLiteral("mode_unavailable"),
                           QStringLiteral("%1 is unavailable: %2").arg(permissionModeTitle(*mode), why));
-        if (!s.claude || s.claude->state() == ClaudeSession::State::Ended) {
+        if (!s.agent || s.agent->state() == AgentSession::State::Ended) {
             s.mode = *mode; // for the next conversation
             publishState(s);
             return QJsonObject{{QStringLiteral("requested"), name}, {QStringLiteral("applies"), QStringLiteral("next_conversation")}};
         }
         QString error;
-        if (!s.claude->requestMode(*mode, &error))
+        if (!s.agent->requestMode(*mode, &error))
             throw wrongState(QStringLiteral("mode_change_refused"), error);
         return QJsonObject{{QStringLiteral("requested"), name}, {QStringLiteral("applies"), QStringLiteral("now")}};
     }
@@ -1055,17 +1230,27 @@ private:
         if (!given)
             Params::bad(QStringLiteral("missing \"effort\" (a level or null for the default)"));
         QString why;
-        if (!liveClaude(s).requestEffort(effort, &why))
+        if (!liveAgent(s).requestEffort(effort, &why))
             throw wrongState(QStringLiteral("effort_unavailable"), why);
         return QJsonObject{{QStringLiteral("requested"),
                             effort ? QJsonValue(reasoningEffortName(*effort)) : QJsonValue(QJsonValue::Null)}};
+    }
+
+    QJsonValue sessionCompact(const Params &p)
+    {
+        ServerSession &s = session(p);
+        AgentSession &agent = liveAgent(s);
+        QString error;
+        if (!agent.requestCompact(&error))
+            throw wrongState(QStringLiteral("compaction_unavailable"), error);
+        return QJsonObject{{QStringLiteral("turn"), agent.turnCount()}};
     }
 
     QJsonValue sessionRequestUsage(const Params &p)
     {
         ServerSession &s = session(p);
         QString why;
-        if (!liveClaude(s).requestUsage(&why))
+        if (!liveAgent(s).requestUsage(&why))
             throw wrongState(QStringLiteral("usage_unavailable"), why);
         return QJsonObject{{QStringLiteral("requested"), true}};
     }
@@ -1076,11 +1261,11 @@ private:
         const QString text = p.string("text", true, kMaxPromptChars);
         if (text.trimmed().isEmpty())
             Params::bad(QStringLiteral("\"text\" is empty"));
-        ClaudeSession &c = liveClaude(s);
-        if (c.state() != ClaudeSession::State::Idle)
+        AgentSession &c = liveAgent(s);
+        if (c.state() != AgentSession::State::Idle)
             throw wrongState(QStringLiteral("not_idle"),
-                             QStringLiteral("Claude Code is %1; send the prompt when it is idle")
-                                 .arg(sessionStateName(c.state())));
+                             QStringLiteral("%1 is %2; send the prompt when it is idle")
+                                 .arg(runtimeTitle(c.runtime()), sessionStateName(c.state())));
         if (!c.sendPrompt(text))
             throw wrongState(QStringLiteral("not_idle"), QStringLiteral("the prompt was not accepted"));
         return QJsonObject{{QStringLiteral("turn"), c.turnCount()}};
@@ -1089,7 +1274,7 @@ private:
     QJsonValue turnInterrupt(const Params &p)
     {
         ServerSession &s = session(p);
-        ClaudeSession &c = liveClaude(s);
+        AgentSession &c = liveAgent(s);
         if (!c.isTurnActive())
             throw wrongState(QStringLiteral("no_turn"), QStringLiteral("no turn is running"));
         c.interrupt();
@@ -1113,10 +1298,10 @@ private:
                 Params::bad(QStringLiteral("unknown permission mode \"%1\"").arg(m));
             mode = *parsed;
         }
-        if (!s.claude)
+        if (!s.agent)
             throw wrongState(QStringLiteral("approval_closed"), QStringLiteral("the request is no longer open"));
-        std::optional<ClaudeApproval> open;
-        for (const ClaudeApproval &a : s.claude->openApprovals()) {
+        std::optional<Approval> open;
+        for (const Approval &a : s.agent->openApprovals()) {
             if (a.requestId == requestId)
                 open = a;
         }
@@ -1124,16 +1309,17 @@ private:
         // or its turn ended.
         if (!open)
             throw wrongState(QStringLiteral("approval_closed"), QStringLiteral("the request is no longer open"));
-        const ApprovalOption *option = findApprovalOption(approvalOptions(*open), *choice, mode);
+        const QList<ApprovalOption> offered = approvalOptions(*open); // `option` points into it
+        const ApprovalOption *option = findApprovalOption(offered, *choice, mode);
         if (!option)
             Params::bad(QStringLiteral("\"%1\" is not one of the answers this request offers").arg(decisionName));
         // A mode switch must still be allowed with this configuration.
         if (*choice == ApprovalChoice::AllowAndSwitchMode) {
-            const QString why = interactiveModeUnavailableReason(mode, s.launch.config);
+            const QString why = interactiveModeUnavailableReason(s.launch.runtime, mode, s.launch.config);
             if (!why.isEmpty())
                 throw refusal(Refused, ExitModeUnsupported, QStringLiteral("mode_unavailable"), why);
         }
-        s.claude->answer(requestId, option->choice, option->mode);
+        s.agent->answer(requestId, option->choice, option->mode);
         return QJsonObject{{QStringLiteral("decision"), approvalChoiceName(option->choice)}};
     }
 
@@ -1159,29 +1345,29 @@ private:
         if (m_input)
             m_input->setEnabled(false);
         // Stop every runtime: close its stdin, wait briefly, then kill.
-        QList<ClaudeSession *> running;
+        QList<AgentSession *> running;
         for (auto &[id, s] : m_sessions) {
-            if (s->claude && s->claude->state() != ClaudeSession::State::Ended) {
-                s->claude->disconnect(this);
-                running << s->claude.get();
+            if (s->agent && s->agent->state() != AgentSession::State::Ended) {
+                s->agent->disconnect(this);
+                running << s->agent.get();
             }
         }
-        running += QList<ClaudeSession *>(m_stopping.begin(), m_stopping.end());
+        running += QList<AgentSession *>(m_stopping.begin(), m_stopping.end());
         if (!running.isEmpty()) {
             QEventLoop wait;
             int left = int(running.size());
-            for (ClaudeSession *c : running) {
-                connect(c, &ClaudeSession::ended, &wait, [&left, &wait] {
+            for (AgentSession *c : running) {
+                connect(c, &AgentSession::ended, &wait, [&left, &wait] {
                     if (--left <= 0)
                         wait.quit();
                 });
             }
             QTimer::singleShot(3000, &wait, &QEventLoop::quit);
-            for (ClaudeSession *c : running)
+            for (AgentSession *c : running)
                 c->stop();
             bool any = false;
-            for (ClaudeSession *c : running)
-                any |= c->state() != ClaudeSession::State::Ended;
+            for (AgentSession *c : running)
+                any |= c->state() != AgentSession::State::Ended;
             if (any)
                 wait.exec();
         }
@@ -1201,7 +1387,7 @@ private:
     int m_nextSession = 1;
     int m_nextChat = 0;
     std::map<QString, std::unique_ptr<ServerSession>> m_sessions;
-    QSet<ClaudeSession *> m_stopping;
+    QSet<AgentSession *> m_stopping;
 };
 
 } // namespace

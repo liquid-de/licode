@@ -24,6 +24,11 @@ namespace testutil {
 
 inline QString licode() { return QStringLiteral(LICODE_BIN); }
 inline QString fakeClaude() { return QStringLiteral(FAKE_CLAUDE_BIN); }
+inline QString fakeCodex() { return QStringLiteral(FAKE_CODEX_BIN); }
+inline QString codexRecorded(const char *name)
+{
+    return QStringLiteral(CODEX_PROTOCOL_DIR "/fixtures/") + QLatin1StringView(name);
+}
 inline QString recorded(const char *name) { return QStringLiteral(PROTOCOL_DIR "/") + QLatin1StringView(name); }
 inline QString synthetic(const char *name) { return QStringLiteral(SYNTHETIC_DIR "/") + QLatin1StringView(name); }
 
@@ -31,7 +36,7 @@ inline QString synthetic(const char *name) { return QStringLiteral(SYNTHETIC_DIR
 // plus a project folder and a log file for the fake claude.
 struct Sandbox {
     QTemporaryDir root;
-    QString home, config, project, log;
+    QString home, config, project, log, codexLog;
 
     Sandbox()
     {
@@ -39,9 +44,13 @@ struct Sandbox {
         config = home + QStringLiteral("/.config");
         project = root.filePath(QStringLiteral("project"));
         log = root.filePath(QStringLiteral("fake-claude.log"));
+        codexLog = root.filePath(QStringLiteral("fake-codex.log"));
         QDir().mkpath(home);
         // Give the fixture its own Git root even under a parent repository.
         QDir().mkpath(project + QStringLiteral("/.git"));
+        // Discovery would otherwise find a real codex in /usr/bin (doctor
+        // and runtime/check probe Codex too): use the fake everywhere.
+        setCodexPath();
     }
 
     QProcessEnvironment env() const
@@ -55,17 +64,51 @@ struct Sandbox {
         e.insert(QStringLiteral("PATH"), root.filePath(QStringLiteral("no-such-dir")));
         e.insert(QStringLiteral("LANG"), QStringLiteral("C.UTF-8"));
         e.insert(QStringLiteral("FAKE_CLAUDE_LOG"), log);
+        e.insert(QStringLiteral("FAKE_CODEX_LOG"), codexLog);
         return e;
     }
 
     // providers.json with a Claude override, written the way Licode writes it.
-    void setClaudePath(const QString &path) const
+    void setClaudePath(const QString &path) const { setProviderPath(QStringLiteral("claude"), path); }
+    // Every test that may start Codex points it at the fake: discovery would
+    // otherwise find a real codex in /usr/bin.
+    void setCodexPath(const QString &path = fakeCodex()) const { setProviderPath(QStringLiteral("codex"), path); }
+
+    void setProviderPath(const QString &provider, const QString &path) const
     {
+        const QString file = config + QStringLiteral("/licode/providers.json");
+        QJsonObject o;
+        QFile f(file);
+        if (f.open(QIODevice::ReadOnly))
+            o = QJsonDocument::fromJson(f.readAll()).object();
+        f.close();
+        o.insert(provider, QJsonObject{{QStringLiteral("path"), path}});
         QString err;
-        QVERIFY2(licode::PrivateFiles::writeJson(config + QStringLiteral("/licode/providers.json"),
-                                                 {{QStringLiteral("claude"), QJsonObject{{QStringLiteral("path"), path}}}},
-                                                 &err),
-                 qPrintable(err));
+        QVERIFY2(licode::PrivateFiles::writeJson(file, o, &err), qPrintable(err));
+    }
+
+    QList<QJsonObject> codexLogLines() const
+    {
+        QList<QJsonObject> out;
+        QFile f(codexLog);
+        if (!f.open(QIODevice::ReadOnly))
+            return out;
+        for (const QByteArray &l : f.readAll().split('\n')) {
+            if (!l.trimmed().isEmpty())
+                out << QJsonDocument::fromJson(l).object();
+        }
+        return out;
+    }
+
+    // The JSON-RPC messages Licode sent to the fake codex.
+    QList<QJsonObject> codexRequests() const
+    {
+        QList<QJsonObject> out;
+        for (const QJsonObject &l : codexLogLines()) {
+            if (l.contains(QStringLiteral("stdin")))
+                out << QJsonDocument::fromJson(l.value(QStringLiteral("stdin")).toString().toUtf8()).object();
+        }
+        return out;
     }
 
     void setSettings(const QJsonObject &o) const
@@ -115,6 +158,24 @@ struct Run {
     }
 };
 
+// Licode strips FAKE_* from the runtime's environment; hand them to the
+// fakes through $HOME/../fake-claude.json and fake-codex.json instead.
+inline void writeFakeConfigs(const QProcessEnvironment &env)
+{
+    for (const char *prefix : {"FAKE_CLAUDE_", "FAKE_CODEX_"}) {
+        QJsonObject fakeConfig;
+        for (const QString &key : env.keys()) {
+            if (key.startsWith(QLatin1StringView(prefix)))
+                fakeConfig.insert(key, env.value(key));
+        }
+        const QString name = QLatin1StringView(prefix) == QLatin1String("FAKE_CLAUDE_") ? QStringLiteral("fake-claude.json")
+                                                                                       : QStringLiteral("fake-codex.json");
+        QFile cfg(env.value(QStringLiteral("HOME")) + QStringLiteral("/../") + name);
+        if (cfg.open(QIODevice::WriteOnly | QIODevice::Truncate))
+            cfg.write(QJsonDocument(fakeConfig).toJson(QJsonDocument::Compact));
+    }
+}
+
 // Runs licode to completion. `onStarted`, if given, is called with the
 // process once its stdout shows `waitFor` (used to send signals mid-run).
 inline Run runLicode(const QStringList &args, const QProcessEnvironment &env, const QString &cwd,
@@ -123,15 +184,7 @@ inline Run runLicode(const QStringList &args, const QProcessEnvironment &env, co
     Run r;
     // Licode strips FAKE_CLAUDE_* from the runtime's environment; hand them
     // to the fake through $HOME/../fake-claude.json instead.
-    QJsonObject fakeConfig;
-    for (const QString &key : env.keys()) {
-        if (key.startsWith(QLatin1String("FAKE_CLAUDE_")))
-            fakeConfig.insert(key, env.value(key));
-    }
-    QFile cfg(env.value(QStringLiteral("HOME")) + QStringLiteral("/../fake-claude.json"));
-    if (cfg.open(QIODevice::WriteOnly | QIODevice::Truncate))
-        cfg.write(QJsonDocument(fakeConfig).toJson(QJsonDocument::Compact));
-    cfg.close();
+    writeFakeConfigs(env);
     QProcess p;
     p.setProgram(licode());
     p.setArguments(args);
