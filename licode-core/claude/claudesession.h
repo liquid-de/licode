@@ -58,7 +58,7 @@ public:
     bool requestCompact(QString *error) override;
     // Answers an open approval. `mode` is used with AllowAndSwitchMode.
     // Answers for a request that is no longer open are dropped.
-    void answer(const QString &requestId, ApprovalChoice choice, PermissionMode mode = PermissionMode::Manual) override;
+    bool answer(const QString &requestId, ApprovalChoice choice, PermissionMode mode = PermissionMode::Manual, const QJsonArray &answers = {}) override;
     // Busy: ask Claude to stop the turn and cancel its open approvals.
     // Interrupting, or no result within the grace period: stop the runtime.
     void interrupt() override;
@@ -66,6 +66,7 @@ public:
     // confirms it (modelChanged / modeChanged / effortChanged); `error` says why not.
     bool requestModel(const QString &value, QString *error) override;
     bool requestMode(PermissionMode mode, QString *error) override;
+    void setBypassPermissionsAllowed(bool allowed) override;
     bool requestEffort(std::optional<ReasoningEffort> effort, QString *error) override;
     // Fetches live account usage and rate limits from Claude Code (`get_usage`).
     // Works between turns, and during a turn when Claude advertises
@@ -118,6 +119,7 @@ private:
     std::optional<ClaudeModelInfo> activeModelInfo() const;
 
     ClaudeRunOptions m_options;
+    bool m_bypassLaunched = false; // launched with --allow-dangerously-skip-permissions
     QProcess m_process;
     SessionRecord m_record;
     LineSplitter m_lines;

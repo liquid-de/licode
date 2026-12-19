@@ -33,12 +33,12 @@ bool isCodexVersionTested(const CodexVersion &version);
 struct CodexModeSupport {
     bool supported = false;
     QString approvalPolicy; // AskForApproval: "on-request", "never", ...
-    QString sandbox;        // SandboxPolicy type per turn: "readOnly"
+    QString sandbox;        // SandboxPolicy type per turn
     QString reason;         // why unsupported
 };
 
 // `interactive`: a person answers approvals (terminal, desktop). Headless
-// runs use approvalPolicy "never", so nothing waits for a person.
+// runs deny host approvals. Auto routes escalations through the automatic reviewer.
 CodexModeSupport codexModeSupport(PermissionMode mode, bool interactive);
 
 } // namespace licode

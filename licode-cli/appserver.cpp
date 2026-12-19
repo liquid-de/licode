@@ -25,6 +25,7 @@
 
 #include <QCoreApplication>
 #include <QDir>
+#include <QElapsedTimer>
 #include <QEventLoop>
 #include <QFile>
 #include <QFileInfo>
@@ -35,6 +36,7 @@
 #include <QLocalServer>
 #include <QLocalSocket>
 #include <QMap>
+#include <QPointer>
 #include <QUuid>
 #include <QProcessEnvironment>
 #include <QRegularExpression>
@@ -45,6 +47,7 @@
 #include <cerrno>
 #include <csignal>
 #include <fcntl.h>
+#include <functional>
 #include <map>
 #include <memory>
 #include <unistd.h>
@@ -70,6 +73,8 @@ enum RpcError : int {
     WrongState = -32003,     // e.g. a prompt while a turn runs; data: {kind, message}
     UnknownSession = -32004,
 };
+
+enum class AccountRequest { Usage, Models };
 
 constexpr qsizetype kMaxLineBytes = 16 * 1024 * 1024;
 constexpr qsizetype kMaxPromptChars = 1024 * 1024;
@@ -449,24 +454,30 @@ private:
             while (QLocalSocket *socket = m_bridge.nextPendingConnection()) {
                 socket->setReadBufferSize(kMaxLineBytes + 1);
                 connect(socket, &QLocalSocket::disconnected, socket, &QObject::deleteLater);
-                QTimer::singleShot(30000, socket, &QLocalSocket::disconnectFromServer);
+                QTimer::singleShot(60000, socket, &QLocalSocket::disconnectFromServer);
                 auto receive = [this, socket] {
                     if (!socket->canReadLine()) {
                         if (socket->bytesAvailable() > kMaxLineBytes)
                             socket->disconnectFromServer();
                         return;
                     }
-                    QJsonObject reply;
+                    socket->disconnect(this);
+                    auto reply = [socket = QPointer<QLocalSocket>(socket)](const QJsonObject &message) {
+                        if (!socket || socket->state() != QLocalSocket::ConnectedState)
+                            return;
+                        socket->write(QJsonDocument(message).toJson(QJsonDocument::Compact) + '\n');
+                        socket->disconnectFromServer();
+                    };
                     try {
                         const auto doc = QJsonDocument::fromJson(socket->readLine(kMaxLineBytes + 1));
                         if (!doc.isObject())
                             Params::bad(QStringLiteral("expected a JSON object"));
-                        reply = {{QStringLiteral("result"), agentSessionCommand({doc.object()})}};
+                        const auto result = agentSessionCommand({doc.object()}, reply);
+                        if (!result.isUndefined())
+                            reply({{QStringLiteral("result"), result}});
                     } catch (const RpcFailure &failure) {
-                        reply = {{QStringLiteral("error"), failure.message}};
+                        reply({{QStringLiteral("error"), failure.message}});
                     }
-                    socket->write(QJsonDocument(reply).toJson(QJsonDocument::Compact) + '\n');
-                    socket->disconnectFromServer();
                 };
                 connect(socket, &QLocalSocket::readyRead, this, receive);
                 receive();
@@ -474,7 +485,7 @@ private:
         });
     }
 
-    QJsonValue agentSessionCommand(const Params &p)
+    QJsonValue agentSessionCommand(const Params &p, const std::function<void(const QJsonObject &)> &reply)
     {
         const QString capability = p.string("capability", true, 64);
         ServerSession *source = nullptr;
@@ -491,7 +502,7 @@ private:
         const auto state = source->agent->state();
         const bool backgroundSubagent = state == AgentSession::State::Idle
             && (action == QLatin1String("register") || (source->subagents.contains(agentId)
-                && (action == QLatin1String("list") || action == QLatin1String("send")
+                && (action == QLatin1String("list") || action == QLatin1String("models") || action == QLatin1String("send")
                     || action == QLatin1String("receive") || action == QLatin1String("unregister"))));
         if (state != AgentSession::State::Busy && !backgroundSubagent)
             throw RpcFailure{InvalidRequest, QStringLiteral("session command requires an active Licode turn")};
@@ -529,6 +540,16 @@ private:
                                             {QStringLiteral("state"), sessionStateName(s->agent->state())}});
             }
             return sessions;
+        }
+        if (action == QLatin1String("models")) {
+            const Runtime runtime = runtimeParam(p, "runtime").value_or(source->launch.runtime);
+            requestAccountData(runtime, AccountRequest::Models, [reply](const QJsonObject &result, const QString &error) {
+                if (error.isEmpty())
+                    reply({{QStringLiteral("result"), result}});
+                else
+                    reply({{QStringLiteral("error"), error}});
+            });
+            return QJsonValue::Undefined;
         }
         if (action == QLatin1String("receive")) {
             auto &inbox = agentId.isEmpty() ? source->inbox : source->subagents[agentId].inbox;
@@ -581,7 +602,7 @@ private:
                                {QStringLiteral("ended"), snapshot(target).value(QStringLiteral("ended"))}};
         }
         if (action != QLatin1String("start"))
-            Params::bad(QStringLiteral("action must be start, list, status, send, receive, register or unregister"));
+            Params::bad(QStringLiteral("action must be start, models, list, status, send, receive, register or unregister"));
         if (source->agent->mode() == PermissionMode::Plan)
             throw RpcFailure{InvalidRequest, QStringLiteral("session launching is unavailable in plan mode")};
         QJsonObject options;
@@ -601,7 +622,10 @@ private:
         if (!options.contains(QStringLiteral("parent_session_id")))
             options.insert(QStringLiteral("parent_session_id"), source->id);
         options.insert(QStringLiteral("trust"), QStringLiteral("open_restricted"));
-        options.insert(QStringLiteral("mode"), QStringLiteral("manual"));
+        // Workers inherit the mode, but never Bypass: full access is only
+        // ever chosen by the person, per session.
+        const PermissionMode inherited = source->agent->mode();
+        options.insert(QStringLiteral("mode"), permissionModeName(inherited == PermissionMode::Bypass ? PermissionMode::AcceptEdits : inherited));
         ServerSession &created = prepareSession({options}, source->id);
         publishState(created);
         created.agent->start();
@@ -900,6 +924,23 @@ private:
         };
     }
 
+    // Sessions copy the settings at launch; the Bypass opt-in must follow
+    // later changes, including ones made outside the app-server.
+    void applyBypassOptIn(ServerSession &s, bool allowed)
+    {
+        if (s.launch.config.allowBypassPermissions == allowed)
+            return;
+        s.launch.config.allowBypassPermissions = allowed;
+        if (s.agent)
+            s.agent->setBypassPermissionsAllowed(allowed);
+        publishState(s);
+    }
+
+    void refreshBypassOptIn(ServerSession &s)
+    {
+        applyBypassOptIn(s, loadUserConfig(s.launch.config.directory).allowBypassPermissions);
+    }
+
     QJsonValue configWrite(const Params &p)
     {
         requireSafeProfile();
@@ -923,6 +964,9 @@ private:
         QString err;
         if (!saveUserSettings(c, &err))
             throw refusal(Refused, ExitFailure, QStringLiteral("config_error"), err);
+        for (auto &[id, s] : m_sessions)
+            applyBypassOptIn(*s, c.allowBypassPermissions);
+        m_modelLists.clear(); // a runtime path may have changed
         if (p.o.contains(QStringLiteral("claude_path"))) {
             const QString path = p.string("claude_path", false);
             if (!path.isEmpty() && !QDir::isAbsolutePath(path))
@@ -1207,7 +1251,6 @@ private:
     ServerSession &prepareSession(const Params &p, const QString &creator = {})
     {
         const bool scratch = p.boolean("scratch").value_or(false);
-        const PermissionMode mode = p.mode("mode", PermissionMode::Manual);
         QString model = p.model("model", false);
         // "codex:gpt-…" picks the runtime as well as the model.
         std::optional<Runtime> runtimeChoice = runtimeParam(p, "runtime");
@@ -1263,8 +1306,26 @@ private:
             directory = p.directory("directory");
         }
 
+        PermissionMode fallback = PermissionMode::Manual;
+        if (!s->parentId.isEmpty()) {
+            const ServerSession &parent = *m_sessions.at(s->parentId);
+            fallback = parent.agent && parent.agent->state() != AgentSession::State::Ended
+                ? parent.agent->mode() : parent.mode;
+        } else if (!scratch && !p.o.contains(QStringLiteral("mode"))) {
+            const ProjectLocation project = locateProject(directory);
+            if (configDirectoryProblem(project.roots()).isEmpty())
+                fallback = projectPermissionMode(project.launchDir);
+        }
+        PermissionMode mode = p.mode("mode", fallback);
+
         // Exactly the checks `licode -p` and the terminal make (7, 1, 3, 5, 6).
         s->launch = prepareLaunch(runtime, directory, mode, true);
+        if (!s->launch.ok() && s->parentId.isEmpty() && !p.o.contains(QStringLiteral("mode"))
+            && mode != PermissionMode::Manual
+            && (s->launch.code == ExitModeUnsupported || s->launch.code == ExitPermissionFailure)) {
+            mode = PermissionMode::Manual;
+            s->launch = prepareLaunch(runtime, directory, mode, true);
+        }
         if (!s->launch.ok())
             throw refusal(LaunchRefused, s->launch.code, s->launch.kind, s->launch.message);
         if (!resumeId.isEmpty()) {
@@ -1354,12 +1415,15 @@ private:
             executable.replace(QLatin1Char('\''), QStringLiteral("'\\''"));
             systemPrompt += QStringLiteral("\n\nLicode sessions: use '%1' session '<JSON object>' to launch, inspect or message sessions. Pass these instructions to runtime subagents that need to communicate with Licode sessions. "
                 "Actions: {\"action\":\"start\",\"prompt\":\"task\"} launches a nested session in your project; optional directory (absolute), scratch, runtime, model, effort, parent_session_id (empty for top-level). "
+                "Before specifying a model, run {\"action\":\"models\",\"runtime\":\"codex\"} for Codex or use \"claude\" for Claude. Use a returned model value, or omit model to use the runtime default. "
                 "{\"action\":\"list\"} lists sessions including your own (self=true); {\"action\":\"status\",\"session_id\":\"s2\"} returns your worker's state and latest result; {\"action\":\"send\",\"session_id\":\"s2\",\"text\":\"follow-up\"} messages any session, including parents, siblings and other workers. Messages start a turn when idle or queue while busy. {\"action\":\"receive\"} reads and removes the oldest queued message during your turn (null when empty). Unread messages start a turn when you become idle. Runtime subagents can register a separate inbox with {\"action\":\"register\",\"label\":\"your name\"}; pass its returned agent_id on send and receive. To address a registered subagent, use its session_id and recipient_agent_id from list. Poll receive for your inbox; unregister with your agent_id when finished. "
-                "Workers start in Manual mode with restricted project configuration. Launch workers only when the user requests delegation.").arg(executable);
+                "Workers inherit the launching session permission mode (Bypass becomes Accept edits) with restricted project configuration. Launch workers only when the user requests delegation.").arg(executable);
         }
         if (s.launch.runtime == Runtime::Codex) {
             CodexRunOptions o;
+            o.allowBypassPermissions = s.launch.config.allowBypassPermissions;
             o.usageOnly = usageOnly;
+            o.requireListedModel = !s.creatorId.isEmpty();
             o.executable = s.launch.executable;
             o.workingDirectory = s.launch.project.launchDir;
             o.untrustedRoots = s.launch.codexUntrustedRoots;
@@ -1373,6 +1437,7 @@ private:
             s.agent = std::make_unique<CodexSession>(o);
         } else {
             ClaudeRunOptions o;
+            o.allowBypassPermissions = s.launch.config.allowBypassPermissions;
             o.includePromptSuggestions = !usageOnly;
             o.executable = s.launch.executable;
             o.workingDirectory = s.launch.project.launchDir;
@@ -1465,7 +1530,11 @@ private:
                 s->model = model;
             changed();
         });
-        connect(c, &AgentSession::modeChanged, this, changed);
+        connect(c, &AgentSession::modeChanged, this, [this, find, changed](PermissionMode mode) {
+            if (ServerSession *s = find())
+                rememberPermissionMode(*s, mode);
+            changed();
+        });
         connect(c, &AgentSession::effortChanged, this, changed);
         connect(c, &AgentSession::usageReceived, this, [this, id](const UsageReport &r) {
             notify(QStringLiteral("session/usage"),
@@ -1625,6 +1694,16 @@ private:
         return QJsonObject{{QStringLiteral("requested"), model}};
     }
 
+    void rememberPermissionMode(const ServerSession &s, PermissionMode mode)
+    {
+        if (s.scratch)
+            return;
+        QString error;
+        if (!saveProjectPermissionMode(s.launch.project.launchDir, mode, &error, s.launch.config.directory))
+            notify(QStringLiteral("session/controlFailed"),
+                   {{QStringLiteral("session_id"), s.id}, {QStringLiteral("message"), error}});
+    }
+
     QJsonValue sessionSetMode(const Params &p)
     {
         ServerSession &s = session(p);
@@ -1633,6 +1712,7 @@ private:
         if (!mode)
             Params::bad(QStringLiteral("unknown permission mode \"%1\"").arg(name));
         // The terminal's /permissions checks, including the Bypass opt-in.
+        refreshBypassOptIn(s);
         const QString why = interactiveModeUnavailableReason(s.launch.runtime, *mode, s.launch.config);
         if (!why.isEmpty())
             throw refusal(Refused, *mode == PermissionMode::Bypass ? ExitPermissionFailure : ExitModeUnsupported,
@@ -1640,6 +1720,7 @@ private:
                           QStringLiteral("%1 is unavailable: %2").arg(permissionModeTitle(*mode), why));
         if (!s.agent || s.agent->state() == AgentSession::State::Ended) {
             s.mode = *mode; // for the next conversation
+            rememberPermissionMode(s, *mode);
             publishState(s);
             return QJsonObject{{QStringLiteral("requested"), name}, {QStringLiteral("applies"), QStringLiteral("next_conversation")}};
         }
@@ -1673,13 +1754,40 @@ private:
         return QJsonObject{{QStringLiteral("turn"), agent.turnCount()}};
     }
 
-    // Fetch account-wide limits even when no conversation is open. The
-    // temporary restricted runtime receives no prompt and is removed afterwards.
     std::optional<QJsonValue> runtimeRequestUsage(const Params &p, const QJsonValue &id)
     {
         const Runtime runtime = runtimeParam(p, "runtime").value_or(Runtime::Claude);
-        if (m_usageSessions.contains(runtime))
-            throw wrongState(QStringLiteral("usage_unavailable"), QStringLiteral("a usage request is already in flight"));
+        requestAccountData(runtime, AccountRequest::Usage, [this, id](const QJsonObject &result, const QString &error) {
+            if (error.isEmpty())
+                respond(id, result);
+            else
+                respondError(id, wrongState(QStringLiteral("usage_unavailable"), error));
+        });
+        return std::nullopt;
+    }
+
+    // The temporary restricted runtime receives no prompt and is removed afterwards.
+    void requestAccountData(Runtime runtime, AccountRequest request,
+                            std::function<void(const QJsonObject &, const QString &)> reply)
+    {
+        const auto key = std::pair{runtime, request};
+        const bool modelsOnly = request == AccountRequest::Models;
+        // A model list is reused for a while: workers often ask for it in
+        // a row, and each query starts the runtime.
+        constexpr qint64 kModelListReuseMs = 5 * 60 * 1000;
+        if (modelsOnly) {
+            const auto cached = m_modelLists.find(runtime);
+            if (cached != m_modelLists.end() && cached->second.age.isValid()
+                && !cached->second.age.hasExpired(kModelListReuseMs)) {
+                reply(cached->second.result, {});
+                return;
+            }
+        }
+        // Callers asking while a request runs share its answer.
+        if (m_accountSessions.contains(key)) {
+            m_accountWaiters[key].append(std::move(reply));
+            return;
+        }
         auto s = std::make_unique<ServerSession>();
         // Like runtime/check, run account queries from the filesystem root,
         // independent of project configuration and temporary folder ancestry.
@@ -1688,21 +1796,35 @@ private:
             throw refusal(LaunchRefused, s->launch.code, s->launch.kind, s->launch.message);
         constructAgent(*s, true);
         AgentSession *agent = s->agent.get();
-        m_usageSessions.emplace(runtime, std::move(s));
-        auto finish = [this, runtime, id, agent](const QJsonObject &result, const QString &error) {
-            QTimer::singleShot(0, this, [this, runtime, id, agent, result, error] {
-                auto it = m_usageSessions.find(runtime);
-                if (m_quitting || it == m_usageSessions.end() || it->second->agent.get() != agent)
+        m_accountSessions.emplace(key, std::move(s));
+        auto finish = [this, key, modelsOnly, runtime, reply = std::move(reply), agent](const QJsonObject &result, const QString &error) {
+            QTimer::singleShot(0, this, [this, key, modelsOnly, runtime, reply, agent = QPointer<AgentSession>(agent), result, error] {
+                auto it = m_accountSessions.find(key);
+                if (m_quitting || it == m_accountSessions.end() || it->second->agent.get() != agent)
                     return;
-                if (error.isEmpty())
-                    respond(id, result);
-                else
-                    respondError(id, wrongState(QStringLiteral("usage_unavailable"), error));
                 stopAgent(*it->second);
-                m_usageSessions.erase(it);
+                m_accountSessions.erase(it);
+                const QList<AccountReply> waiters = m_accountWaiters.take(key);
+                if (modelsOnly && error.isEmpty()) {
+                    ModelListCache &cache = m_modelLists[runtime];
+                    cache.result = result;
+                    cache.age.start();
+                }
+                reply(result, error);
+                for (const AccountReply &waiter : waiters)
+                    waiter(result, error);
             });
         };
-        connect(agent, &AgentSession::ready, this, [agent, finish] {
+        connect(agent, &AgentSession::ready, this, [runtime, modelsOnly, agent, finish] {
+            if (modelsOnly) {
+                if (agent->modelsReported()) {
+                    finish({{QStringLiteral("runtime"), runtimeName(runtime)},
+                            {QStringLiteral("models"), modelsToJson(agent->models())}}, {});
+                } else {
+                    finish({}, QStringLiteral("%1 did not report available models").arg(runtimeTitle(runtime)));
+                }
+                return;
+            }
             QString why;
             if (!agent->requestUsage(&why))
                 finish({}, why);
@@ -1712,12 +1834,15 @@ private:
                     {QStringLiteral("models"), modelsToJson(agent->models())}}, {});
         });
         connect(agent, &AgentSession::controlFailed, this, [finish](const QString &message) { finish({}, message); });
-        connect(agent, &AgentSession::ended, this, [finish](int, const QString &message) {
-            finish({}, message.isEmpty() ? QStringLiteral("runtime stopped before reporting usage") : message);
+        connect(agent, &AgentSession::ended, this, [modelsOnly, finish](int, const QString &message) {
+            finish({}, !message.isEmpty() ? message
+                       : modelsOnly ? QStringLiteral("runtime stopped before reporting models")
+                                    : QStringLiteral("runtime stopped before reporting usage"));
         });
-        QTimer::singleShot(45000, agent, [finish] { finish({}, QStringLiteral("usage request timed out")); });
+        QTimer::singleShot(45000, agent, [modelsOnly, finish] {
+            finish({}, modelsOnly ? QStringLiteral("model list request timed out") : QStringLiteral("usage request timed out"));
+        });
         agent->start();
-        return std::nullopt;
     }
 
     QJsonValue sessionRequestUsage(const Params &p)
@@ -1790,11 +1915,16 @@ private:
             Params::bad(QStringLiteral("\"%1\" is not one of the answers this request offers").arg(decisionName));
         // A mode switch must still be allowed with this configuration.
         if (*choice == ApprovalChoice::AllowAndSwitchMode) {
+            refreshBypassOptIn(s);
             const QString why = interactiveModeUnavailableReason(s.launch.runtime, mode, s.launch.config);
             if (!why.isEmpty())
                 throw refusal(Refused, ExitModeUnsupported, QStringLiteral("mode_unavailable"), why);
         }
-        s.agent->answer(requestId, option->choice, option->mode);
+        const QJsonArray answers = p.o.value(QStringLiteral("answers")).toArray();
+        if (isQuestionRequest(*open) && *choice == ApprovalChoice::Allow && !questionAnswers(*open, answers))
+            Params::bad(QStringLiteral("Provide a valid answer for each question"));
+        if (!s.agent->answer(requestId, option->choice, option->mode, answers))
+            Params::bad(QStringLiteral("Provide a valid answer for each question"));
         return QJsonObject{{QStringLiteral("decision"), approvalChoiceName(option->choice)}};
     }
 
@@ -2082,7 +2212,7 @@ private:
                 running << s->agent.get();
             }
         }
-        for (auto &[runtime, s] : m_usageSessions) {
+        for (auto &[key, s] : m_accountSessions) {
             if (s->agent->state() != AgentSession::State::Ended) {
                 s->agent->disconnect(this);
                 running << s->agent.get();
@@ -2107,7 +2237,7 @@ private:
             if (any)
                 wait.exec();
         }
-        m_usageSessions.clear();
+        m_accountSessions.clear();
         m_sessions.clear(); // kills what is left and removes scratch folders
         m_loop.quit();
     }
@@ -2125,7 +2255,14 @@ private:
     int m_nextSession = 1;
     int m_nextChat = 0;
     std::map<QString, std::unique_ptr<ServerSession>> m_sessions;
-    std::map<Runtime, std::unique_ptr<ServerSession>> m_usageSessions;
+    std::map<std::pair<Runtime, AccountRequest>, std::unique_ptr<ServerSession>> m_accountSessions;
+    using AccountReply = std::function<void(const QJsonObject &, const QString &)>;
+    QMap<std::pair<Runtime, AccountRequest>, QList<AccountReply>> m_accountWaiters;
+    struct ModelListCache {
+        QJsonObject result;
+        QElapsedTimer age;
+    };
+    std::map<Runtime, ModelListCache> m_modelLists;
     QSet<AgentSession *> m_stopping;
 };
 
@@ -2134,7 +2271,7 @@ private:
 int runSessionCommand(const QStringList &arguments)
 {
     if (arguments.size() != 1) {
-        diagnostic(QStringLiteral("Usage: licode session '<JSON object with action start, list, status, send, receive, register or unregister>'"));
+        diagnostic(QStringLiteral("Usage: licode session '<JSON object with action start, models, list, status, send, receive, register or unregister>'"));
         return ExitInvalidArguments;
     }
     const auto doc = QJsonDocument::fromJson(arguments.first().toUtf8());

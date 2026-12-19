@@ -561,6 +561,7 @@ private Q_SLOTS:
     void agentSessions()
     {
         Server s(fixture(synthetic("synthetic-interactive.jsonl")));
+        s.writeFakeCodex({{QStringLiteral("FAKE_CODEX_PAGINATE_MODELS"), QStringLiteral("1")}});
         QVERIFY(s.initialize());
         QVERIFY(s.start().contains(QStringLiteral("result")));
         QVERIFY(s.waitState("idle"));
@@ -587,6 +588,19 @@ private Q_SLOTS:
                                                 {QStringLiteral("text"), QStringLiteral("delegate")}});
         QVERIFY(s.waitMethod("approval/requested"));
         QCOMPARE(command(list).value(QStringLiteral("result")).toArray().size(), 1);
+        QJsonObject modelsRequest{{QStringLiteral("action"), QStringLiteral("models")}};
+        const auto claudeModels = command(modelsRequest).value(QStringLiteral("result")).toObject();
+        QCOMPARE(claudeModels.value(QStringLiteral("runtime")).toString(), QStringLiteral("claude"));
+        QCOMPARE(claudeModels.value(QStringLiteral("models")).toArray().size(), 3);
+        modelsRequest.insert(QStringLiteral("runtime"), QStringLiteral("codex"));
+        const auto codexModels = command(modelsRequest).value(QStringLiteral("result")).toObject();
+        QCOMPARE(codexModels.value(QStringLiteral("runtime")).toString(), QStringLiteral("codex"));
+        const auto models = codexModels.value(QStringLiteral("models")).toArray();
+        QCOMPARE(models.size(), 2);
+        const QString codexModel = models.at(1).toObject().value(QStringLiteral("value")).toString();
+        QCOMPARE(codexModel, QStringLiteral("gpt-fake-mini"));
+        for (const auto &request : s.sb.codexRequests())
+            QVERIFY(request.value(QStringLiteral("method")) != QLatin1String("thread/start"));
         const QJsonObject worker = command({{QStringLiteral("action"), QStringLiteral("start")},
                                             {QStringLiteral("scratch"), true},
                                             {QStringLiteral("prompt"), QStringLiteral("worker task")}});
@@ -692,6 +706,7 @@ private Q_SLOTS:
         const auto other = command({{QStringLiteral("action"), QStringLiteral("start")},
                                     {QStringLiteral("runtime"), QStringLiteral("codex")},
                                     {QStringLiteral("directory"), otherProject},
+                                    {QStringLiteral("model"), codexModel},
                                     {QStringLiteral("parent_session_id"), QStringLiteral("s2")}});
         QVERIFY2(other.contains(QStringLiteral("result")), QJsonDocument(other).toJson().constData());
         QCOMPARE(other.value(QStringLiteral("result")).toObject().value(QStringLiteral("session_id")).toString(), QStringLiteral("s3"));
@@ -701,7 +716,37 @@ private Q_SLOTS:
         QCOMPARE(third.value(QStringLiteral("parent_session_id")).toString(), QStringLiteral("s2"));
         QCOMPARE(third.value(QStringLiteral("runtime")).toString(), QStringLiteral("codex"));
         QCOMPARE(third.value(QStringLiteral("directory")).toString(), otherProject);
-
+        const auto codexReady = s.waitNote([](const QJsonObject &n) {
+            const auto snap = n.value(QStringLiteral("params")).toObject().value(QStringLiteral("session")).toObject();
+            return snap.value(QStringLiteral("session_id")) == QLatin1String("s3")
+                && snap.value(QStringLiteral("state")) == QLatin1String("idle");
+        });
+        QVERIFY(codexReady);
+        const auto invalid = command({{QStringLiteral("action"), QStringLiteral("start")},
+                                      {QStringLiteral("model"), QStringLiteral("codex:gpt-sol")},
+                                      {QStringLiteral("prompt"), QStringLiteral("worker task")}});
+        QVERIFY2(invalid.contains(QStringLiteral("result")), QJsonDocument(invalid).toJson().constData());
+        const auto rejected = s.waitNote([](const QJsonObject &n) {
+            const auto snap = n.value(QStringLiteral("params")).toObject().value(QStringLiteral("session")).toObject();
+            return snap.value(QStringLiteral("session_id")) == QLatin1String("s4")
+                && snap.value(QStringLiteral("state")) == QLatin1String("ended");
+        });
+        QVERIFY(rejected);
+        const auto failure = command({{QStringLiteral("action"), QStringLiteral("status")},
+                                      {QStringLiteral("session_id"), QStringLiteral("s4")}})
+                                 .value(QStringLiteral("result")).toObject().value(QStringLiteral("ended")).toObject();
+        QVERIFY(failure.value(QStringLiteral("message")).toString().contains(QStringLiteral("gpt-sol")));
+        QVERIFY(failure.value(QStringLiteral("message")).toString().contains(QStringLiteral("models action")));
+        int threadStarts = 0;
+        for (const auto &request : s.sb.codexRequests()) {
+            if (request.value(QStringLiteral("method")) == QLatin1String("thread/start")) {
+                ++threadStarts;
+                QCOMPARE(request.value(QStringLiteral("params")).toObject().value(QStringLiteral("model")).toString(),
+                         codexModel);
+            }
+            QVERIFY(request.value(QStringLiteral("method")) != QLatin1String("turn/start"));
+        }
+        QCOMPARE(threadStarts, 1);
     }
 
     void turnApprovalModelAndMode()
@@ -842,6 +887,20 @@ private Q_SLOTS:
             return session.value(QStringLiteral("mode")).toString() == QLatin1String("auto")
                 && session.value(QStringLiteral("state")).toString() == QLatin1String("idle");
         }));
+        const auto startMode = [&s](QJsonObject options = {}) {
+            const QJsonObject response = s.start(options);
+            if (!response.contains(QStringLiteral("result")))
+                qWarning().noquote() << QJsonDocument(response).toJson();
+            return response.value(QStringLiteral("result")).toObject()
+                .value(QStringLiteral("session")).toObject().value(QStringLiteral("mode")).toString();
+        };
+        QCOMPARE(startMode(), QStringLiteral("auto"));
+        const QString other = s.sb.root.filePath(QStringLiteral("new-folder"));
+        QVERIFY(QDir().mkpath(other + QStringLiteral("/.git")));
+        QCOMPARE(startMode({{QStringLiteral("directory"), other}}), QStringLiteral("manual"));
+        QCOMPARE(startMode({{QStringLiteral("directory"), other}, {QStringLiteral("parent_session_id"), sid}}),
+                 QStringLiteral("auto"));
+        QCOMPARE(startMode({{QStringLiteral("mode"), QStringLiteral("manual")}}), QStringLiteral("manual"));
     }
 
     void interruptCancelsOpenApproval()
@@ -1385,14 +1444,14 @@ private Q_SLOTS:
         int available = 0;
         for (const QJsonValue &m : snap.value(QStringLiteral("modes")).toArray())
             available += m.toObject().value(QStringLiteral("available")).toBool() ? 1 : 0;
-        QCOMPARE(available, 1); // manual only
+        QCOMPARE(available, 4); // Bypass requires opt-in
 
         auto with = [&sid](QJsonObject o) {
             o.insert(QStringLiteral("session_id"), sid);
             return o;
         };
         QJsonObject r = s.call(QStringLiteral("session/setMode"), with({{QStringLiteral("mode"), QStringLiteral("accept-edits")}}));
-        QVERIFY(r.contains(QStringLiteral("error")));
+        QVERIFY(r.contains(QStringLiteral("result")));
         s.result(QStringLiteral("turn/start"), with({{QStringLiteral("text"), QStringLiteral("Write the file.")}}));
         const auto requested = s.waitMethod("approval/requested");
         QVERIFY(requested);

@@ -139,11 +139,12 @@ bool installSignalPipe()
     return true;
 }
 
-// `licode -p` with Codex: one turn over `codex app-server`, every approval
-// declined (approvalPolicy "never").
+// `licode -p` with Codex: one turn over `codex app-server`, every host
+// approval declined. Auto routes escalations through the automatic reviewer.
 int runCodexHeadless(const Request &req, const RuntimeLaunch &launch, ResultInfo info)
 {
     CodexRunOptions opts;
+    opts.allowBypassPermissions = launch.config.allowBypassPermissions;
     opts.executable = launch.executable;
     opts.workingDirectory = launch.project.launchDir;
     opts.untrustedRoots = launch.codexUntrustedRoots;
@@ -224,6 +225,7 @@ int runCodexHeadless(const Request &req, const RuntimeLaunch &launch, ResultInfo
         if (!outcome->resultText.isEmpty())
             info.resultText = outcome->resultText;
         info.denialsComplete = outcome->denialsComplete;
+        info.planDelivered = outcome->planDelivered;
         if (!outcome->usage.isEmpty())
             info.usage = outcome->usage;
         info.numTurns = 1;
@@ -290,6 +292,7 @@ int runHeadless(const Request &req)
 
     // 8. Run.
     ClaudeRunOptions opts;
+    opts.allowBypassPermissions = launch.config.allowBypassPermissions;
     opts.resumeSessionId = req.resumeId;
     opts.executable = launch.executable;
     opts.workingDirectory = project.launchDir;

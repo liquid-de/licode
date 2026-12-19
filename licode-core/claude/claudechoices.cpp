@@ -56,6 +56,12 @@ QJsonObject ApprovalOption::toJson() const
 QList<ApprovalOption> approvalOptions(const ClaudeApproval &a)
 {
     QList<ApprovalOption> out;
+    if (isQuestionRequest(a)) {
+        if (questionsAnswerable(a))
+            out << ApprovalOption{QLatin1Char('y'), QStringLiteral("Submit answers"), ApprovalChoice::Allow, PermissionMode::Manual};
+        out << ApprovalOption{QLatin1Char('n'), QStringLiteral("Skip"), ApprovalChoice::Deny, PermissionMode::Manual};
+        return out;
+    }
     if (a.runtime == Runtime::Codex) {
         // Codex's decisions "accept" and "decline" (E05-equivalent workflow,
         // approval-accept/approval-decline). "acceptForSession" and execpolicy
@@ -73,13 +79,6 @@ QList<ApprovalOption> approvalOptions(const ClaudeApproval &a)
                                   ApprovalChoice::AllowAndSwitchMode, PermissionMode::AcceptEdits};
         out << ApprovalOption{QLatin1Char('n'), QStringLiteral("keep planning"), ApprovalChoice::Deny,
                               PermissionMode::Manual};
-        return out;
-    }
-    if (a.tool == QLatin1String("AskUserQuestion")) {
-        // Answering through the approval is not verified: decline, and the
-        // person answers in their next message.
-        out << ApprovalOption{QLatin1Char('n'), QStringLiteral("decline (answer in your next message)"),
-                              ApprovalChoice::Deny, PermissionMode::Manual};
         return out;
     }
     out << ApprovalOption{QLatin1Char('y'), QStringLiteral("allow"), ApprovalChoice::Allow, PermissionMode::Manual};

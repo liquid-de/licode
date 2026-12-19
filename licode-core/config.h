@@ -3,6 +3,8 @@
 
 #pragma once
 
+#include "permissionmode.h"
+
 #include <QString>
 #include <QStringList>
 
@@ -53,6 +55,10 @@ QString configDirectory();
 bool isProjectAlwaysTrusted(const QString &projectDirectory, const QString &directory = configDirectory());
 bool setProjectAlwaysTrusted(const QString &projectDirectory, bool trusted, QString *error,
                              const QString &directory = configDirectory());
+
+PermissionMode projectPermissionMode(const QString &projectDirectory, const QString &directory = configDirectory());
+bool saveProjectPermissionMode(const QString &projectDirectory, PermissionMode mode, QString *error,
+                               const QString &directory = configDirectory());
 
 // Why Licode must not read its configuration from `directory` (by default
 // configDirectory()): it is relative or resolves inside the project.

@@ -66,6 +66,17 @@ struct Approval {
     bool requiresUserInteraction = false; // e.g. ExitPlanMode, AskUserQuestion
 };
 
+bool isQuestionRequest(const Approval &approval);
+// A question request Licode can show and answer: a non-empty list of
+// questions, each with its key and options that have labels. Anything else
+// can only be skipped.
+bool questionsAnswerable(const Approval &approval);
+// Custom text is allowed unless the question has options and says
+// "isOther": false (Codex).
+bool questionAllowsCustomText(const QJsonObject &question);
+// Answers are ordered by question, with zero-based option indices or custom text.
+std::optional<QJsonObject> questionAnswers(const Approval &approval, const QJsonArray &answers);
+
 enum class ApprovalChoice {
     Allow,
     Deny,
@@ -83,6 +94,7 @@ struct TurnOutcome {
     // False when the runtime does not report every denial (Codex under
     // approvalPolicy "never" refuses escalations without telling Licode).
     bool denialsComplete = true;
+    bool planDelivered = false;
     QString resultText;   // the turn's final assistant text, redacted
 };
 
@@ -175,13 +187,17 @@ public:
     virtual bool sendPrompt(const QString &text, const QList<PromptAttachment> &attachments = {}) = 0;
     // Idle only. Runs the runtime’s own compaction as an interruptible turn.
     virtual bool requestCompact(QString *error) = 0;
-    // Answers an open approval. Answers for a closed request are dropped.
-    virtual void answer(const QString &requestId, ApprovalChoice choice,
-                        PermissionMode mode = PermissionMode::Manual) = 0;
+    // Answers an open approval. Answers for a closed request, and question
+    // answers that don't fit the request, are dropped: false, nothing sent.
+    virtual bool answer(const QString &requestId, ApprovalChoice choice,
+                        PermissionMode mode = PermissionMode::Manual, const QJsonArray &answers = {}) = 0;
     // Busy: stop the turn and cancel its open approvals. Again: stop the runtime.
     virtual void interrupt() = 0;
     virtual bool requestModel(const QString &value, QString *error) = 0;
     virtual bool requestMode(PermissionMode mode, QString *error) = 0;
+    // The settings opt-in changed while the session runs. Turning it off
+    // refuses later switches to Bypass; it doesn't leave Bypass.
+    virtual void setBypassPermissionsAllowed(bool allowed) = 0;
     virtual bool requestEffort(std::optional<ReasoningEffort> effort, QString *error) = 0;
     virtual bool requestUsage(QString *error) = 0;
     virtual void stop() = 0;

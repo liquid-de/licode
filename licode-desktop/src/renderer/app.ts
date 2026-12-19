@@ -739,8 +739,10 @@ function renderTitlebar(ui: SessionUI | undefined): void {
   title.appendChild(h('span', { class: 'titlebar-session-name' }, visibleText(ui ? sessionTitle(ui) : 'Licode')));
   if (!ui) return;
   const s = ui.snap;
-  if (s.runtime.version_status === 'unverified')
-    title.appendChild(h('span', { class: 'badge warn', tooltip: `${rt(ui)} ${s.runtime.version} is not verified with this Licode` }, 'not verified'));
+  // Newer-than-verified versions are not flagged here (distracting); only
+  // versions Licode has no verification for (older/refused) are.
+  if (s.runtime.version_status === 'refused')
+    title.appendChild(h('span', { class: 'badge warn', tooltip: `${rt(ui)} ${s.runtime.version} is older than the verified versions for this Licode` }, 'not verified'));
   const button = h('button', { class: 'tool-button', tooltip: 'Session actions', 'aria-label': 'Session actions', 'aria-haspopup': 'menu' }, icon('more'));
   button.addEventListener('click', () => showMenu(button, sessionActions(ui), 'end'));
   menuBox.appendChild(button);
@@ -772,7 +774,16 @@ function modelMenu(ui: SessionUI): MenuItem[] {
   // The other runtime's models start a new chat in the same place: one
   // runtime per session.
   const place = s.scratch ? null : s.project.launch_dir;
-  const startElsewhere = (extra: Record<string, unknown>) => (place ? openProject(place, undefined, extra) : newChat(undefined, extra));
+  const startElsewhere = async (extra: Record<string, unknown>) => {
+    // An untouched session is replaced rather than left behind empty. It is
+    // checked after the new chat opens: typing during the wait keeps it.
+    if (place) await openProject(place, undefined, extra);
+    else await newChat(undefined, extra);
+    const old = sessions.get(id);
+    if (!old || current === id) return;
+    const empty = old.snap.turn_count === 0 && old.snap.state === 'idle' && !old.draft.trim() && !old.attachments.length;
+    if (empty) await closeSession(id);
+  };
   if (s.runtime.name === 'claude' && codexUsable && codexModels.length) {
     items.push({ separator: true, label: '' }, { heading: true, label: 'Codex (new chat)' });
     for (const m of codexModels)
@@ -1375,12 +1386,12 @@ async function clearConversation(ui: SessionUI): Promise<void> {
   if (!r.ok) notice(ui, 'error', errorText(r.error));
 }
 
-function promptCommands(runtime: RuntimeName, snap?: SessionSnapshot): PromptCommand[] {
+function promptCommands(snap?: SessionSnapshot): PromptCommand[] {
   const commands: PromptCommand[] = [
     { name: 'compact', description: 'Compact the current context' },
     { name: 'clear', description: 'Start a new conversation' },
   ];
-  if (snap ? snap.modes.some((mode) => mode.mode === 'plan' && mode.available) : runtime === 'claude') {
+  if (!snap || snap.modes.some((mode) => mode.mode === 'plan' && mode.available)) {
     commands.unshift({ name: 'plan', description: 'Switch to Plan mode' });
   }
   for (const command of snap?.commands ?? []) {
@@ -1576,7 +1587,7 @@ function renderComposer(ui: SessionUI): void {
     { label: 'Restricted', checked: !s.trusted, disabled: s.trusted && !canSwitch, run: () => void switchTrust(false) },
     { label: 'Trust project', checked: s.trusted, disabled: !s.trusted && !canSwitch, run: () => void switchTrust(true) },
   ], 'end'));
-  const composer = composerBox(input, h('div', { id: 'session-controls', class: 'session-controls' }), button, promptCommands(s.runtime.name, s), composerPickers(ui), launch, attach.tray);
+  const composer = composerBox(input, h('div', { id: 'session-controls', class: 'session-controls' }), button, promptCommands(s), composerPickers(ui), launch, attach.tray);
   attach.wire(composer);
   box.append(composer);
   renderControls(ui);
@@ -1608,7 +1619,7 @@ function renderWelcome(): void {
     }
   });
   const place = h('div', { class: 'session-controls' }, h('span', { class: 'pill', tooltip: 'Chat without a project. Uses an empty temporary folder that is deleted when the chat closes. Messages go to the selected AI provider.' }, icon('chat'), h('span', null, 'Private chat')));
-  const composer = composerBox(input, place, sendButton(serverDown, send), promptCommands(preferred.runtime), composerPickers(), undefined, attach.tray);
+  const composer = composerBox(input, place, sendButton(serverDown, send), promptCommands(), composerPickers(), undefined, attach.tray);
   attach.wire(composer);
   box.append(composer);
   if (!dialogEl.open) input.focus();
@@ -1707,6 +1718,50 @@ function responseBody(ui: SessionUI): HTMLElement {
   return ui.response.querySelector('.response-body') as HTMLElement;
 }
 
+// Consecutive tool calls fold into one collapsed group: "5 tool calls".
+function addToolCard(ui: SessionUI, card: HTMLElement): void {
+  const body = responseBody(ui);
+  const last = body.lastElementChild as HTMLElement | null;
+  if (last?.classList.contains('tool-group')) {
+    last.querySelector('.tool-group-body')!.appendChild(card);
+    updateToolGroup(last);
+  } else if (last?.classList.contains('tool') && last.dataset.tool) {
+    const group = h(
+      'div',
+      { class: 'tool-group' },
+      h(
+        'details',
+        null,
+        h('summary', null, icon('chevron-right'), h('span', { class: 'tool-name' }), h('span', { class: 'tool-summary' }), h('span', { class: 'tool-state' })),
+        h('div', { class: 'tool-group-body' }),
+      ),
+    );
+    last.replaceWith(group);
+    group.querySelector('.tool-group-body')!.append(last, card);
+    updateToolGroup(group);
+  } else {
+    body.appendChild(card);
+  }
+}
+
+function updateToolGroup(group: HTMLElement | null): void {
+  if (!group) return;
+  const cards = [...group.querySelectorAll<HTMLElement>('.tool-group-body > .tool')];
+  const counts = new Map<string, number>();
+  for (const c of cards) counts.set(c.dataset.tool ?? 'tool', (counts.get(c.dataset.tool ?? 'tool') ?? 0) + 1);
+  const running = cards.filter((c) => c.classList.contains('running')).length;
+  const errors = cards.filter((c) => c.classList.contains('error')).length;
+  group.querySelector('.tool-name')!.textContent = plural(cards.length, 'tool call');
+  group.querySelector('.tool-summary')!.textContent = visibleText([...counts].map(([k, n]) => (n > 1 ? `${k} ×${n}` : k)).join(', '));
+  group.querySelector('.tool-state')!.textContent = running ? '· running…' : errors ? `· ${plural(errors, 'error')}` : '';
+  group.classList.toggle('running', running > 0);
+  group.classList.toggle('error', errors > 0 && !running);
+  if (errors && !group.dataset.opened) {
+    group.dataset.opened = '1';
+    (group.querySelector('details') as HTMLDetailsElement).open = true;
+  }
+}
+
 function toolActivity(tool: string): string {
   switch (tool) {
     case 'Bash': case 'command': return 'Running command…';
@@ -1746,6 +1801,7 @@ function finishActivity(ui: SessionUI): void {
     if (!card.classList.contains('running')) continue;
     card.classList.remove('running');
     card.querySelector('.tool-state')!.textContent = '· ended';
+    updateToolGroup(card.closest<HTMLElement>('.tool-group'));
   }
   ui.tools.clear();
 }
@@ -1850,7 +1906,7 @@ function onEvent(ui: SessionUI, e: SessionEvent): void {
         ),
       );
       ui.tools.set(String(e.tool_use_id ?? ''), card);
-      stickToBottom(ui, () => responseBody(ui).appendChild(card));
+      stickToBottom(ui, () => addToolCard(ui, card));
       break;
     }
     case 'tool_result': {
@@ -1876,6 +1932,7 @@ function onEvent(ui: SessionUI, e: SessionEvent): void {
           card.classList.add('error');
           (card.querySelector('details') as HTMLDetailsElement).open = true;
         }
+        updateToolGroup(card.closest<HTMLElement>('.tool-group'));
       });
       break;
     }
@@ -1977,20 +2034,115 @@ function approvalDetails(ui: SessionUI, a: Approval): Child[] {
   return out;
 }
 
+interface UserQuestion {
+  header?: string;
+  question?: string;
+  multiSelect?: boolean;
+  isSecret?: boolean;
+  isOther?: boolean;
+  options?: { label: string; description?: string }[] | null;
+}
+
+// Mirrors questionsAnswerable() in licode-core: anything else can only be skipped.
+function answerableQuestions(a: Approval): UserQuestion[] | null {
+  const list = a.input.questions;
+  if (!Array.isArray(list) || !list.length) return null;
+  for (const q of list) {
+    if (!q || typeof q !== 'object' || Array.isArray(q)) return null;
+    const options = (q as UserQuestion).options;
+    if (options != null && (!Array.isArray(options)
+      || options.some((o) => !o || typeof o !== 'object' || typeof o.label !== 'string'))) return null;
+    if (!options?.length && !allowsCustomText(q as UserQuestion)) return null;
+  }
+  return list as UserQuestion[];
+}
+
+// Codex "isOther": false with options means only the listed options.
+function allowsCustomText(q: UserQuestion): boolean {
+  return !(q.isOther === false && Array.isArray(q.options) && q.options.length > 0);
+}
+
+function renderQuestions(ui: SessionUI, a: Approval, questions: UserQuestion[], area: HTMLElement): void {
+  const readers: (() => (number | string)[])[] = [];
+  const submit = h('button', { class: 'primary', disabled: true }, 'Submit answers');
+  const update = () => { submit.disabled = !readers.every((read) => read().length > 0); };
+  const fields = questions.map((question, index) => {
+    const field = h('fieldset', { class: 'question' },
+      h('legend', null, visibleText(String(question.header ?? ''))),
+      h('div', { class: 'question-text' }, visibleText(String(question.question ?? ''))));
+    const choices = (question.options ?? []).map((option) => {
+      const input = h('input', { type: question.multiSelect ? 'checkbox' : 'radio' });
+      input.name = `question-${index}`;
+      field.append(h('label', { class: 'question-option' }, input,
+        h('span', null, h('strong', null, visibleText(option.label)),
+          option.description ? h('span', { class: 'muted' }, visibleText(String(option.description))) : null)));
+      input.addEventListener('change', () => {
+        if (!question.multiSelect && custom) custom.value = '';
+        update();
+      });
+      return input;
+    });
+    let custom: HTMLInputElement | null = null;
+    if (allowsCustomText(question)) {
+      const text = h('input', { type: question.isSecret ? 'password' : 'text', class: 'question-custom',
+        'aria-label': `Custom answer for ${String(question.header ?? '')}` });
+      text.placeholder = choices.length ? 'Other answer…' : 'Your answer…';
+      text.addEventListener('input', () => {
+        if (!question.multiSelect && text.value.trim()) choices.forEach((choice) => { choice.checked = false; });
+        update();
+      });
+      field.append(text);
+      custom = text;
+    }
+    readers.push(() => {
+      const result: (number | string)[] = choices.flatMap((choice, i) => choice.checked ? [i] : []);
+      if (custom?.value.trim()) result.push(custom.value);
+      return result;
+    });
+    return field;
+  });
+  const skip = h('button', null, 'Skip');
+  const send = async (decision: string) => {
+    submit.disabled = skip.disabled = true;
+    const r = await call('approval/answer', { session_id: ui.snap.session_id, request_id: a.request_id,
+      decision, ...(decision === 'allow' ? { answers: readers.map((read) => read()) } : {}) });
+    if (!r.ok) {
+      notice(ui, 'error', `Question: ${errorText(r.error)}`);
+      skip.disabled = false;
+      update();
+    }
+  };
+  submit.addEventListener('click', () => void send('allow'));
+  skip.addEventListener('click', () => void send('deny'));
+  area.append(h('section', { class: 'approval question-card', 'data-question-id': a.request_id, role: 'region', 'aria-label': 'Questions from ' + rt(ui) },
+    h('div', { class: 'approval-title' }, `${rt(ui)} has questions`),
+    h('div', { class: 'approval-body' }, ...fields),
+    h('div', { class: 'button-row' }, skip, submit)));
+}
+
 function renderApproval(ui: SessionUI): void {
   const area = document.getElementById('approval-area');
   if (!area || ui.snap.session_id !== current) return;
+  const a = ui.approvals[0];
+  if (a && area.firstElementChild?.getAttribute('data-question-id') === a.request_id) return;
   clear(area);
   updateEmpty(ui);
-  const a = ui.approvals[0];
   if (!a) return;
+  const isQuestion = a.tool === 'AskUserQuestion' || a.tool === 'request_user_input';
+  const questions = isQuestion ? answerableQuestions(a) : null;
+  if (questions) {
+    renderQuestions(ui, a, questions, area);
+    return;
+  }
   const answer = async (o: ApprovalOption) => {
     const params: Record<string, unknown> = { session_id: ui.snap.session_id, request_id: a.request_id, decision: o.decision };
     if (o.mode) params.mode = o.mode;
     const r = await call('approval/answer', params);
     if (!r.ok) notice(ui, 'error', `Approval: ${errorText(r.error)}`);
   };
-  const buttons = a.options.map((o) =>
+  // A question Licode can't show can only be skipped.
+  const options = isQuestion ? a.options.filter((o) => o.decision === 'deny') : a.options;
+  const buttons = options.map((o) =>
     h(
       'button',
       {

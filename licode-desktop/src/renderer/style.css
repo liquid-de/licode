@@ -336,14 +336,18 @@ pre.md-code { margin: 0; padding: 6px 18px 14px; overflow-x: auto; line-height: 
 
 /* Tool calls: quiet status lines that open to show their input and result. */
 .tool { font-size: 13px; }
-.tool > details > summary {
+.tool > details > summary, .tool-group > details > summary {
   list-style: none; display: flex; align-items: center; gap: 6px; min-width: 0; cursor: pointer;
   color: var(--muted); padding: 2px 0; width: fit-content; max-width: 100%;
 }
-.tool > details > summary::-webkit-details-marker { display: none; }
-.tool > details > summary:hover { color: var(--text); }
-.tool > details > summary .icon { width: 13px; height: 13px; transition: transform 0.12s; }
-.tool > details[open] > summary .icon-chevron-right { transform: rotate(90deg); }
+.tool > details > summary::-webkit-details-marker, .tool-group > details > summary::-webkit-details-marker { display: none; }
+.tool > details > summary:hover, .tool-group > details > summary:hover { color: var(--text); }
+.tool > details > summary .icon, .tool-group > details > summary .icon { width: 13px; height: 13px; transition: transform 0.12s; }
+.tool > details[open] > summary .icon-chevron-right, .tool-group > details[open] > summary .icon-chevron-right { transform: rotate(90deg); }
+.tool-group { font-size: 13px; }
+.tool-group-body { margin: 2px 0 2px 6px; padding-left: 12px; border-left: 1px solid var(--border, rgba(128, 128, 128, 0.25)); display: flex; flex-direction: column; }
+.tool-group.error .tool-state { color: var(--danger); }
+.tool-group.running .tool-name { color: var(--muted); }
 .tool-name { font-weight: 500; flex: none; color: var(--text); }
 .tool-summary { font-family: var(--mono); font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
 .tool-state { flex: none; font-size: 12px; }
@@ -729,3 +733,14 @@ dialog.editor .dialog-body { flex: 1; min-height: 0; display: flex; flex-directi
 .ctx-footer .spacer { flex: 1; }
 .ctx-delete { display: inline-flex; align-items: center; gap: 5px; margin-right: auto; }
 .ctx-delete .icon { width: 14px; height: 14px; }
+
+
+.question-card { max-height: min(60vh, 620px); }
+.question { border: 0; padding: 0; margin: 0 0 12px; min-width: 0; }
+.question legend { font-weight: 600; margin-bottom: 5px; }
+.question-text { margin-bottom: 8px; }
+.question-option { display: flex; align-items: flex-start; gap: 8px; padding: 7px 9px; border: 1px solid var(--border); border-radius: 6px; margin-bottom: 5px; cursor: pointer; }
+.question-option > span { display: grid; gap: 3px; }
+.question-option:has(input:checked) { border-color: var(--accent); }
+.question-option input { margin-top: 3px; flex: none; }
+.question-custom { width: 100%; background: var(--surface); color: var(--text); border: 1px solid var(--border); border-radius: 6px; padding: 7px 9px; }

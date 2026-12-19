@@ -27,10 +27,12 @@ struct CodexRunOptions {
     // `[projects]` trust list that contains it (codexUserTrustedRoots()).
     QStringList untrustedRoots;
     PermissionMode mode = PermissionMode::Manual;
+    bool allowBypassPermissions = false;
     QString model;                         // empty: Codex's default
+    bool requireListedModel = false;       // Explicit model IDs for agent-launched workers.
     QString systemPrompt;
     std::optional<ReasoningEffort> effort; // nullopt: Codex's default
-    // Headless (`licode -p`): approvalPolicy "never", every request denied.
+    // Headless (`licode -p`): every host approval request is denied.
     bool headless = false;
     // Account-only query: initialize and list models without starting a thread.
     bool usageOnly = false;
@@ -84,10 +86,11 @@ public:
     void start() override;
     bool sendPrompt(const QString &text, const QList<PromptAttachment> &attachments = {}) override;
     bool requestCompact(QString *error) override;
-    void answer(const QString &requestId, ApprovalChoice choice, PermissionMode mode = PermissionMode::Manual) override;
+    bool answer(const QString &requestId, ApprovalChoice choice, PermissionMode mode = PermissionMode::Manual, const QJsonArray &answers = {}) override;
     void interrupt() override;
     bool requestModel(const QString &value, QString *error) override;
     bool requestMode(PermissionMode mode, QString *error) override;
+    void setBypassPermissionsAllowed(bool allowed) override;
     bool requestEffort(std::optional<ReasoningEffort> effort, QString *error) override;
     bool requestUsage(QString *error) override;
     void stop() override;
@@ -112,6 +115,7 @@ private:
         QString method;
         QString turnId;
         Approval approval;
+        QJsonObject rawInput;
     };
 
     void onStdout();
@@ -139,6 +143,7 @@ private:
     void endSession(int exitCode, const QString &message);
 
     CodexRunOptions m_options;
+    bool m_planModeActive = false;
     QProcess m_process;
     SessionRecord m_record;
     LineSplitter m_lines;
@@ -156,10 +161,12 @@ private:
     bool m_effortChanged = false;
     QList<ModelInfo> m_models;
     bool m_modelsReported = false;
+    QSet<QString> m_modelCursors; // model/list pages already requested
     QString m_runtimeVersion;
     QString m_threadId;
     QString m_turnId;
     QString m_lastAgentText;
+    QString m_lastPlan;
     QJsonObject m_lastUsage;
     QJsonObject m_lastError;
     QMap<int, QString> m_pendingRequests; // our request id -> purpose

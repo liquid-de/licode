@@ -151,7 +151,8 @@ QJsonObject codexInitializeRequest(int id)
 {
     return {{QStringLiteral("id"), id},
             {QStringLiteral("method"), method(codex::kInitialize)},
-            {QStringLiteral("params"), QJsonObject{{QStringLiteral("clientInfo"),
+            {QStringLiteral("params"), QJsonObject{{QStringLiteral("capabilities"), QJsonObject{{QStringLiteral("experimentalApi"), true}}},
+                                                    {QStringLiteral("clientInfo"),
                                                     QJsonObject{{QStringLiteral("name"), QStringLiteral("licode")},
                                                                 {QStringLiteral("title"), QStringLiteral("Licode")},
                                                                 {QStringLiteral("version"),
@@ -178,13 +179,16 @@ QJsonObject codexThreadConfig(const QStringList &untrustedRoots)
 QJsonObject codexThreadParams(const CodexRunOptions &o)
 {
     const CodexModeSupport support = codexModeSupport(o.mode, !o.headless);
+    QJsonObject config = codexThreadConfig(o.untrustedRoots);
+    if (!o.headless)
+        config.insert(QStringLiteral("features"), QJsonObject{{QStringLiteral("default_mode_request_user_input"), true}});
     QJsonObject p{{QStringLiteral("cwd"), o.workingDirectory},
                   {QStringLiteral("approvalPolicy"), support.approvalPolicy},
                   {QStringLiteral("approvalsReviewer"), QStringLiteral("user")},
                   // Never "workspace-write" here: E04, it persists folder trust.
                   {QStringLiteral("sandbox"), QStringLiteral("read-only")},
                   {QStringLiteral("ephemeral"), true},
-                  {QStringLiteral("config"), codexThreadConfig(o.untrustedRoots)}};
+                  {QStringLiteral("config"), config}};
     if (!o.model.isEmpty())
         p.insert(QStringLiteral("model"), o.model);
     if (!o.systemPrompt.isEmpty())
@@ -263,6 +267,10 @@ void CodexSession::start()
     if (m_state != State::NotStarted)
         return;
     m_state = State::Starting;
+    if (m_options.mode == PermissionMode::Bypass && !m_options.allowBypassPermissions) {
+        endSession(ExitPermissionFailure, QStringLiteral("Bypass permissions requires the settings opt-in"));
+        return;
+    }
     const CodexModeSupport support = codexModeSupport(m_options.mode, !m_options.headless);
     if (!support.supported) {
         m_endCode = ExitModeUnsupported;
@@ -393,9 +401,25 @@ void CodexSession::handleResponse(const QJsonObject &message)
         return;
     }
     if (purpose == QLatin1String("models")) {
-        if (!isError) {
-            m_models = parseCodexModelList(result);
-            m_modelsReported = true;
+        if (!isError && result.value(QStringLiteral("data")).isArray()) {
+            m_models.append(parseCodexModelList(result));
+            const QString cursor = str(result, "nextCursor");
+            // A repeated cursor, or more pages than any real list needs, is
+            // a broken list: the models stay unreported.
+            constexpr qsizetype kMaxModelPages = 32;
+            const bool broken = !cursor.isEmpty()
+                && (m_modelCursors.contains(cursor) || m_modelCursors.size() + 1 >= kMaxModelPages);
+            if (!cursor.isEmpty() && !broken) {
+                m_modelCursors.insert(cursor);
+                sendRequest(method(codex::kModelList), {{QStringLiteral("cursor"), cursor}}, QStringLiteral("models"));
+                return;
+            }
+            if (broken)
+                m_models.clear();
+            else
+                m_modelsReported = true;
+        } else {
+            m_models.clear();
         }
         if (m_state == State::Starting) {
             if (m_options.usageOnly) {
@@ -403,6 +427,19 @@ void CodexSession::handleResponse(const QJsonObject &message)
                 m_state = State::Idle;
                 emit ready();
                 return;
+            }
+            if (m_options.requireListedModel && !m_model.isEmpty()) {
+                bool offered = false;
+                for (const ModelInfo &model : m_models)
+                    offered |= model.value == m_model;
+                if (!offered) {
+                    const QString reason = m_modelsReported
+                        ? QStringLiteral("\"%1\" is not one of the models Codex offers").arg(Redactor::redact(m_model))
+                        : QStringLiteral("Codex did not report which models it offers");
+                    fail(ExitBackendUnavailable, QStringLiteral("model_unavailable"),
+                         reason + QStringLiteral(". Run the Licode session models action or omit model to use the default."));
+                    return;
+                }
             }
             if (!m_options.extraSkillRoots.isEmpty())
                 sendRequest(method(codex::kSkillsExtraRootsSet),
@@ -486,6 +523,7 @@ void CodexSession::handleResponse(const QJsonObject &message)
             emit turnFinished(o);
             return;
         }
+        m_planModeActive = m_options.mode == PermissionMode::Plan;
         const QString turnId = str(result.value(QStringLiteral("turn")).toObject(), "id");
         if (m_turnId.isEmpty())
             m_turnId = turnId;
@@ -599,12 +637,15 @@ void CodexSession::handleItem(bool completed, const QJsonObject &item)
         }
         return;
     }
-    if (type == QLatin1String("agentMessage")) {
+    if (type == QLatin1String("agentMessage") || type == QLatin1String("plan")) {
         if (!completed)
             return;
         flushDeltas();
         const QString text = Redactor::redact(str(item, "text"));
-        m_lastAgentText = text;
+        if (type == QLatin1String("plan"))
+            m_lastPlan = text;
+        else
+            m_lastAgentText = text;
         record(EventType::Text, {{QStringLiteral("text"), text},
                                  {QStringLiteral("message_id"), id},
                                  {QStringLiteral("streamed"), m_deltaSeen}});
@@ -693,6 +734,10 @@ void CodexSession::handleServerRequest(const QJsonObject &message)
         if (!str(params, "grantRoot").isEmpty())
             a.otherSuggestions << QStringLiteral("write access under %1 for the rest of the session")
                                       .arg(Redactor::redact(str(params, "grantRoot")));
+    } else if (name == QLatin1String("item/tool/requestUserInput")) {
+        a.tool = QStringLiteral("request_user_input");
+        a.requiresUserInteraction = true;
+        a.input = Redactor::redact(QJsonObject{{QStringLiteral("questions"), params.value(QStringLiteral("questions"))}}).toObject();
     } else if (name == QLatin1String(codex::kMcpElicitation)
                && params.value(QStringLiteral("_meta")).toObject().value(QStringLiteral("codex_approval_kind")).toString()
                    == QLatin1String("mcp_tool_call")) {
@@ -700,8 +745,8 @@ void CodexSession::handleServerRequest(const QJsonObject &message)
         a.description = Redactor::redact(str(params, "message")).left(500);
         a.input = Redactor::redact(params.value(QStringLiteral("_meta"))).toObject();
     } else {
-        // Anything else Licode does not answer for the person: user-input
-        // questions, permission grants, dynamic tools, token refresh,
+        // Anything else Licode does not answer for the person: permission
+        // grants, dynamic tools, token refresh,
         // attestation, legacy approvals.
         record(EventType::Raw, {{QStringLiteral("runtime"), QStringLiteral("codex")},
                                 {QStringLiteral("runtime_type"), QString(QStringLiteral("request/") + name)},
@@ -714,7 +759,9 @@ void CodexSession::handleServerRequest(const QJsonObject &message)
     }
 
     auto declineNow = [&](const QString &reason, const QString &decidedBy) {
-        if (a.tool == QLatin1String("mcp_tool"))
+        if (isQuestionRequest(a))
+            reply(rpcId, {{QStringLiteral("answers"), QJsonObject{}}});
+        else if (a.tool == QLatin1String("mcp_tool"))
             reply(rpcId, {{QStringLiteral("action"), QStringLiteral("decline")}});
         else
             reply(rpcId, {{QStringLiteral("decision"), QStringLiteral("decline")}});
@@ -729,12 +776,16 @@ void CodexSession::handleServerRequest(const QJsonObject &message)
         declineNow(QStringLiteral("no active turn"), QStringLiteral("licode"));
         return;
     }
+    if (m_options.mode == PermissionMode::Plan && !isQuestionRequest(a)) {
+        declineNow(QStringLiteral("Plan mode does not permit escalation"), QStringLiteral("licode"));
+        return;
+    }
     if (m_options.headless) {
         declineNow(QStringLiteral("headless runs cannot ask for approval"), QStringLiteral("licode"));
         return;
     }
     a.requestId = QStringLiteral("codex-%1").arg(m_nextApproval++);
-    m_open.insert(a.requestId, OpenRequest{rpcId, name, str(params, "turnId"), a});
+    m_open.insert(a.requestId, OpenRequest{rpcId, name, str(params, "turnId"), a, params});
     record(EventType::ApprovalRequested, {{QStringLiteral("request_id"), a.requestId},
                                           {QStringLiteral("tool"), a.tool},
                                           {QStringLiteral("tool_use_id"), a.toolUseId},
@@ -751,16 +802,24 @@ QList<Approval> CodexSession::openApprovals() const
     return out;
 }
 
-void CodexSession::answer(const QString &requestId, ApprovalChoice choice, PermissionMode)
+bool CodexSession::answer(const QString &requestId, ApprovalChoice choice, PermissionMode, const QJsonArray &answers)
 {
     if (!m_open.contains(requestId) || m_state != State::Busy)
-        return; // closed already: a late answer is never sent
-    const OpenRequest r = m_open.take(requestId);
+        return false; // closed already: a late answer is never sent
+    const OpenRequest r = m_open.value(requestId);
     const bool allow = choice != ApprovalChoice::Deny;
-    if (r.approval.tool == QLatin1String("mcp_tool"))
+    if (isQuestionRequest(r.approval)) {
+        Approval raw = r.approval;
+        raw.input = r.rawInput;
+        const auto decoded = questionAnswers(raw, answers);
+        if (allow && !decoded)
+            return false;
+        reply(r.rpcId, {{QStringLiteral("answers"), allow ? *decoded : QJsonObject{}}});
+    } else if (r.approval.tool == QLatin1String("mcp_tool"))
         reply(r.rpcId, {{QStringLiteral("action"), allow ? QStringLiteral("accept") : QStringLiteral("decline")}});
     else
         reply(r.rpcId, {{QStringLiteral("decision"), allow ? QStringLiteral("accept") : QStringLiteral("decline")}});
+    m_open.remove(requestId);
     QJsonObject d{{QStringLiteral("request_id"), requestId},
                   {QStringLiteral("tool"), r.approval.tool},
                   {QStringLiteral("tool_use_id"), r.approval.toolUseId},
@@ -773,6 +832,13 @@ void CodexSession::answer(const QString &requestId, ApprovalChoice choice, Permi
         record(EventType::ApprovalDenied, d);
     }
     emit approvalClosed(requestId, allow ? QStringLiteral("allowed") : QStringLiteral("denied"));
+    return true;
+}
+
+void CodexSession::setBypassPermissionsAllowed(bool allowed)
+{
+    // The sandbox is chosen per turn, so the opt-in applies from the next one.
+    m_options.allowBypassPermissions = allowed;
 }
 
 void CodexSession::closeApprovals(const QString &reason)
@@ -794,6 +860,7 @@ void CodexSession::beginTurn(const QString &text, bool compact, const QList<Prom
     m_turnDenials = 0;
     m_turnId.clear();
     m_lastAgentText.clear();
+    m_lastPlan.clear();
     m_lastUsage = {};
     m_lastError = {};
     m_deltaSeen = false;
@@ -826,7 +893,19 @@ bool CodexSession::sendPrompt(const QString &text, const QList<PromptAttachment>
                        {QStringLiteral("input"), input},
                        // Granted per turn, never at thread start (E04).
                        {QStringLiteral("approvalPolicy"), support.approvalPolicy},
+                       {QStringLiteral("approvalsReviewer"), m_options.mode == PermissionMode::Auto
+                            ? QStringLiteral("auto_review") : QStringLiteral("user")},
                        {QStringLiteral("sandboxPolicy"), QJsonObject{{QStringLiteral("type"), support.sandbox}}}};
+    if (m_options.mode == PermissionMode::Plan || m_planModeActive) {
+        const bool plan = m_options.mode == PermissionMode::Plan;
+        QJsonObject settings{{QStringLiteral("model"), m_model},
+                             {QStringLiteral("reasoning_effort"), m_effort ? QJsonValue(reasoningEffortName(*m_effort)) : QJsonValue::Null},
+                             {QStringLiteral("developer_instructions"), QJsonValue::Null}};
+        params.insert(QStringLiteral("collaborationMode"), QJsonObject{{QStringLiteral("mode"), plan ? QStringLiteral("plan") : QStringLiteral("default")},
+                                                                       {QStringLiteral("settings"), settings}});
+        if (plan)
+            m_planModeActive = true;
+    }
     if (!m_turnModel.isEmpty())
         params.insert(QStringLiteral("model"), m_turnModel);
     if (m_effortChanged && m_effort)
@@ -856,7 +935,8 @@ void CodexSession::finishTurn(const QJsonObject &turn)
     const QString status = str(turn, "status");
     TurnOutcome o;
     o.usage = m_lastUsage;
-    o.resultText = m_lastAgentText;
+    o.resultText = m_lastPlan.isEmpty() ? m_lastAgentText : m_lastPlan;
+    o.planDelivered = !m_lastPlan.isEmpty();
     QJsonObject completed{{QStringLiteral("status"), status}, {QStringLiteral("turn_id"), str(turn, "id")}};
     if (status == QLatin1String("completed")) {
         o.status = QStringLiteral("success");
@@ -884,7 +964,8 @@ void CodexSession::finishTurn(const QJsonObject &turn)
     o.denials = m_turnDenials;
     // Under approvalPolicy "never" Codex refuses escalations without a
     // request, so Licode cannot list them (docs/design.md, open check 3).
-    o.denialsComplete = !m_options.headless;
+    o.denialsComplete = !m_options.headless && m_options.mode != PermissionMode::Auto
+        && m_options.mode != PermissionMode::Plan && m_options.mode != PermissionMode::Bypass;
     record(EventType::TurnCompleted, completed);
     if (!m_lastUsage.isEmpty())
         record(EventType::Usage, m_lastUsage);
@@ -958,10 +1039,25 @@ bool CodexSession::requestModel(const QString &value, QString *error)
 
 bool CodexSession::requestMode(PermissionMode mode, QString *error)
 {
-    const CodexModeSupport s = codexModeSupport(mode, !m_options.headless);
-    if (error)
-        *error = s.supported ? QStringLiteral("already in %1").arg(permissionModeName(mode)) : s.reason;
-    return false;
+    auto refuse = [error](const QString &why) {
+        if (error)
+            *error = why;
+        return false;
+    };
+    if (m_state != State::Idle)
+        return refuse(QStringLiteral("the permission mode can change only between turns"));
+    if (mode == PermissionMode::Bypass && !m_options.allowBypassPermissions)
+        return refuse(QStringLiteral("Bypass permissions requires the settings opt-in"));
+    const CodexModeSupport support = codexModeSupport(mode, !m_options.headless);
+    if (!support.supported)
+        return refuse(support.reason);
+    if (mode == m_options.mode)
+        return refuse(QStringLiteral("already in %1").arg(permissionModeName(mode)));
+    m_options.mode = mode;
+    record(EventType::ModeChanged, {{QStringLiteral("mode"), permissionModeName(mode)},
+                                    {QStringLiteral("applies"), QStringLiteral("next_turn")}});
+    emit modeChanged(mode);
+    return true;
 }
 
 QList<ReasoningEffort> CodexSession::supportedEfforts() const
