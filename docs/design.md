@@ -258,6 +258,74 @@ Delegation tool calls go through the parent's normal approval path: Claude `can_
 | Codex `dynamicTools` | Experimental API | Stable release |
 | Runtime-native sub-agents (Claude Task, Codex `multi_agent_v1`) | They bypass Licode's supervision, approvals routing and usage accounting. Codex offers `multi_agent_v1` to the model by default. | Find a switch to turn them off, or surface them as children. Open. |
 
+## 6. Proposed: Chat and Code, and context across providers
+
+**Status: proposed 2026-12-19, not decided.** Discussed with the user; the shape below is agreed in outline, and the open points at the end need answers before it moves into a milestone.
+
+### Two modes: Chat and Code
+
+The desktop gets a Chat/Code switch at the top left of the window.
+
+- **Chat** is for quick questions and conversations that aren't about a project. It has no folder, no file or shell tools, no project brief and no memory carried between chats. Chat history is kept in its own list, under the same storage and privacy rules as code sessions (0.3).
+- **Code** works only inside a project environment, which the user creates first (see below). Everything Licode does today belongs here.
+- The boundary is a safety line as much as a layout: nothing typed in Chat can reach files, and Code always starts from a trust decision.
+
+**Running Chat before the native engine.** Through Claude Code or Codex, a chat runs in an empty temporary folder with tools turned off, and still carries the agent's large built-in system prompt, so each message costs more than on claude.ai or ChatGPT. With the 1.0 native engine Chat talks to the provider APIs and local models directly, which is cheaper and passes real message history. Whether Chat ships before 1.0 is open.
+
+### Code environments
+
+A project environment bundles what a code session needs, set up once through a first-run flow:
+
+- folder or repository, with branch or worktree;
+- trust state (restricted, or trusted with approved entries);
+- default provider, model and permission mode;
+- the project brief and memory (below);
+- later: an environment profile, connectors, a remote or cloud host.
+
+Setting up an environment can seed the project brief from existing `CLAUDE.md` or `AGENTS.md` files, only with the user's consent and through the trust rules.
+
+### Shared project context in Code (cheap provider switching)
+
+Switching provider inside a code session never replays the transcript. Instead:
+
+1. **Project brief.** One short (about 1–2k tokens), user-editable brief per project (Git root or folder, plus branch or worktree): conventions, architecture notes, build and test commands, and decisions to keep. Every session in the project gets it as the same byte-stable prefix of its system prompt: Claude through `--append-system-prompt-file`, Codex through developer instructions. Identical bytes hit each provider's prompt cache after the first turn in a cache window. Delivering it uses the same mechanism as the open "instruction delivery for Trust project" check, which unblocks both.
+2. **Handoff packet, computed by Licode at no model cost** from the canonical events: the goal, files changed with line counts from the Session diff (paths only, never contents), commands run with pass/fail, approvals and the current mode, and the user's last two or three messages verbatim. Typically 300–800 tokens. The new model re-reads files it needs with its own tools.
+3. **Optional rolling notes:** a short state-of-work note updated at turn boundaries by a cheap model, so a switch carries the reasoning too and never depends on the outgoing provider (which may be out of quota). Off for temporary sessions.
+4. **Depth chosen at switch time:** Light (brief + packet, the default), Notes (+ rolling notes), Full (transcript replay, rarely worth it).
+5. **Within one provider**, Licode resumes the runtime's own session, which costs nothing extra; handoffs happen only across providers.
+
+The brief and notes are stored by Licode (0600, redacted), never in `~/.claude` or `~/.codex`, and are viewable and editable in the side panel's Memory section. Temporary sessions write none of it. Usage events show what each switch cost.
+
+### Switching model in a chat
+
+Chats carry no project context, so a switch carries the conversation itself:
+
+- **Only between turns.** A switch is never offered while an answer is streaming.
+- **Always confirmed.** A dialog shows what carries over and its cost before anything is sent: "the whole chat (3.1k tokens)" or "a summary plus your last 3 messages (~700 tokens)". It notes when earlier details may be shortened, and which model writes the summary. Choices: **Switch**, **Switch and start fresh** (nothing carried) and **Cancel**.
+- **Automatic choice, shown in the dialog and changeable there:** a chat under a threshold (about 4–8k tokens, to tune) is replayed verbatim; a longer one keeps its last few turns verbatim and replaces the rest with a summary.
+- **Who summarises:** the outgoing model when it is available; otherwise, or when it is out of quota, a cheap model (Haiku, a GPT mini, later a local model). A rolling summary may be kept once a chat passes the threshold, so a switch is instant.
+- **Through the runtimes**, the carried history arrives as one packed user message ("Earlier conversation: …"), because Claude Code and Codex accept no injected turns. With the native engine it is passed as real message history.
+
+### Compact
+
+**In Chat:** a **Compact** action shrinks a long chat without switching model. It reuses the switch's summary step: the last few messages stay verbatim and the rest becomes a summary, written by the current model or a cheap one. A preview shows the result and the tokens saved before anything changes. The chat list keeps the full original, so compacting changes only what is sent to the model from then on.
+
+**In Code** the runtime owns the conversation, so Licode uses the runtime's own compaction where it is verified, and its handoff where it is not:
+
+- **Runtime compaction.** Codex has `thread/compact/start` (present in the 0.177.4 schema, not yet exercised). Claude Code compacts on `/compact` and automatically near the context limit; whether `/compact` works over stream-json, and how its boundary message looks, is not recorded. Each needs a Phase 0-style check before Licode offers it. Once verified, a **Compact** action and `/compact` in the terminal call it, and Licode shows the runtime's compaction as an event in the transcript.
+- **Fresh session from a handoff.** When runtime compaction is unavailable or not wanted, Licode can start a new runtime session in the same environment, seeded with the project brief and the handoff packet. This costs no model tokens to produce: the same packet used to switch providers, used here to switch to a fresh context on the same model.
+- **The Session diff and the transcript Licode shows are unaffected** by either: compaction changes only what the model keeps in context.
+
+### Open points
+
+1. Does Chat ship before 1.0 (through the runtimes, at their cost per message) or with the native engine?
+2. The replay threshold and the number of verbatim turns kept, measured on real chats.
+
+Decided 2026-12-19:
+
+- **A chat can be turned into a code session:** the user attaches it to a project environment (or creates one), and the conversation carries over as a handoff through the same confirmed, previewed switch. From then on it is a code session with the environment's trust, tools and brief.
+- **No Chat in the terminal:** `licode` stays code-only; Chat is a desktop feature.
+
 ## Open checks
 
 ### 0.1a implementation notes

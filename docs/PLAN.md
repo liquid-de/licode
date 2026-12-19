@@ -305,6 +305,15 @@ The model picker reports Claude Code's own login status and Licode's ChatGPT con
 
 Add SQLite session index and JSONL event logs, project sidebar, resume/fork, git worktree sessions, linked cross-runtime handoff, and KNotifications for approvals and completion. Add Privacy & Storage settings, storage usage, temporary sessions and deletion controls. Verify file permissions, check that temporary sessions leave no Licode history, and confirm deleted content disappears from search after restart.
 
+### Chat mode and cross-provider context (proposed)
+
+Proposed, not yet scheduled; the full proposal is in [design.md §6](design.md#6-proposed-chat-and-code-and-context-across-providers). It depends on 0.3 session storage:
+
+- a Chat/Code switch in the desktop. Chat has no folder and no tools, keeps its own history, and switches model only between turns, after a confirmation that previews what carries over and its token cost. Code requires a project environment (folder, branch, trust, default provider and model, project brief);
+- a chat can be turned into a code session by attaching it to an environment. The terminal stays code-only, with no chat mode;
+- a Compact action in chats (summary plus recent messages, previewed) and in Code (the runtime's own compaction once verified, or a fresh session seeded from the handoff packet);
+- in Code, provider switches carry a cached project brief plus a handoff packet Licode builds from its own event record, instead of replaying transcripts.
+
 ## Phase 4: 1.0 native engine core
 
 Extend shared redaction with custom patterns and add optional Developer mode disk diagnostics. Verify seven-day expiry, manual clearing and the temporary-session override.
