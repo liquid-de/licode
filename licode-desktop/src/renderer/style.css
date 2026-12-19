@@ -445,6 +445,10 @@ span.pill { cursor: default; }
   width: 32px; height: 32px; border-radius: 50%; padding: 0; flex: none; border: 0;
   display: inline-flex; align-items: center; justify-content: center;
 }
+.dictation-control { display: flex; align-items: center; gap: 6px; min-width: 0; }
+.dictation-status:empty { display: none; }
+.dictation-status { font-size: 11.5px; color: var(--muted); max-width: 220px; overflow-wrap: anywhere; }
+.round-button.dictation[aria-pressed="true"] { color: #e85c5c; background: color-mix(in srgb, #e85c5c 15%, var(--panel)); }
 .round-button.send { background: var(--accent); color: var(--accent-text); }
 .round-button.send:hover:not(:disabled) { background: color-mix(in srgb, #fff 10%, var(--accent)); }
 .round-button.send:disabled { background: color-mix(in srgb, var(--text) 14%, var(--bg)); color: var(--bg); opacity: 1; }

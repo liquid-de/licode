@@ -26,6 +26,7 @@ const bridge: LicodeBridge = {
   windowControl: (action) => ipcRenderer.invoke('licode:windowControl', String(action)),
   copyText: (text) => ipcRenderer.invoke('licode:copyText', String(text)),
   clipboardFiles: () => ipcRenderer.invoke('licode:clipboardFiles'),
+  transcribeAudio: (audio) => ipcRenderer.invoke('licode:transcribeAudio', audio),
 };
 
 contextBridge.exposeInMainWorld('licode', Object.freeze(bridge));

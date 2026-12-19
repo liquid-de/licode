@@ -126,7 +126,11 @@ and under your KDE title bar buttons:
   shows a greeting with the composer in the middle.
 - **Composer**: a rounded box with the permission mode as a pill and a round
   send button (stop while a turn runs; `Esc` interrupts). Approval cards
-  appear above it.
+  appear above it. Click the microphone, speak, then click it again to
+  transcribe into the editable prompt. Dictation runs locally using `ffmpeg`
+  and `whisper-cli` (whisper.cpp) on PATH. Set `LICODE_WHISPER_MODEL` to a
+  multilingual Whisper model file, or place `ggml-base.bin` in
+  `$XDG_DATA_HOME/licode/` (defaults to `~/.local/share/licode/`).
 - **Title bar**: the traffic lights, the sidebar button and the session name, with session actions, New chat and the **Session panel**
   (`Ctrl+Shift+B`), described below. It starts hidden. The composer has model
   and reasoning effort selectors; switching runtimes starts a new chat.

@@ -18,6 +18,7 @@ const PATHS: Record<string, string[]> = {
   ],
   chevron: ['M8 10l4 4 4-4'],
   more: ['M6 12h.01', 'M12 12h.01', 'M18 12h.01'],
+  microphone: ['M9 5a3 3 0 0 1 6 0v7a3 3 0 0 1-6 0z', 'M6 11v1a6 6 0 0 0 12 0v-1', 'M12 18v4', 'M9 22h6'],
   send: ['M12 18V6', 'M7 11l5-5 5 5'],
   stop: ['M8 8h8v8H8z'],
   close: ['M7 7l10 10', 'M17 7L7 17'],

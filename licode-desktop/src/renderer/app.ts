@@ -42,6 +42,7 @@ import { icon } from './icons';
 import { modelIcon, runtimeIcon } from './modelicons';
 import { TitleBar } from './titlebar';
 import { commandInput } from './promptcommands';
+import { cancelDictation, dictationControl } from './dictation';
 import { hideTooltip, initTooltips } from './tooltip';
 
 declare global {
@@ -1461,7 +1462,7 @@ function composerBox(input: HTMLTextAreaElement, controls: HTMLElement, button: 
   };
   input.addEventListener('input', fit);
   requestAnimationFrame(fit);
-  return h('div', { class: 'composer-box' }, tray ?? null, commandInput(input, commands), h('div', { class: 'composer-tools' }, controls, launch ?? null, h('div', { class: 'composer-right' }, pickers, button)));
+  return h('div', { class: 'composer-box' }, tray ?? null, commandInput(input, commands), h('div', { class: 'composer-tools' }, controls, launch ?? null, h('div', { class: 'composer-right' }, pickers, dictationControl(input), button)));
 }
 
 function sendButton(disabled: boolean, send: () => void): HTMLElement {
@@ -1497,6 +1498,7 @@ function renderComposer(ui: SessionUI): void {
   input.value = draft;
   const attach = attachmentTray(input, 'composer-attachments', () => ui.attachments, () => updateTray(ui), (message) => notice(ui, 'error', message));
   const send = async () => {
+    cancelDictation();
     const text = input.value;
     const files = ui.attachments.slice();
     if ((!text.trim() && !files.length) || ui.snap.state !== 'idle') return;
@@ -1592,6 +1594,7 @@ function renderWelcome(): void {
   input.value = draft;
   const attach = attachmentTray(input, 'welcome-attachments', () => welcomeAttachments, () => showTray('welcome-attachments', () => welcomeAttachments), (message) => void showDialog<void>('Not attached', (_b, close) => [h('p', null, message), buttonRow(h('button', { class: 'primary', onclick: () => close() }, 'OK'))], undefined));
   const send = () => {
+    cancelDictation();
     const text = input.value;
     if ((!text.trim() && !welcomeAttachments.length) || serverDown) return;
     input.value = '';

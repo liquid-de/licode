@@ -20,7 +20,7 @@
 // (a project folder with the fake claude configured) and LICODE_APP_SERVER.
 // Prints one JSON line per check; exits 0 when all pass.
 
-import { app, BrowserWindow, clipboard, ClipboardItem, webContents } from 'electron';
+import { app, BrowserWindow, clipboard, ClipboardItem, ipcMain, webContents } from 'electron';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -80,6 +80,7 @@ function alive(pid: number | undefined): boolean {
 }
 
 // Built before the app is ready, as src/main/index.ts does.
+app.commandLine.appendSwitch('use-fake-device-for-media-stream');
 const opened: string[] = [];
 const desktop = new Desktop({
   rendererDir: path.join(appDir, 'renderer'),
@@ -116,7 +117,7 @@ async function main(): Promise<void> {
     `[typeof require, typeof process, typeof module, typeof Buffer, typeof window.licode, Object.keys(window.licode).sort().join(',')]`,
   );
   check('renderer-has-no-node', globals[0] === 'undefined' && globals[1] === 'undefined' && globals[2] === 'undefined' && globals[3] === 'undefined', globals);
-  check('bridge-is-fixed-list', globals[4] === 'object' && globals[5] === 'chooseDirectory,clipboardFiles,copyText,decoration,initialDirectory,onNotification,openExternal,reconnect,request,windowControl,windowState', globals[5]);
+  check('bridge-is-fixed-list', globals[4] === 'object' && globals[5] === 'chooseDirectory,clipboardFiles,copyText,decoration,initialDirectory,onNotification,openExternal,reconnect,request,transcribeAudio,windowControl,windowState', globals[5]);
   const frozen = await js<boolean>(`(() => { try { window.licode.request = () => 1; } catch {} return Object.isFrozen(window.licode); })()`);
   check('bridge-is-frozen', frozen);
 
@@ -172,9 +173,13 @@ async function main(): Promise<void> {
   const notif = await js<string>(`Notification.requestPermission()`);
   check('permissions-denied', notif === 'denied', notif);
   const media = await js<string>(
-    `navigator.mediaDevices ? navigator.mediaDevices.getUserMedia({audio: true}).then(() => 'granted', () => 'denied') : Promise.resolve('denied')`,
+    `navigator.mediaDevices ? navigator.mediaDevices.getUserMedia({audio: true}).then((stream) => { stream.getTracks().forEach((track) => track.stop()); return 'granted'; }, () => 'denied') : Promise.resolve('denied')`,
   );
-  check('media-denied', media === 'denied', media);
+  check('microphone-allowed', media === 'granted', media);
+  const camera = await js<string>(`navigator.mediaDevices.getUserMedia({video: true}).then((stream) => { stream.getTracks().forEach((track) => track.stop()); return 'granted'; }, () => 'denied')`);
+  check('camera-denied', camera === 'denied', camera);
+  const invalidAudio = await js<boolean>(`window.licode.transcribeAudio(new Uint8Array()).then(() => false, () => true)`);
+  check('invalid-dictation-rejected', invalidAudio);
 
   // --- the bridge: only listed methods and parameters
   const req = (method: string, params: unknown) =>
@@ -430,6 +435,24 @@ async function main(): Promise<void> {
              offset: box ? Math.round((box.top + box.height / 2 - (main.top + main.height / 2)) / main.height * 100) : 999 };
   })()`);
   check('empty-chat-centred', empty.empty && empty.composer && empty.transcript === 'none' && Math.abs(empty.offset) < 20, empty);
+  // Use Chromium's fake microphone and a deterministic transcription result.
+  let capturedAudio = false;
+  ipcMain.removeHandler('licode:transcribeAudio');
+  ipcMain.handle('licode:transcribeAudio', (_event, audio: unknown) => {
+    capturedAudio = audio instanceof Uint8Array && audio.byteLength > 0;
+    return 'dictated words';
+  });
+  await js(`document.getElementById('composer-input').value = 'Existing draft';
+    document.getElementById('composer-input').setSelectionRange(14, 14);
+    document.querySelector('#composer .dictation').click()`);
+  const recording = await waitFor(() => js<boolean>(`document.querySelector('#composer .dictation')?.getAttribute('aria-pressed') === 'true'`), 5000);
+  check('dictation-recording', recording);
+  if (recording) {
+    await sleep(350);
+    await js(`document.querySelector('#composer .dictation').click()`);
+    const inserted = await waitFor(() => js<boolean>(`document.getElementById('composer-input').value === 'Existing draft dictated words'`), 5000);
+    check('dictation-inserts-editable-text', inserted && capturedAudio);
+  }
   const completion = await js<{ offered: boolean; completed: boolean; highlighted: boolean; closed: boolean }>(`(() => {
     const input = document.getElementById('composer-input');
     input.focus();
