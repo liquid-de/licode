@@ -93,5 +93,7 @@ failures arrive as `session/ended` with `during_startup: true`.
 | `session/usage` | the `/usage` report (limits, extra usage), or why it is unavailable |
 | `session/cleared` | `{session}` after `session/clear` |
 
+A `compaction` event contains `trigger: "manual" | "auto"`, with numeric `tokens_before` and `tokens_after` when the runtime reports them. Automatic compaction may occur during an ordinary turn. Only the normal turn outcome ends it.
+
 Everything the server sends has passed through Licode's redaction, as in
 the terminal and `licode -p`.

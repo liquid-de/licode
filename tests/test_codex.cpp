@@ -579,6 +579,21 @@ private Q_SLOTS:
 
     // ---- licode -p --------------------------------------------------------------
 
+    void unverifiedPatchHeadless()
+    {
+        Sandbox sb;
+        QProcessEnvironment env = sb.env();
+        env.insert(QStringLiteral("FAKE_CODEX_VERSION"), QStringLiteral("0.178.1"));
+        const Run r = runLicode({QStringLiteral("-p"), QStringLiteral("hi"), QStringLiteral("--runtime"), QStringLiteral("codex"),
+                                 QStringLiteral("--output-format"), QStringLiteral("json")},
+                                env, sb.project);
+        QCOMPARE(r.exitCode, 0);
+        const QJsonObject runtime = r.json().value(QStringLiteral("runtime")).toObject();
+        QCOMPARE(runtime.value(QStringLiteral("version_status")).toString(), QStringLiteral("unverified"));
+        QCOMPARE(runtime.value(QStringLiteral("version")).toString(), QStringLiteral("0.178.1"));
+        QVERIFY(r.err.contains("not verified with Licode"));
+    }
+
     void headlessRun()
     {
         Sandbox sb;
