@@ -4,7 +4,8 @@
 #include "doctor.h"
 
 #include "claude/claudeprobe.h"
-#include "claude/claudeversion.h"
+#include "runtimeversion.h"
+#include "codex/codexprobe.h"
 #include "config.h"
 #include "discovery.h"
 #include "events.h"
@@ -81,95 +82,144 @@ int runDoctor(const Request &req)
     bool providersBroken = false;
     for (const ConfigProblem &p : cfg.problems)
         providersBroken |= p.file == QLatin1String("providers.json");
-    DiscoveryResult found;
-    if (profileSafe)
-        found = discoverExecutable(DiscoveryOptions::defaults(
-            QStringLiteral("claude"), project.roots(), cfg.claudeOverrideSet && !providersBroken, cfg.claudePathOverride));
 
-    // The same environment `licode -p` gives Claude Code.
+    // The same environment `licode -p` gives the runtimes.
     if (!env.droppedRuntimeVariables.isEmpty()) {
         const QStringList &names = env.droppedRuntimeVariables;
         QString list = names.mid(0, 6).join(QStringLiteral(", "));
         if (names.size() > 6)
             list += QStringLiteral(" and %1 more").arg(names.size() - 6);
-        add("info", "claude", QStringLiteral("not passed to Claude Code: %1 (Licode starts runtimes with a clean "
-                                             "environment; sign in with Claude Code itself)").arg(list));
+        add("info", "config", QStringLiteral("not passed to the runtimes: %1 (Licode starts runtimes with a clean "
+                                             "environment; sign in with Claude Code or Codex itself)").arg(list));
     }
 
-    QJsonObject claude;
-    QJsonArray considered;
-    for (const DiscoveryCandidate &c : found.considered) {
-        considered.append(QJsonObject{{QStringLiteral("path"), c.path}, {QStringLiteral("rejection"), c.rejection}});
-        if (!c.rejection.isEmpty() && c.path != found.path)
-            add("info", "claude", QStringLiteral("%1: %2").arg(tildePath(c.path), c.rejection));
-    }
-    claude.insert(QStringLiteral("considered"), considered);
+    auto checkRuntime = [&](Runtime runtime, QJsonObject &json) -> bool {
+        const bool codex = runtime == Runtime::Codex;
+        const QString title = runtimeTitle(runtime);
+        const QByteArray areaBytes = runtimeName(runtime).toLatin1();
+        const char *area = areaBytes.constData();
+        DiscoveryResult found;
+        if (profileSafe)
+            found = discoverExecutable(DiscoveryOptions::defaults(
+                runtimeName(runtime), project.roots(),
+                (codex ? cfg.codexOverrideSet : cfg.claudeOverrideSet) && !providersBroken,
+                codex ? cfg.codexPathOverride : cfg.claudePathOverride));
+        QJsonArray considered;
+        for (const DiscoveryCandidate &c : found.considered) {
+            considered.append(QJsonObject{{QStringLiteral("path"), c.path}, {QStringLiteral("rejection"), c.rejection}});
+            if (!c.rejection.isEmpty() && c.path != found.path)
+                add("info", area, QStringLiteral("%1: %2").arg(tildePath(c.path), c.rejection));
+        }
+        json.insert(QStringLiteral("considered"), considered);
 
-    bool usable = false;
-    if (!profileSafe) {
-        add("error", "claude", QStringLiteral("not started: HOME and the XDG folders must be outside the project"));
-        claude.insert(QStringLiteral("status"), QStringLiteral("unsafe_runtime_environment"));
-    } else if (!found.overrideError.isEmpty()) {
-        add("error", "claude", QStringLiteral("providers.json: %1; fix or clear the override").arg(found.overrideError));
-        criticalConfig = true;
-        claude.insert(QStringLiteral("status"), QStringLiteral("invalid_override"));
-    } else if (!found.found()) {
-        add("error", "claude", QStringLiteral("Claude Code not found on the filtered PATH or in the fallback folders"));
-        claude.insert(QStringLiteral("status"), QStringLiteral("not_found"));
-    } else {
+        if (!profileSafe) {
+            add("error", area, QStringLiteral("not started: HOME and the XDG folders must be outside the project"));
+            json.insert(QStringLiteral("status"), QStringLiteral("unsafe_runtime_environment"));
+            return false;
+        }
+        if (!found.overrideError.isEmpty()) {
+            add("error", area, QStringLiteral("providers.json: %1; fix or clear the override").arg(found.overrideError));
+            criticalConfig = true;
+            json.insert(QStringLiteral("status"), QStringLiteral("invalid_override"));
+            return false;
+        }
+        if (!found.found()) {
+            add(codex ? "info" : "error", area,
+                QStringLiteral("%1 not found on the filtered PATH or in the fallback folders").arg(title));
+            json.insert(QStringLiteral("status"), QStringLiteral("not_found"));
+            return false;
+        }
         QString where = QStringLiteral("%1 (%2)").arg(tildePath(found.path), found.source);
         if (!found.resolvedPath.isEmpty() && found.resolvedPath != found.path)
             where += QStringLiteral(" -> %1").arg(tildePath(found.resolvedPath));
-        add("ok", "claude", where);
-        claude.insert(QStringLiteral("path"), found.path);
-        claude.insert(QStringLiteral("resolved_path"), found.resolvedPath);
-        claude.insert(QStringLiteral("source"), found.source);
+        add("ok", area, where);
+        json.insert(QStringLiteral("path"), found.path);
+        json.insert(QStringLiteral("resolved_path"), found.resolvedPath);
+        json.insert(QStringLiteral("source"), found.source);
 
-        const ClaudeVersionProbe ver = probeClaudeVersion(found.path, 15000, env.environment);
-        bool tested = false;
-        if (!ver.version) {
-            add("error", "claude", QStringLiteral("version unknown: %1").arg(ver.error));
-            claude.insert(QStringLiteral("status"), QStringLiteral("version_unknown"));
-        } else {
-            tested = isClaudeVersionTested(*ver.version);
-            claude.insert(QStringLiteral("version"), ver.version->text());
-            claude.insert(QStringLiteral("version_status"), tested ? QStringLiteral("verified") : QStringLiteral("unverified"));
-            if (tested)
-                add("ok", "claude", QStringLiteral("version %1 (verified)").arg(ver.version->text()));
-            else
-                add("error", "claude",
-                    QStringLiteral("version %1 is not verified with Licode %2 (verified: %3); headless runs are refused")
-                        .arg(ver.version->text(), QStringLiteral(LICODE_VERSION),
-                             claudeTestedVersions().join(QStringLiteral(", "))));
+        const RuntimeVersionCheck version = checkRuntimeVersion(runtime, found.path, env.environment);
+        json.insert(QStringLiteral("version_status"), versionStatusName(version.status));
+        if (version.text.isEmpty()) {
+            add("error", area, QStringLiteral("version unknown: %1").arg(version.error));
+            json.insert(QStringLiteral("status"), QStringLiteral("version_unknown"));
+            return false;
+        }
+        json.insert(QStringLiteral("version"), version.text);
+        if (version.status == VersionStatus::Verified)
+            add("ok", area, QStringLiteral("version %1 (verified)").arg(version.text));
+        else if (version.runnable())
+            add("warning", area, unverifiedVersionNotice(runtime, version.text, version.verified));
+        else {
+            add("error", area, unverifiedVersionNotice(runtime, version.text, version.verified)
+                                  + QStringLiteral("; runs are refused"));
+            json.insert(QStringLiteral("status"), QStringLiteral("unusable"));
+            return false;
         }
 
-        const ClaudeAuthProbe auth = probeClaudeAuth(found.path, 15000, env.environment);
+        add("warning", area, QStringLiteral("automatic compaction events are supported; reaching the context limit live has not been verified"));
         QJsonObject authJson;
-        if (auth.loggedIn.has_value()) {
-            authJson.insert(QStringLiteral("logged_in"), *auth.loggedIn);
-            authJson.insert(QStringLiteral("method"), auth.authMethod);
-            authJson.insert(QStringLiteral("provider"), auth.apiProvider);
-            if (*auth.loggedIn)
-                add("ok", "claude", QStringLiteral("signed in (%1, %2)").arg(auth.authMethod, auth.apiProvider));
-            else
-                add("error", "claude", QStringLiteral("not signed in: sign in with Claude Code (claude auth login)"));
+        std::optional<bool> loggedIn;
+        if (codex) {
+            // Codex's own login in ~/.codex is used as it is; Licode reads
+            // only the account type, never the credential store.
+            const CodexAccountProbe auth = probeCodexAccount(found.path, 20000, env.environment);
+            loggedIn = auth.loggedIn;
+            if (auth.loggedIn.has_value()) {
+                authJson.insert(QStringLiteral("logged_in"), *auth.loggedIn);
+                authJson.insert(QStringLiteral("method"), auth.accountType);
+                if (*auth.loggedIn)
+                    add("ok", area, QStringLiteral("signed in with Codex's own login (%1)").arg(auth.accountType));
+                else
+                    add("error", area, QStringLiteral("not signed in: sign in with Codex itself (codex login)"));
+            } else {
+                authJson.insert(QStringLiteral("logged_in"), QJsonValue::Null);
+                add("warning", area, QStringLiteral("sign-in status unknown: %1").arg(auth.error));
+            }
+            if (auth.modelsReported)
+                json.insert(QStringLiteral("models"), int(auth.models.size()));
         } else {
-            authJson.insert(QStringLiteral("logged_in"), QJsonValue::Null);
-            add("warning", "claude", QStringLiteral("sign-in status unknown: %1").arg(auth.error));
+            const ClaudeAuthProbe auth = probeClaudeAuth(found.path, 15000, env.environment);
+            loggedIn = auth.loggedIn;
+            if (auth.loggedIn.has_value()) {
+                authJson.insert(QStringLiteral("logged_in"), *auth.loggedIn);
+                authJson.insert(QStringLiteral("method"), auth.authMethod);
+                authJson.insert(QStringLiteral("provider"), auth.apiProvider);
+                if (*auth.loggedIn)
+                    add("ok", area, QStringLiteral("signed in (%1, %2)").arg(auth.authMethod, auth.apiProvider));
+                else
+                    add("error", area, QStringLiteral("not signed in: sign in with Claude Code (claude auth login)"));
+            } else {
+                authJson.insert(QStringLiteral("logged_in"), QJsonValue::Null);
+                add("warning", area, QStringLiteral("sign-in status unknown: %1").arg(auth.error));
+            }
         }
-        claude.insert(QStringLiteral("auth"), authJson);
+        json.insert(QStringLiteral("auth"), authJson);
 
-        usable = tested && auth.loggedIn.value_or(true);
-        claude.insert(QStringLiteral("status"), usable ? QStringLiteral("usable") : QStringLiteral("unusable"));
-        if (tested) {
-            add("info", "claude", QStringLiteral("headless modes: manual, accept-edits, plan. Not available: auto, bypass "
-                                                 "(not verified for unattended runs)"));
-        }
-    }
+        const bool usable = loggedIn.value_or(true);
+        json.insert(QStringLiteral("status"), usable ? QStringLiteral("usable") : QStringLiteral("unusable"));
+        add("info", area, codex
+                ? QStringLiteral("modes: manual (read-only sandbox, each command and edit asked). Not available: "
+                                 "accept-edits, auto, plan, bypass. Project hooks stay off (E06)")
+                : QStringLiteral("headless modes: manual, accept-edits, plan. Not available: auto, bypass "
+                                 "(not verified for unattended runs)"));
+        return usable;
+    };
 
-    add("info", "codex", QStringLiteral("Codex support arrives in Licode 0.2"));
+    QJsonObject claude, codexJson;
+    const bool claudeUsable = checkRuntime(Runtime::Claude, claude);
+    const bool codexUsable = checkRuntime(Runtime::Codex, codexJson);
+    // Usable: no critical configuration error, at least one runtime usable,
+    // and none that is installed unusable (a runtime that is not installed
+    // does not count against the result).
+    const bool codexMissing = codexJson.value(QStringLiteral("status")).toString() == QLatin1String("not_found");
+    const bool claudeMissing = claude.value(QStringLiteral("status")).toString() == QLatin1String("not_found");
+    const bool usable = (claudeUsable || codexUsable) && (claudeUsable || claudeMissing) && (codexUsable || codexMissing);
 
-    const QList<ProjectSource> sources = inspectClaudeSources(project);
+    const QList<ProjectSource> sources = inspectClaudeSources(project) + inspectCodexSources(project);
+    const QStringList codexSkills = codexRepositorySkillFolders(inspectCodexSources(project));
+    if (!codexSkills.isEmpty())
+        add("warning", "project", QStringLiteral("Codex cannot open this folder restricted: it loads repository skills (%1) "
+                                                 "even in an untrusted folder").arg(codexSkills.join(QStringLiteral(", "))));
     if (!sources.isEmpty()) {
         QStringList names;
         for (const ProjectSource &s : sources)
@@ -188,8 +238,10 @@ int runDoctor(const Request &req)
                                     {QStringLiteral("area"), f.area},
                                     {QStringLiteral("message"), f.message}});
         QJsonArray usableBackends;
-        if (usable)
+        if (claudeUsable)
             usableBackends.append(QStringLiteral("claude"));
+        if (codexUsable)
+            usableBackends.append(QStringLiteral("codex"));
         writeJsonLine({{QStringLiteral("schema"), kEventSchemaVersion},
                        {QStringLiteral("type"), QStringLiteral("doctor")},
                        {QStringLiteral("licode_version"), QStringLiteral(LICODE_VERSION)},
@@ -198,9 +250,7 @@ int runDoctor(const Request &req)
                        {QStringLiteral("critical_configuration_error"), criticalConfig},
                        {QStringLiteral("config_directory"), profileSafe ? QJsonValue(cfg.directory) : QJsonValue()},
                        {QStringLiteral("backends"),
-                        QJsonObject{{QStringLiteral("claude"), claude},
-                                    {QStringLiteral("codex"), QJsonObject{{QStringLiteral("status"),
-                                                                           QStringLiteral("not_in_this_release")}}}}},
+                        QJsonObject{{QStringLiteral("claude"), claude}, {QStringLiteral("codex"), codexJson}}},
                        {QStringLiteral("findings"), list}});
         return code;
     }
@@ -222,8 +272,17 @@ int runDoctor(const Request &req)
             text += QStringLiteral("  %1 %2\n").arg(f.severity.leftJustified(8), f.message);
         }
     }
-    text += code == ExitSuccess ? QStringLiteral("\nResult: Claude Code is usable.\n")
-                                : QStringLiteral("\nResult: no usable backend or a critical configuration error.\n");
+    QStringList usableNames;
+    if (claudeUsable)
+        usableNames << QStringLiteral("Claude Code");
+    if (codexUsable)
+        usableNames << QStringLiteral("Codex");
+    if (code == ExitSuccess)
+        text += QStringLiteral("\nResult: usable: %1.\n").arg(usableNames.join(QStringLiteral(", ")));
+    else if (!usableNames.isEmpty() && !criticalConfig)
+        text += QStringLiteral("\nResult: usable: %1; the other runtime needs attention.\n").arg(usableNames.join(QStringLiteral(", ")));
+    else
+        text += QStringLiteral("\nResult: no usable backend or a critical configuration error.\n");
     writeStdout(text.toUtf8());
     return code;
 }

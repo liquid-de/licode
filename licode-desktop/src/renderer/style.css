@@ -507,6 +507,7 @@ dialog.settings .dialog-body { flex: 1; min-height: 0; display: flex; flex-direc
 .settings-tab[aria-selected="true"] { background: var(--selected); color: var(--text); }
 .settings-pane { overflow-y: auto; min-height: 0; padding-right: 4px; }
 .settings-pane[hidden] { display: none; }
+.system-prompt { display: block; width: 100%; margin: 4px 0 12px; resize: vertical; }
 
 /* Search: a field and the matching sessions. */
 .search-field { width: 100%; font-size: 14px; padding: 9px 14px; border-radius: 12px; }
@@ -544,3 +545,59 @@ pre.hunk { background: var(--code-bg); border-radius: 10px; padding: 4px 0; marg
 .event summary { font-family: var(--mono); font-size: 12px; cursor: pointer; }
 .event.raw summary { color: var(--warn); }
 input[type="search"] { width: 100%; }
+
+/* History: sessions from the user's own Claude Code and Codex (0.2). */
+.session-group.imported .session-open { gap: 8px; }
+.session-icon { display: inline-flex; flex: none; }
+.model-icon.tiny { width: 14px; height: 14px; }
+.imported-transcript {
+  max-height: 55vh;
+  overflow: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 4px 2px;
+}
+.imported-transcript .msg { margin: 0; }
+.imported-transcript .msg-head { font-weight: 600; font-size: 0.85em; }
+.imported-transcript .msg-body { white-space: pre-wrap; overflow-wrap: anywhere; }
+.imported-transcript .tool { font-size: 0.85em; overflow-wrap: anywhere; }
+
+/* Account usage indicator and its overlays. */
+.sidebar-footer { display: flex; align-items: center; gap: 3px; }
+.sidebar-footer .user-row { flex: 1; min-width: 0; }
+.usage-indicator { flex: none; width: 36px; height: 36px; margin-left: 3px; border-radius: 12px; }
+.usage-ring {
+  display: block; width: 23px; height: 23px; border-radius: 50%;
+  background: conic-gradient(var(--accent) var(--remaining), var(--border-strong) 0);
+  mask: radial-gradient(transparent 8px, #000 8.5px);
+}
+.usage-ring.low { background: conic-gradient(var(--warn) var(--remaining), var(--border-strong) 0); }
+.usage-ring.unknown { background: var(--border-strong); }
+.usage-tooltip, .usage-popup {
+  position: fixed; z-index: 20; background: var(--panel); color: var(--text);
+  border: 1px solid var(--border); border-radius: 13px; box-shadow: var(--shadow);
+  font-size: 13px;
+}
+.usage-tooltip[hidden], .usage-popup[hidden] { display: none; }
+.usage-tooltip { padding: 8px 11px; line-height: 1.5; max-width: min(320px, 95vw); pointer-events: none; }
+.usage-popup { width: min(290px, 95vw); max-height: 75vh; padding: 11px; }
+.usage-popup-heading { display: flex; flex-direction: column; gap: 4px; padding: 2px 3px 11px; }
+.usage-popup-limits { border-block: 1px solid var(--hairline); padding: 5px 0; }
+.usage-limit-row { display: flex; justify-content: space-between; align-items: center; gap: 10px; padding: 7px 4px; position: relative; border-radius: 8px; }
+.usage-limit-row > span:nth-child(2) { white-space: nowrap; }
+.usage-limit-row[tabindex]:hover, .usage-limit-row[tabindex]:focus-visible { background: var(--hover); }
+.reset-tooltip {
+  display: none; position: absolute; z-index: 1; bottom: calc(100% + 3px); right: 0; white-space: nowrap;
+  padding: 7px 10px; border-radius: 9px; font-size: 12px; background: var(--panel); border: 1px solid var(--border); box-shadow: var(--soft-shadow);
+}
+.usage-limit-row:hover .reset-tooltip, .usage-limit-row:focus-visible .reset-tooltip { display: block; }
+.usage-manage { width: 100%; display: flex; justify-content: space-between; align-items: center; text-align: left; margin-top: 5px; background: transparent; border: 0; padding: 8px 4px; }
+.usage-provider { padding: 5px 0 15px; border-bottom: 1px solid var(--hairline); }
+.usage-provider + .usage-provider { margin-top: 10px; }
+.usage-provider-heading { display: flex; align-items: center; justify-content: space-between; }
+.usage-provider-heading h3 { margin: 8px 0; }
+.usage-provider h4 { margin: 15px 0 4px; font-size: 13px; }
+.usage-provider .limit { margin: 6px 0 10px; }
+.usage-provider .meter { margin: 0 4px; }
+.usage-reset-date { display: block; margin: 5px 4px 0; }

@@ -189,6 +189,53 @@ async function main(): Promise<void> {
   check('bridge-refuses-unlisted', refused.every((r) => r.ok === false && r.error?.code === -32602), refused.map((r) => r.error?.message));
   const cfg = await req('config/read', {});
   check('bridge-passes-listed', cfg.ok === true, cfg.error);
+  await js(`document.getElementById('welcome-settings').click()`);
+  const promptSettingsOpened = await waitFor(async () => await js<boolean>(`!!document.querySelector('dialog.settings[open] [data-tab="system-prompts"]')`), 5000);
+  check('system-prompt-settings-open', promptSettingsOpened);
+  if (promptSettingsOpened) {
+    await js(`document.querySelector('[role="tab"][data-tab="usage"]').click()`);
+    const usageLoaded = await waitFor(async () => await js<boolean>(`(() => {
+      const pane = document.querySelector('[role="tabpanel"][data-tab="usage"]');
+      return !pane.hidden && pane.textContent.includes('Codex') && pane.textContent.includes('73% left') &&
+        pane.textContent.includes('96% left') && pane.textContent.includes('55% left') && pane.textContent.includes('0 credits');
+    })()`), 10000);
+    check('usage-settings-multi-bucket', usageLoaded);
+    const switched = await js<boolean>(`(() => {
+      document.querySelector('[role="tab"][data-tab="system-prompts"]').click();
+      const mode = document.getElementById('system-prompt-mode');
+      const shared = document.getElementById('shared-system-prompt');
+      const claude = document.getElementById('claude-system-prompt');
+      const codex = document.getElementById('codex-system-prompt');
+      shared.value = 'Shared instructions';
+      mode.value = 'provider';
+      mode.dispatchEvent(new Event('change'));
+      const separate = shared.parentElement.hidden && !claude.parentElement.hidden;
+      claude.value = 'Claude instructions';
+      codex.value = 'Codex instructions';
+      mode.value = 'shared';
+      mode.dispatchEvent(new Event('change'));
+      const retained = !shared.parentElement.hidden && claude.parentElement.hidden && shared.value === 'Shared instructions';
+      mode.value = 'provider';
+      mode.dispatchEvent(new Event('change'));
+      document.querySelector('dialog.settings button.primary').click();
+      return separate && retained && claude.value === 'Claude instructions' && codex.value === 'Codex instructions';
+    })()`);
+    check('system-prompt-mode-switch', switched);
+    const saved = await waitFor(async () => {
+      const r = await req('config/read', {});
+      return r.ok && !r.result.share_system_prompt && r.result.shared_system_prompt === 'Shared instructions' &&
+        r.result.claude_system_prompt === 'Claude instructions' && r.result.codex_system_prompt === 'Codex instructions';
+    }, 5000);
+    check('system-prompts-saved', saved);
+  }
+  await js(`document.getElementById('usage-indicator').dispatchEvent(new MouseEvent('mouseenter'))`);
+  check('usage-ring-tooltip', await js<boolean>(`!document.getElementById('usage-tooltip').hidden`));
+  await js(`document.getElementById('usage-indicator').click()`);
+  check('usage-ring-popup', await js<boolean>(`!document.getElementById('usage-popup').hidden && document.getElementById('usage-tooltip').hidden`));
+  await js(`document.querySelector('.usage-manage').click()`);
+  const manageOpened = await waitFor(async () => await js<boolean>(`document.querySelector('dialog.settings[open] [role="tab"][data-tab="usage"]')?.getAttribute('aria-selected') === 'true'`), 5000);
+  check('usage-manage-opens-settings', manageOpened);
+  await js(`document.querySelector('dialog.settings[open] .dialog-header button')?.click()`);
 
   // --- title bar: no system frame; the KDE decoration's buttons, from its
   // Aurorae theme, in kwinrc's order (XM left, IA right; M is not offered).
@@ -331,6 +378,17 @@ async function main(): Promise<void> {
   await js(`document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }))`);
   check('model-picker-menu', picker.open && picker.heading === 'Model' && picker.items >= 2 && picker.checked >= 1 &&
     picker.icon === 'data:image/svg+xml' && picker.svgs === 0, picker);
+  // Compact through the actual session menu; the boundary reaches the transcript.
+  const compactClicked = await js<boolean>(`(() => {
+    document.querySelector('#titlebar .caption-menu button[aria-label="Session actions"]').click();
+    const action = [...document.querySelectorAll('#menu button')].find((b) => b.textContent.includes('Compact context'));
+    if (!action || action.disabled) return false;
+    action.click();
+    return true;
+  })()`);
+  const compactVisible = await waitFor(async () =>
+    js<boolean>(`document.querySelector('.transcript')?.textContent.includes('Context compacted (manual)') ?? false`), 10000);
+  check('compact-context', compactClicked && compactVisible);
   // Copy goes through the bridge, with a size limit.
   const tooLong = await js<boolean>(`window.licode.copyText('x'.repeat(1024 * 1024 + 1))`);
   const copied = await js<boolean>(`window.licode.copyText('licode-e18-copy')`);

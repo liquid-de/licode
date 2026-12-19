@@ -1,0 +1,206 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Licode contributors
+
+#pragma once
+
+#include "effort.h"
+#include "events.h"
+#include "permissionmode.h"
+
+#include <QJsonObject>
+#include <QList>
+#include <QObject>
+#include <QString>
+#include <QStringList>
+
+#include <optional>
+
+namespace licode {
+
+// The runtimes Licode drives. Each has its own adapter behind AgentSession.
+enum class Runtime {
+    Claude, // Claude Code (`claude -p` stream-json)
+    Codex,  // Codex (`codex app-server` JSON-RPC)
+};
+
+QString runtimeName(Runtime runtime);  // "claude", "codex"
+QString runtimeTitle(Runtime runtime); // "Claude Code", "Codex"
+std::optional<Runtime> parseRuntime(const QString &name);
+QList<Runtime> allRuntimes();
+
+// Splits "codex:gpt-6.3-astra" into runtime and model at the first colon
+// (docs/PLAN.md, "--model <provider>:<model-id>"). A model without a known
+// runtime prefix is returned whole, with no runtime.
+struct QualifiedModel {
+    std::optional<Runtime> runtime;
+    QString model;
+};
+QualifiedModel splitQualifiedModel(const QString &value);
+
+// A model a runtime offers: Claude's `initialize.models`, Codex's `model/list`.
+struct ModelInfo {
+    QString value;         // what --model / set_model / turn/start.model take
+    QString resolvedModel; // e.g. "claude-haiku-5-5"
+    QString displayName;
+    QString description;
+    bool isDefault = false;
+    bool supportsEffort = false;
+    QList<ReasoningEffort> supportedEfforts;
+};
+
+// One approval request as the person sees it. Everything shown is redacted;
+// raw input the runtime needs back stays inside the adapter (memory only).
+struct Approval {
+    Runtime runtime = Runtime::Claude;
+    QString requestId;
+    QString toolUseId;        // Claude tool_use_id, Codex itemId
+    QString tool;             // Claude tool name; Codex "command", "file_change", "mcp_tool"
+    QString description;      // redacted
+    QString decisionReason;   // why the runtime asks, redacted, may be empty
+    QJsonObject input;        // redacted
+    // Session modes Licode can honour that the runtime suggests (Claude setMode).
+    QList<PermissionMode> modeSuggestions;
+    // Suggestions Licode does not offer, described for the card. Redacted.
+    QStringList otherSuggestions;
+    bool requiresUserInteraction = false; // e.g. ExitPlanMode, AskUserQuestion
+};
+
+enum class ApprovalChoice {
+    Allow,
+    Deny,
+    // Allow, then switch the session to `mode` (a setMode suggestion, or
+    // the mode to continue in after approving a plan).
+    AllowAndSwitchMode,
+};
+
+struct TurnOutcome {
+    QString status;       // "success", "error" or "interrupted"
+    QString errorKind;
+    QString errorMessage; // redacted
+    QJsonObject usage;
+    int denials = 0;
+    // False when the runtime does not report every denial (Codex under
+    // approvalPolicy "never" refuses escalations without telling Licode).
+    bool denialsComplete = true;
+    QString resultText;   // the turn's final assistant text, redacted
+};
+
+struct UsageLimit {
+    QString kind;          // e.g. "session", "weekly_all"
+    QString group;         // e.g. "session", "weekly"
+    QString scope;
+    double usedPercent = 0.0;
+    bool hasPrecise = false;
+    QString severity;      // "normal", "warning", "critical"
+    QString resetsAt;      // ISO-8601, may be empty
+    bool isActive = false;
+    QString bucketId;      // provider quota identifier
+    QString bucketName;
+    QString model;         // model slug for a dedicated quota, if reported
+    int windowMinutes = 0;
+};
+
+struct ExtraUsage {
+    bool enabled = false;
+    bool spendLimitReached = false;
+    std::optional<double> usedAmount;
+    std::optional<double> limitAmount;
+    std::optional<double> usedPercent;
+    QString currency;
+    QString disabledReason;
+};
+
+struct UsageCredits {
+    QString balance;
+    bool unlimited = false;
+    bool hasCredits = false;
+};
+
+struct UsageReport {
+    QString subscriptionType;
+    bool rateLimitsAvailable = false;
+    QString rateLimitsUnavailableReason;
+    QList<UsageLimit> limits;
+    std::optional<ExtraUsage> extraUsage;
+    std::optional<UsageCredits> credits;
+    bool hasSessionCost = false;
+    double sessionCostUsd = 0.0;
+    qint64 sessionDurationMs = 0;
+    qint64 sessionApiDurationMs = 0;
+};
+
+// An interactive conversation with one runtime process: several turns,
+// approvals answered by a person, interruption, model, mode and effort
+// changes between turns. Both clients (terminal and app-server) drive
+// sessions only through this interface, so a runtime cannot get different
+// checks in different products.
+class AgentSession : public QObject
+{
+    Q_OBJECT
+public:
+    enum class State {
+        NotStarted,
+        Starting,     // waiting for the runtime's handshake
+        Idle,         // ready for a prompt
+        Busy,         // a turn is running
+        Interrupting, // interrupt sent, waiting for the turn to end
+        Ended,        // the runtime is gone; start a new session to continue
+    };
+
+    using QObject::QObject;
+    ~AgentSession() override = default;
+
+    virtual Runtime runtime() const = 0;
+    virtual void start() = 0;
+    // Idle only. Returns false (and does nothing) otherwise.
+    virtual bool sendPrompt(const QString &text) = 0;
+    // Idle only. Runs the runtime’s own compaction as an interruptible turn.
+    virtual bool requestCompact(QString *error) = 0;
+    // Answers an open approval. Answers for a closed request are dropped.
+    virtual void answer(const QString &requestId, ApprovalChoice choice,
+                        PermissionMode mode = PermissionMode::Manual) = 0;
+    // Busy: stop the turn and cancel its open approvals. Again: stop the runtime.
+    virtual void interrupt() = 0;
+    virtual bool requestModel(const QString &value, QString *error) = 0;
+    virtual bool requestMode(PermissionMode mode, QString *error) = 0;
+    virtual bool requestEffort(std::optional<ReasoningEffort> effort, QString *error) = 0;
+    virtual bool requestUsage(QString *error) = 0;
+    virtual void stop() = 0;
+
+    virtual State state() const = 0;
+    bool isTurnActive() const { return state() == State::Busy || state() == State::Interrupting; }
+    virtual PermissionMode mode() const = 0;
+    virtual QString model() const = 0;
+    virtual std::optional<ReasoningEffort> effort() const = 0;
+    virtual QList<ReasoningEffort> supportedEfforts() const = 0;
+    virtual QList<ModelInfo> models() const = 0;
+    virtual bool modelsReported() const = 0;
+    virtual QString runtimeVersion() const = 0;
+    // The runtime's own ID for this conversation (Claude session_id, Codex thread id).
+    virtual QString runtimeSessionId() const = 0;
+    virtual QList<Approval> openApprovals() const = 0;
+    virtual const SessionRecord &record() const = 0;
+    virtual QStringList stderrTail() const = 0;
+    virtual int turnCount() const = 0;
+
+Q_SIGNALS:
+    void eventRecorded(const licode::Event &event);
+    void ready();
+    void turnStarted();
+    void turnFinished(const licode::TurnOutcome &outcome);
+    void approvalRequested(const licode::Approval &approval);
+    // reason: "allowed", "denied", "cancelled_by_runtime", "interrupted",
+    // "turn_ended", "runtime_exited"
+    void approvalClosed(const QString &requestId, const QString &reason);
+    void modelChanged(const QString &model);
+    void modeChanged(licode::PermissionMode mode);
+    void effortChanged(std::optional<licode::ReasoningEffort> effort);
+    void usageReceived(const licode::UsageReport &report);
+    // A model, mode or effort change the runtime refused, or a failed control request.
+    void controlFailed(const QString &message);
+    // The runtime is gone. `exitCode` follows the headless codes: 5 for a
+    // failed start or handshake, 6 for a mode not preserved, 1 otherwise.
+    void ended(int exitCode, const QString &message);
+};
+
+} // namespace licode

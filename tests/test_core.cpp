@@ -4,6 +4,7 @@
 #include "arguments.h"
 #include "claude/claudeoutcome.h"
 #include "claude/claudeversion.h"
+#include "runtimeversion.h"
 #include "config.h"
 #include "effort.h"
 #include "events.h"
@@ -284,9 +285,14 @@ private Q_SLOTS:
     {
         QCOMPARE(parseClaudeVersion(QStringLiteral("2.1.346 (Claude Code)"))->text(), QStringLiteral("2.1.346"));
         QVERIFY(!parseClaudeVersion(QStringLiteral("Claude Code")));
-        QVERIFY(isClaudeVersionTested(*parseClaudeVersion(QStringLiteral("2.1.346"))));
-        QVERIFY(!isClaudeVersionTested(*parseClaudeVersion(QStringLiteral("2.1.347"))));
-        QVERIFY(!isClaudeVersionTested(*parseClaudeVersion(QStringLiteral("3.0.0"))));
+        QVERIFY(!parseClaudeVersion(QStringLiteral("2.1.346-beta")));
+        QVERIFY(!parseClaudeVersion(QStringLiteral("2.1.99999999999999999999")));
+        const QStringList versions = claudeTestedVersions();
+        QCOMPARE(classifyVersion(2, 1, 346, versions), VersionStatus::Verified);
+        QCOMPARE(classifyVersion(2, 1, 347, versions), VersionStatus::Unverified);
+        QCOMPARE(classifyVersion(2, 1, 300, versions), VersionStatus::Refused);
+        QCOMPARE(classifyVersion(2, 2, 0, versions), VersionStatus::Refused);
+        QCOMPARE(classifyVersion(3, 0, 0, versions), VersionStatus::Refused);
     }
 
     // No weaker fallback: unsupported modes stay unsupported.

@@ -1,0 +1,10 @@
+{"timestamp": "2026-11-03T08:00:00.000Z", "type": "session_meta", "payload": {"id": "01a2b3c4-0000-7000-8000-00000000c0de", "cwd": "/synthetic/projects/alpha", "cli_version": "0.178.0", "timestamp": "2026-11-03T08:00:00.000Z", "model_provider": "openai", "originator": "codex_cli_rs"}}
+{"timestamp": "2026-11-03T08:00:00.100Z", "type": "turn_context", "payload": {"model": "gpt-synthetic-6", "cwd": "/synthetic/projects/alpha"}}
+{"timestamp": "2026-11-03T08:00:00.200Z", "type": "response_item", "payload": {"type": "message", "role": "developer", "content": [{"type": "input_text", "text": "DEVELOPER-MARKER"}]}}
+{"timestamp": "2026-11-03T08:00:00.300Z", "type": "response_item", "payload": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "<environment_context>ENVCTX-MARKER</environment_context>"}]}}
+{"timestamp": "2026-11-03T08:00:01.000Z", "type": "response_item", "payload": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Rename the config loader. Token sk-proj-SYNTHETICCODEXSECRET000000000"}]}}
+{"timestamp": "2026-11-03T08:00:02.000Z", "type": "response_item", "payload": {"type": "reasoning", "summary": [{"type": "summary_text", "text": "PRIVATE-REASONING-MARKER"}], "encrypted_content": "ENCRYPTED-MARKER"}}
+{"timestamp": "2026-11-03T08:00:03.000Z", "type": "response_item", "payload": {"type": "function_call", "name": "shell", "call_id": "call_1", "arguments": "{\"command\": [\"rg\", \"load_config\"], \"password\": \"LABELLEDSECRET456\"}"}}
+{"timestamp": "2026-11-03T08:00:04.000Z", "type": "response_item", "payload": {"type": "function_call_output", "call_id": "call_1", "output": "FUNCTION-OUTPUT-MARKER"}}
+{"timestamp": "2026-11-03T08:00:05.000Z", "type": "event_msg", "payload": {"type": "token_count", "info": {"EVENT-MARKER": 1}}}
+{"timestamp": "2026-11-03T08:00:06.000Z", "type": "response_item", "payload": {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "Renamed load_config to read_config."}]}}

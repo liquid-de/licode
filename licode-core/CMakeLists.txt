@@ -18,9 +18,18 @@ add_library(licode-core STATIC
     claude/claudeoutcome.cpp claude/claudeoutcome.h
     claude/claudeheadlessrun.cpp claude/claudeheadlessrun.h
     claude/claudeprobe.cpp claude/claudeprobe.h
-    claude/claudelaunch.cpp claude/claudelaunch.h
+    claude/claudelaunch.h
+    runtimelaunch.cpp runtimelaunch.h
+    runtimeversion.cpp runtimeversion.h
+    agentsession.cpp agentsession.h
     claude/claudesession.cpp claude/claudesession.h
     claude/claudechoices.cpp claude/claudechoices.h
+    codex/codexversion.cpp codex/codexversion.h
+    codex/codexprotocol.h
+    codex/codexprobe.cpp codex/codexprobe.h
+    codex/codexhome.cpp codex/codexhome.h
+    codex/codexsession.cpp codex/codexsession.h
+    import/runtimestores.cpp import/runtimestores.h
     diff/gitreader.cpp diff/gitreader.h
     diff/textdiff.cpp diff/textdiff.h
     diff/workspacesnapshot.cpp diff/workspacesnapshot.h

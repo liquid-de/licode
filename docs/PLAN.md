@@ -291,7 +291,9 @@ Use C++20, Qt 6 Core, ECM, CMake and Ninja for `licode-core` and `licode-cli`. T
 
 ## Phase 2: 0.2 Codex adapter
 
-Add the Codex adapter in `licode-core/`, using `codex app-server` JSON-RPC over stdio and types generated from the schema captured for the tested version. Detect runtime versions at startup: tested versions run normally; untested versions warn and use only verified capabilities; known-incompatible versions disable the adapter with an explanation. Apply the same policy to Claude.
+Add the Codex adapter in `licode-core/`, using `codex app-server` JSON-RPC over stdio and types generated from the schema captured for the tested version. Detect runtime versions at startup: tested versions run normally; newer patches in a tested major.minor run with a not-verified notice and use only previously verified capabilities; older untested patches, different major or minor versions and unreadable versions disable the adapter with an explanation. Apply the same policy to Claude.
+
+**Status (2026-12-19, uncommitted work).** The adapter is in: `licode-core/codex/` (`CodexSession` over the runtime-neutral `AgentSession`), Codex 0.177.4 and 0.178.0 verified, newer same-minor patches runnable with a notice, Manual mode only, Codex models in the terminal, `licode -p` and the desktop picker. It runs with **Codex's own existing login** in the user's `CODEX_HOME`, with a per-thread trust pin, until Licode's own sign-in below is unblocked; see [design.md, 0.2 implementation notes](design.md#02-implementation-notes). Read-only import of the user's Claude Code and Codex sessions, projects and user skills, with resume as a fork in the matching runtime, is in too (`licode import`, `--resume`, the desktop's History). Not done: KWallet, Licode's Sign in with ChatGPT (E06 still fails on 0.178.0), the other Codex modes, full-limit live automatic compaction verification, and importing "environments" (meaning still to be decided).
 
 Add KWallet integration and the official open-source Sign in with ChatGPT flow. Licode registers its own client so users can authorize and manage its access separately. Explain that an existing Codex login may still require a separate Licode authorization.
 
@@ -300,6 +302,17 @@ Before first sign-in persist a stable, opaque `ext_agent_host_id` for this host.
 Use the dedicated app-server environment described under [provider setup](#provider-setup-and-diagnostics). Keep refresh credentials in KWallet. On renewal restart app-server with the fresh access token, initialize it again and resume the saved thread where supported. On sign-out close the authenticated connection and remove Licode's stored credentials. Verify renewal, expiry and sign-out in both products, including headless authentication failure.
 
 The model picker reports Claude Code's own login status and Licode's ChatGPT connection separately. Verify model availability for the active account before treating a catalog entry as usable.
+
+**Compaction in both runtimes.** Verify, then support, each runtime's own context compaction, for Claude and Codex alike:
+
+- **Manual:** a **Compact** action in the desktop and `/compact` in the terminal. Claude through `/compact` sent over stream-json; Codex through `thread/compact/start`.
+- **Automatic:** each runtime compacts on its own near the context limit (Claude's auto-compact; Codex's automatic compaction). Licode must recognise it, keep the session working through it, and show it in the transcript; it never turns it off silently.
+- **What to record per runtime and version:** that the request works under Licode's restricted launch (`--no-session-persistence`, ephemeral Codex threads); the events and boundary marker each one emits, mapped to one canonical `compaction` event with the trigger (manual or auto) and tokens before and after where reported; that approvals, the permission mode, the model, the Session diff and interrupt still behave after it; that it writes nothing outside the session (no transcript files, no `~/.claude` or `~/.codex` changes); and what happens when compaction itself fails or is interrupted.
+- Where a check fails, Licode doesn't offer that action for that runtime and version, and says why.
+
+**Implementation status:** Manual compaction and automatic boundary handling are implemented for both runtimes. Manual requests were exercised live on all tested versions and Claude 2.1.353. Automatic events are covered by fixtures; full-context live triggering remains open. See [runtime capabilities](capabilities.md#compaction-02).
+
+Compaction in Chat, and starting a fresh session from a handoff packet, stay with the Chat proposal below.
 
 ## Phase 3: 0.3 projects
 

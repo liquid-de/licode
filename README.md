@@ -1,7 +1,7 @@
 # Licode
 
 Licode is a coding-agent client for the Liquid Desktop Environment. It runs
-agent runtimes such as Claude Code under supervision Licode controls: Licode
+agent runtimes (Claude Code and Codex) under supervision Licode controls: Licode
 sets the permission mode, answers approvals, keeps project configuration
 inactive unless you trust the project, and redacts secrets from what it shows.
 
@@ -10,18 +10,26 @@ adapter, the interactive terminal (bare `licode`), `licode -p` (headless
 runs) and `licode doctor`. Milestone 0.1c adds the desktop app
 (`licode-desktop`, an Electron app) and `licode app-server`, the JSON-RPC
 interface it runs on; both still wait for live checks on a Plasma session.
-The Codex adapter (0.2) comes later. See [`docs/PLAN.md`](docs/PLAN.md).
+Work toward 0.2 adds the Codex adapter (GPT Codex models in the terminal,
+`licode -p` and the desktop) and read-only import of your existing Claude Code
+and Codex sessions, projects and skills. See [`docs/PLAN.md`](docs/PLAN.md).
 
 ## Supported runtime
 
 | Runtime | Versions | Status |
 |---|---|---|
-| Claude Code | 2.1.346 | Verified. Any other version is refused (exit `5`) until it is checked. |
-| Codex | — | Arrives in 0.2 |
+| Claude Code | 2.1.346 | Verified. Newer 2.1 patches run with an unverified notice. Other versions are refused (exit `5`). |
+| Codex | 0.177.4, 0.178.0 | Verified with a local mock model and one short live turn; Manual mode only. Newer patches in 0.177 and 0.178 run with an unverified notice. Other versions are refused (exit `5`). |
 
 Licode uses your existing Claude Code sign-in. It never reads credentials:
 `licode doctor` asks `claude auth status` and keeps only whether you are
 signed in, the sign-in method and the provider.
+
+For Codex, Licode uses **Codex's own existing login** (`codex login`); Licode
+has no ChatGPT sign-in of its own yet. Licode asks `codex app-server` only
+for the account type and whether a sign-in is needed, and never reads
+`~/.codex/auth.json`. What that means
+for `~/.codex` is under [Codex](#codex).
 
 ## Build
 
@@ -70,6 +78,12 @@ licode -p "Explain src/main.cpp"
 licode -p "Plan a fix for the failing test" --permission-mode plan
 licode -p "Rename foo to bar" --permission-mode accept-edits --output-format json
 licode -C ~/src/project -p "…" --model haiku --output-format stream-json
+licode --runtime codex        # the terminal with Codex instead of Claude Code
+licode -p "…" --model codex:gpt-6.2-sol --effort low   # a Codex model (the prefix picks Codex)
+licode import                 # your Claude Code and Codex sessions, newest first
+licode import projects        # … the folders they ran in; also: skills
+licode import show codex:ID   # one session's transcript, redacted
+licode --resume claude:ID     # continue a session from your history (a copy)
 licode --desktop              # the desktop app, opening the current folder
 licode --desktop ~/src/project
 licode-desktop [FOLDER…]      # the same, started directly
@@ -78,8 +92,9 @@ licode app-server             # JSON-RPC over stdio, for graphical clients
 
 How `licode` reads its arguments, in order:
 
-1. `doctor` as the first argument is the subcommand, even if a folder of
-   that name exists. Use `-C ./doctor` to open such a folder.
+1. `doctor`, `import` and `app-server` as the first argument are
+   subcommands, even if a folder of that name exists. Use `-C ./doctor` to
+   open such a folder.
 2. With `-C DIR`, every other word is the prompt.
 3. An existing folder as the first word opens that folder; the remaining
    words are the prompt.
@@ -97,7 +112,10 @@ and under your KDE title bar buttons:
 - **Sidebar**: New chat, Open project… and Search (`Ctrl+K`), then the
   sessions grouped by project folder (chats last, each named after its first
   prompt), and a Settings menu at the bottom (Settings, Usage limits,
-  Developer mode). Drag its edge to resize it (220 to 480 px); `Ctrl+B` hides
+  Developer mode). Below the sessions, **History** lists your own Claude
+  Code and Codex sessions: open one to read its redacted transcript, and
+  **Continue** to resume a copy of it in the same runtime (the folder dialog
+  opens at its folder for you to confirm). Drag its edge to resize it (220 to 480 px); `Ctrl+B` hides
   it.
 - **Conversation**: a centred column. Your messages are bubbles on the right;
   each answer shows the model's icon and name, its text and tool calls (one
@@ -108,10 +126,17 @@ and under your KDE title bar buttons:
   send button (stop while a turn runs; `Esc` interrupts). Approval cards
   appear above it.
 - **Title bar**: the traffic lights, the sidebar button, the **model picker**
-  (model and reasoning effort), and on the right the session's actions, New
+  (model and reasoning effort; Codex's models are listed too when Codex is
+  installed, runnable and signed in, and picking another runtime's model
+  starts a new chat, because a session has one runtime; on the welcome
+  screen it chooses the runtime and model new chats start with), and on the right the session's actions, New
   chat and **Controls** (`Ctrl+Shift+B`), a panel with the session's folder,
   runtime, launch, state, the Session and Working tree diffs and usage
-  limits. It starts hidden.
+  limits. It starts hidden. **Compact context** in the session actions or Controls runs the runtime’s own compaction between turns.
+
+The usage ring in the lower-left sidebar shows the remaining quota for the
+selected model. Hover for the limit summary, or click for reset times, credits
+and a link to **Settings → Usage**, where both runtimes' reported quotas appear.
 
 The welcome screen has the same composer: sending starts a private chat with
 that prompt. **Open project…** opens a folder; **New chat** starts a chat in an empty
@@ -211,7 +236,8 @@ at once, and whatever you were typing stays in the prompt:
 | `/plan` | Switch to Plan mode |
 | `/diff [N\|PATH\|all]` | The Session diff: what changed since Licode started |
 | `/diff tree [N\|PATH\|all]` | The Working tree diff: staged, unstaged and untracked changes against Git |
-| `/usage` | Fetch live account usage limits, how much quota is left, and reset times from Claude Code |
+| `/usage` | Fetch live account usage limits, how much quota is left, and reset times from the current runtime |
+| `/compact` | Compact the model context between turns, keeping the transcript and Session diff. |
 | `/clear` | Start a new conversation. The Session diff keeps its starting point. |
 | `/help`, `/exit`, `/quit` | |
 
@@ -235,6 +261,52 @@ applied. Binary files are listed without a text diff. The snapshot keeps at
 most 1 MiB per file and 64 MiB in total (see `settings.json` below); past
 those limits files are listed by size and hash only. Secrets are redacted in
 both versions before they are compared.
+
+### Codex
+
+`licode --runtime codex`, a `codex:` model (`--model codex:<id>`, or a Codex
+model in the desktop's picker) or `--resume codex:ID` runs Codex through
+`codex app-server` instead of Claude Code, with the same events, approvals,
+interrupt, model and effort changes and diffs. Licode starts every Codex
+thread read-only and ephemeral, grants writes per turn through approvals,
+and keeps `ACCESS_TOKEN` out of the commands Codex runs.
+
+- **Modes:** only `manual`. `accept-edits`, `plan`, `auto` and `bypass` are
+  refused with exit `6` until they are verified for Codex. Headless Codex
+  runs deny every approval and report `denials_complete: false`, because
+  Codex does not report all refusals.
+- **Project configuration:** the project's `AGENTS.md`, `.codex/` config,
+  hooks, rules and MCP servers stay inactive, even if you trusted the folder
+  in Codex itself (Licode overrides that trust for its own threads, without
+  changing your `config.toml`). Codex loads repository skills
+  (`.codex/skills`, `.agents/skills`) with no way to turn them off, so Licode
+  refuses to start Codex in such a project (exit `7`).
+- **Your `~/.codex`:** Codex runs with your own Codex home, so your login and
+  `config.toml` (models, your own MCP servers) apply. Licode never writes
+  there itself, but the Codex process it starts does write its own logs and
+  state databases there (also for `licode doctor`'s check). Threads are
+  ephemeral: no session or history file is written, and resuming a session
+  forks a copy, so the original stays unchanged.
+- **Usage** counts against your own ChatGPT plan; Codex reports tokens, not
+  cost.
+
+### Your Claude Code and Codex history
+
+`licode import` lists, read only, what your installed runtimes already have:
+`sessions` (default; Claude Code's `~/.claude/projects/` and Codex's
+`~/.codex/sessions/`), `projects` (the folders those sessions ran in) and
+`skills` (`~/.claude/skills`, `~/.codex/skills`, `~/.agents/skills`).
+`--runtime claude|codex` filters, `--json` prints JSON, and `licode import show
+RUNTIME:ID` shows one transcript. `licode --resume RUNTIME:ID` (also with
+`-p`) continues a copy of a session in its own runtime, in the current
+folder or `-C DIR`, under the usual trust rules: the project's own
+configuration stays inactive.
+
+Licode treats these files as untrusted: it never changes `~/.claude` or
+`~/.codex`, does not follow symbolic links, never reads reasoning, credential
+or account lines, and redacts everything before showing it. Your user skills
+stay with their runtime: Claude Code loads `~/.claude/skills` itself, and
+Licode also offers them to Codex as an extra skill folder.
 
 ### Permission modes
 
@@ -291,7 +363,8 @@ by `[REDACTED]` everywhere Licode prints.
 | `4` | Not signed in |
 | `5` | Runtime unavailable: not found, unusable override, untested version, failed start or handshake |
 | `6` | Permission mode not supported, or not preserved by the runtime |
-| `7` | Unsafe environment: `HOME` or an XDG folder is relative or inside the project |
+| `7` | Unsafe environment (`HOME` or an XDG folder relative or inside the project), or a Codex project with repository skills |
+| `8` | Provider error (Codex: server, rate, usage or spend limit errors) |
 | `130` | Interrupted (Ctrl+C or SIGTERM; a second signal stops the runtime at once) |
 
 Bare `licode` exits `0` when you leave (`/exit`, Ctrl+D, Ctrl+C twice, or
@@ -301,8 +374,10 @@ fails or Claude Code cannot start. If Claude Code stops later, or reports a
 mode Licode did not choose (it is then stopped), Licode says so and stays
 open: `/clear` starts a new conversation.
 
-`licode doctor` exits `0` when at least one runtime is usable, `1` when none
-is or the configuration has a critical error, and `2` for invalid arguments.
+`licode doctor` checks Claude Code and Codex. It exits `0` when every
+installed runtime is usable (and at least one is), `1` when one of them needs
+attention, none is usable or the configuration has a critical error, and `2`
+for invalid arguments. A runtime that is not installed does not count.
 
 ## Configuration
 
@@ -315,7 +390,7 @@ otherwise Licode refuses to use them.
 `providers.json` sets the runtime executable instead of searching for it:
 
 ```json
-{ "claude": { "path": "/usr/bin/claude" } }
+{ "claude": { "path": "/usr/bin/claude" }, "codex": { "path": "/usr/bin/codex" } }
 ```
 
 The path must be absolute, executable and outside the project. Without it,
@@ -330,12 +405,22 @@ inside the project (including through symlinks).
   "allowBypassPermissions": false,
   "diffMaxFileBytes": 1048576,
   "diffMaxTotalBytes": 67108864,
-  "desktopAppearance": "system"
+  "desktopAppearance": "system",
+  "shareSystemPrompt": true,
+  "sharedSystemPrompt": "",
+  "claudeSystemPrompt": "",
+  "codexSystemPrompt": ""
 }
 ```
 
 `desktopAppearance` is the desktop app's light or dark mode: `system`
 (follow the desktop, the default), `light` or `dark`.
+
+Settings → System prompts lets you share custom instructions across all models
+(`shareSystemPrompt: true`, the default) or use a separate prompt for Claude Code
+and Codex (`false`). The selected prompt supplements the runtime's built-in
+instructions when a session starts. Each prompt can be left empty or contain up
+to 32,768 characters.
 
 `diffMaxFileBytes` and `diffMaxTotalBytes` are the Session diff snapshot's
 limits per file and in total, in bytes (positive whole numbers).
@@ -351,7 +436,8 @@ Claude Code gets a clean environment, for `licode`, `licode -p` and for the chec
 `LANG`, `LANGUAGE`, `LC_*`, the `XDG_*` folders, `DBUS_SESSION_BUS_ADDRESS`
 and `PATH` without empty, relative or project entries. Nothing else from your
 shell is passed on: no `ANTHROPIC_*`, `CLAUDE_*`, cloud-provider, proxy or
-`NODE_*` variables, so a project's shell setup (direnv, for example) cannot
+`NODE_*` variables, and no `CODEX_*`, `OPENAI_*`, `ACCESS_TOKEN` or
+`RUST_LOG` for Codex, so a project's shell setup (direnv, for example) cannot
 redirect or reconfigure Claude. Sign in with Claude Code itself (`claude auth
 login`); `licode doctor` lists the names of variables it did not pass on. All three
 refuse to read Licode's configuration or start Claude if `HOME`, a
@@ -360,12 +446,24 @@ resolves inside the project, including through a symbolic link (also one
 that points at a folder not created yet). `licode` and `licode -p` exit with
 code `7` in this case.
 
-## Limitations in 0.1c
+## Limitations
+
+Codex (0.2 work):
+
+- Only `manual` mode; repository skills block a Codex launch (exit `7`).
+- Licode's own Sign in with ChatGPT is not available: it waits for a way to
+  keep the token from Codex hooks. Codex's own login is used instead.
+- Whether Codex offers your `~/.claude/skills` to the model is not verified.
+- Listing a large history the first time takes a few seconds (about 2.4 s for
+  500 MB of Claude transcripts); later listings are cached.
+
+From 0.1c:
 
 - Signing in through environment variables (`ANTHROPIC_API_KEY`, Bedrock,
   Vertex) and proxy variables are not supported yet: they are not passed on.
 
-- Only Claude Code 2.1.346 is supported.
+- Automatic compaction events from both runtimes appear in the transcript. Automatic triggering at the full context limit is covered by fixtures and has not been exercised live.
+- Newer patch releases of a verified runtime minor version run marked not verified. Older untested patches, different minor or major versions and unreadable versions are refused.
 - `auto` and `bypass` modes are refused, and project trust is unavailable.
 - Exit codes `3` (from a runtime result) and `8` (provider error) are not
   derived yet: there is no recorded evidence of how Claude reports them, so

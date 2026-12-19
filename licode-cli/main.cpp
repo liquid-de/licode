@@ -6,6 +6,7 @@
 #include "doctor.h"
 #include "exitcode.h"
 #include "headless.h"
+#include "importcmd.h"
 #include "interactive.h"
 #include "output.h"
 
@@ -47,6 +48,8 @@ int main(int argc, char **argv)
         return runInteractive(req);
     case Request::Kind::AppServer:
         return runAppServer(req);
+    case Request::Kind::Import:
+        return runImport(req);
     case Request::Kind::Desktop: {
         const QString sibling = QCoreApplication::applicationDirPath() + QStringLiteral("/licode-desktop");
         const QString exe = QFileInfo(sibling).isExecutable()

@@ -2,7 +2,7 @@
 
 **Status** · Reviewed; 0.1a implements the Claude headless subset (see [0.1a implementation notes](#01a-implementation-notes)). Written 2026-12-14 from the Phase 0 evidence.  
 **Answers** · The five questions in [PLAN-PHASE-0.md §5](PLAN-PHASE-0.md#5-turn-evidence-into-decisions)  
-**Evidence** · [capabilities.md](capabilities.md) (Claude Code 2.1.346, Codex 0.177.4), protocol fixtures in [`protocol/`](../protocol/)
+**Evidence** · [capabilities.md](capabilities.md) (Claude Code 2.1.346, Codex 0.177.4 and 0.178.0), protocol fixtures in [`protocol/`](../protocol/)
 
 This document turns the recorded checks into decisions. It does not restate the [product plan](PLAN.md). Where the plan already decides something and the evidence agrees, this document only names the mechanism.
 
@@ -117,7 +117,7 @@ Project settings also reload mid-session and activate new hooks with no message 
 
 **Decision for Codex (0.2):**
 
-- **Licode-managed `CODEX_HOME`.** Codex keeps trust permanently in `CODEX_HOME/config.toml`, so Licode runs Codex against its own `CODEX_HOME` and never the user's. Licode writes the trust entries itself.
+- **Licode-managed `CODEX_HOME`** stays the plan for Licode's own Sign in with ChatGPT, which is still blocked (E06). **Until then 0.2 uses Codex's own existing login**, so Codex runs with the user's own `CODEX_HOME`. What that implies, and how Licode keeps the user's trust from applying, is under [0.2 implementation notes](#02-implementation-notes).
 - **Never request workspace-write at `thread/start`.** Doing so silently writes folder trust (Verified, E04). Threads start read-only, and writes are granted per turn.
 - **Open restricted** = untrusted folder, read-only start, `project_doc_max_bytes: 0`. Project config, MCP servers and hooks stay off, and `AGENTS.md` is suppressed. Repository skills still load and have no switch (Verified), so Open restricted is **disabled for projects that contain `.codex/skills` or `.agents/skills`**, with that reason shown.
 - **Trust project:** project hooks stay unavailable in 0.2, for two reasons:
@@ -132,10 +132,10 @@ Project settings also reload mid-session and activate new hooks with no message 
 - **Live reload.** Claude: handled by controlled configuration (above). Codex: changes during a running session are open, and Licode-managed trust limits the risk in the meantime.
 - **Version mismatch.** Each adapter reads the runtime version with `--version` from a neutral directory before launch and looks up its capability table:
   - **a tested version** enables the Verified rows;
-  - **a newer patch or minor version** runs with the same rows, shows a "not verified with this version" notice in `licode doctor` and on the status line, and sends unknown messages to `RawEvent`;
-  - **a newer major version, or a Codex version whose regenerated schema drops a method the adapter uses**, makes the runtime unavailable (exit `5`).
+  - **a newer patch in a verified major.minor version** runs with the same rows, shows a "not verified with this version" notice in `licode doctor` and on the status line, and sends unknown messages to `RawEvent`;
+  - **an older untested patch, a different major or minor version, or an unreadable version**, makes the runtime unavailable (exit `5`).
 
-  This is a Proposed policy. **0.1a is stricter:** every headless run depends on the restricted-launch guarantees, so any version other than a tested one is refused with exit `5`, and `licode doctor` reports it as unverified.
+  The same policy applies to both runtimes in all entry points. Doctor reports a runnable unverified version as a warning, and a refused version as an error.
 - **Timeouts.**
   - Handshakes (`initialize`, `thread/start`) time out after 30 s, giving exit `5`.
   - Interactive approvals never time out.
@@ -164,11 +164,11 @@ Project settings also reload mid-session and activate new hooks with no message 
 | `1` | No `result`; or `is_error` with no specific cause | No `turn/completed`; or `failed` with no specific cause | Verified (missing result) |
 | `2` | Licode argument parsing | Same | Licode-side |
 | `3` | Not yet observed: every denial so far recovered | Not observed | **Open** |
-| `4` | `is_error` with an auth failure ("Not logged in") | Open: no auth failure exercised | Verified for Claude |
+| `4` | `is_error` with an auth failure ("Not logged in") | `codexErrorInfo: unauthorized` (from the 0.178.0 schema; not observed) | Verified for Claude |
 | `5` | Executable missing, handshake failed, version policy | Same | Proposed |
 | `6` | Requested mode unavailable for this runtime or version | Same | Proposed (capability table) |
 | `7` | Trust unmet before launch; in 0.1a, `HOME`, an XDG folder or Licode's config folder relative or inside the project | Same | Licode-side |
-| `8` | Provider or network error | `failed` turn. The error text is generic ("high demand") even for an HTTP 500, so classify by error type, never by text. | **Open:** find the classification field |
+| `8` | Provider or network error | `failed` turn with a provider-side `codexErrorInfo` (server, rate, usage, spend, policy, connection kinds). The text is generic ("high demand") even for an HTTP 500, so Licode classifies by `codexErrorInfo`, never by text. | Codex: field found (0.2); recorded provider error gives `8` |
 | `130` | Licode-initiated interrupt from Ctrl+C or SIGTERM | Same | Verified mechanism |
 
 **Rule:** a `subtype: "success"` with `is_error: true` is a failure (seen with `--bare`). Read `is_error`, `terminal_reason` and the error cause, not `subtype` alone.
@@ -254,7 +254,9 @@ Delegation tool calls go through the parent's normal approval path: Claude `can_
 | Codex Open restricted with repository skills | Skills load untrusted with no switch | A switch, or an upstream change |
 | Claude Trust project for projects with executable or routing entries | No selective loading. Project settings reload live and can redirect credentials. | The instruction-delivery check |
 | Claude `--bare` | Fails with a subscription sign-in | API-key sign-in only, if ever needed |
-| Codex Accept edits, Auto, Plan, Bypass | Not shown to meet Licode's definitions | Checks in 0.2 |
+| Codex Accept edits, Auto, Plan, Bypass | Not shown to meet Licode's definitions; refused with exit `6` | Open check 2 |
+| Licode-managed `CODEX_HOME` | Only needed for Licode's own ChatGPT sign-in, which is blocked; 0.2 uses the user's home with a per-thread trust pin | With Sign in with ChatGPT |
+| Importing "environments" | The term is ambiguous (Claude Code desktop environments, Codex cloud environments, environment settings) | The user's answer |
 | Codex `dynamicTools` | Experimental API | Stable release |
 | Runtime-native sub-agents (Claude Task, Codex `multi_agent_v1`) | They bypass Licode's supervision, approvals routing and usage accounting. Codex offers `multi_agent_v1` to the model by default. | Find a switch to turn them off, or surface them as children. Open. |
 
@@ -312,7 +314,7 @@ Chats carry no project context, so a switch carries the conversation itself:
 
 **In Code** the runtime owns the conversation, so Licode uses the runtime's own compaction where it is verified, and its handoff where it is not:
 
-- **Runtime compaction.** Codex has `thread/compact/start` (present in the 0.177.4 schema, not yet exercised). Claude Code compacts on `/compact` and automatically near the context limit; whether `/compact` works over stream-json, and how its boundary message looks, is not recorded. Each needs a Phase 0-style check before Licode offers it. Once verified, a **Compact** action and `/compact` in the terminal call it, and Licode shows the runtime's compaction as an event in the transcript.
+- **Runtime compaction.** Implemented in 0.2. Claude Code uses `/compact` over stream-json; Codex uses `thread/compact/start`. The desktop **Compact context** action and terminal `/compact` invoke the runtime between turns. Both runtime boundary messages produce a canonical `compaction` event (manual or auto, token counts where reported). Compaction runs as an interruptible turn; automatic boundary events preserve the ongoing turn. See [runtime evidence](capabilities.md#compaction-02).
 - **Fresh session from a handoff.** When runtime compaction is unavailable or not wanted, Licode can start a new runtime session in the same environment, seeded with the project brief and the handoff packet. This costs no model tokens to produce: the same packet used to switch providers, used here to switch to a fresh context on the same model.
 - **The Session diff and the transcript Licode shows are unaffected** by either: compaction changes only what the model keeps in context.
 
@@ -368,6 +370,37 @@ Decided 2026-12-19:
 
 **Still needs live checks:** a turn, an approval and an interrupt in the window against Claude 2.1.346 (the sign-in on the development machine had expired; the app-server did start Claude and read its models), the four open checks above, `licode --desktop` from a terminal, the window's `app_id` matching `org.kde.licode.desktop` in the task manager, and the frameless window under KWin: moving by the title bar, resizing from the edges, double-click to maximize, shadow and rounded corners.
 
+### 0.2 implementation notes
+
+**Codex adapter** (`licode-core/codex/`): `codex app-server` over stdio, one process per session, `CodexSession` deriving from the runtime-neutral `AgentSession` (`licode-core/agentsession.h`) that `ClaudeSession` also implements, so the terminal, `licode -p`, the app server and the desktop drive both the same way and get the same canonical events.
+
+- **Versions:** `codex --version` from `/` with the clean environment; 0.177.4 and 0.178.0 are verified; newer patches in either minor run marked not verified, and other versions exit `5` (`unverified_version`), as for Claude. Method and field names come from `codexprotocol.h`, which the tests check against both pinned schemas.
+- **Start:** `initialize` (client `licode`) → `initialized` → `model/list` → `skills/extraRoots/set` → `thread/start` (or `thread/fork`) → `turn/start`, all handshakes 30 s (exit `5`). `thread/start` always sends `cwd`, `sandbox: "read-only"`, `approvalsReviewer: "user"`, `ephemeral: true` and `config: {shell_environment_policy.exclude: ["ACCESS_TOKEN"], project_doc_max_bytes: 0, projects.<root>.trust_level: "untrusted"}`. A reply that is not ephemeral (exit `5`) or whose sandbox is not `readOnly` (exit `6`) stops the runtime before any turn. Writes are granted per turn only, never at `thread/start`.
+- **Modes:** only **Manual** is exposed (`on-request`, read-only; headless `never`). Accept edits, Auto, Plan and Bypass are refused with exit `6` (`mode_unsupported`) until open check 2 maps them.
+- **Approvals:** command and file-change requests and MCP tool elicitations (`_meta.codex_approval_kind: mcp_tool_call`) become approval cards offering only Allow and Deny. Every other server request (user input, dynamic tools, permissions, token refresh, attestation) is declined or answered "method not found". Headless runs and requests outside a turn are declined at once. Interrupt closes the open approvals itself (Codex sends no `serverRequest/resolved`) and sends `turn/interrupt`; no answer within 10 s stops the runtime.
+- **Events:** agent messages → `text`/`text_delta` (through the stream redactor); commands, file changes, MCP calls and web searches → `tool_call`/`tool_result` (output capped at 64 KiB); reasoning and the echoed user message are dropped; usage at turn end with `cost_source: "not reported by Codex"`.
+- **Models and effort** are checked against `model/list` (hidden models and unknown efforts dropped) and apply from the next `turn/start`. `--model codex:<id>` and `--runtime codex` choose the runtime; in the desktop, picking the other runtime's model starts a new chat, because a session has one runtime.
+- **Repository skills** (`.codex/skills`, `.agents/skills` from the launch folder up to the Git root) load in untrusted folders with no switch, so a Codex launch in such a project is refused with exit `7` (`restricted_unavailable`). Project hooks stay off (E06 still fails on 0.178.0).
+
+**Codex's own login, and what it implies.** Licode has no ChatGPT sign-in of its own yet (blocked by E06). Codex therefore runs with the user's existing Codex login, as the Phase 0 spikes did against a synthetic home. Checked before building it (`spikes/codex/user_home.py`, [capabilities](capabilities.md#the-users-own-codex_home)):
+
+- Codex runs with the user's own `~/.codex` (Licode never forwards `CODEX_HOME`, `OPENAI_*`, `ACCESS_TOKEN` or `RUST_LOG`; `licode doctor` lists them as not passed). Licode never reads, copies or writes `auth.json`, and never writes `~/.codex` itself.
+- **The Codex process does write there:** its logs and state databases (`logs_*.sqlite`, `state_*.sqlite` and related), `installation_id`, `.tmp`, and `skills/.system` on first run. `licode doctor` and the desktop's runtime check start `codex app-server` for `account/read` and `model/list`, so they write these too. Threads are ephemeral, so no session file, history line or rollout is written (Verified live: `~/.codex/sessions` and `session_index.jsonl` unchanged).
+- **The user's `config.toml` applies** (model defaults, their own MCP servers, profiles), except trust: the user's `[projects."<path>"]` trust would load project config, MCP servers and hooks in Licode's restricted launch, so Licode pins `trust_level = "untrusted"` per thread for the project root and every trusted ancestor of it (Verified; `config.toml` unchanged).
+- `auth.json` stays readable to commands Codex runs in its read-only sandbox, exactly as in plain Codex. The token never sits in the environment, so the `ACCESS_TOKEN` exclusion is defence in depth here.
+- Usage counts against the user's own ChatGPT plan, and Codex reports no cost.
+
+**Import of existing Claude Code and Codex data** (`licode-core/import/runtimestores.*`, `licode import`, app-server `import/list` and `import/read`, the desktop's History section):
+
+- **Sources:** Claude transcripts `~/.claude/projects/*/*.jsonl`; Codex rollouts `~/.codex/sessions/**/rollout-*.jsonl` plus titles from `session_index.jsonl`; user skills in `~/.claude/skills`, `~/.codex/skills` and `~/.agents/skills`. Projects are the folders those sessions ran in. Licode does not read `~/.claude.json`, `~/.claude/settings*.json`, `auth.json`, `config.toml` (except the trust headers above) or any credential store.
+- **Read only, untrusted:** files are opened read-only, symbolic links are not followed, lines and files are capped, and only the record types Licode shows are parsed (Claude `user`, `assistant`, `custom-title`, `summary`; Codex `session_meta`, `turn_context`, `response_item` messages and tool calls). Thinking and reasoning are never read; Claude's `api-request*` lines (which carry a credential and an account) are dropped unread; sidechains, meta and wrapper text and Codex's injected context are skipped. Text loses control and bidi characters and passes the redactor before display, in every client. Tests check that no store file changes.
+- **Resume** runs in the matching runtime, restricted as any launch: Claude `--resume <id> --fork-session`, Codex `thread/fork` with `ephemeral: true`, so the original session is never changed. The folder's project skills, hooks, MCP servers and settings stay inactive under the same trust rules.
+- **User skills:** Claude loads `~/.claude/skills` itself (`--setting-sources user`). Codex loads its own `~/.codex/skills` and `~/.agents/skills`; Licode also passes `~/.claude/skills` as an extra root. That root is listed by `skills/list`, but whether the model is offered it is open (it was not seen in the mock request).
+- **Environments** are not imported: what they should mean is still to be decided.
+- **Performance:** listing reads only headers and is cached per file (size and modification time); a cold listing of about 500 MB of Claude transcripts takes about 2.4 s.
+
+**Still needs live checks:** a Codex approval, interrupt and model change against the real model (only one live turn was run); resume of a real Codex session and of a Claude session (Claude 2.1.353 is installed and untested, so Licode refuses it); the desktop picker and History with real stores.
+
 ### Open before the 0.1 release (Claude)
 
 Every Claude version besides 2.1.346, the headless Auto and Bypass guarantees, and:
@@ -378,15 +411,20 @@ Every Claude version besides 2.1.346, the headless Auto and Bypass guarantees, a
 4. ~~Temporary sessions~~: resolved in 0.1a; only an empty `memory/` folder is created.
 5. **Invalid `--settings` JSON** is silently ignored (per `--help`), so Licode must validate its generated file before launch. Confirm the behavior.
 6. **A terminal permission failure** to anchor exit code `3`, and a blocked action in Auto.
-7. **Fork** (`--fork-session`).
+7. **Fork** (`--fork-session`). 0.2 uses it to resume imported sessions; covered by the fake runtime only.
 8. **Plan files:** Claude writes plans to `~/.claude/plans/` without asking (seen in 0.1b). Find a launch option that keeps them in memory, or disclose it.
 
 ### Before 0.2 (Codex)
 
-1. **Live config change mid-session** (E03).
-2. **Accept edits mapping** against Licode's definition; Plan, Auto and Bypass mappings.
-3. **Denial reporting under `approvalPolicy: never`.**
-4. **The provider and auth error classification field**, for exit codes `4` and `8`.
-5. **File-change approvals** (`apply_patch`) with a tool set that includes it.
-6. **A switch for `multi_agent_v1`.**
-7. **E06 rerun** after any change in how hooks receive their environment. Live ChatGPT sign-in waits for it.
+Status after the 0.2 adapter (2026-12-19):
+
+1. **Live config change mid-session** (E03). Open.
+2. **Accept edits mapping** against Licode's definition; Plan, Auto and Bypass mappings. Open: 0.2 exposes Manual only and refuses the rest (exit `6`).
+3. **Denial reporting under `approvalPolicy: never`.** Open: headless Codex output keeps `denials_complete: false`.
+4. ~~**The provider and auth error classification field**~~: closed. `turn.error.codexErrorInfo` (0.178.0 schema) maps `unauthorized` to `4` and provider-side kinds to `8`. `4` is not yet observed.
+5. **File-change approvals** (`apply_patch`). Open: the adapter handles `item/fileChange/requestApproval`, but no run produced one.
+6. **A switch for `multi_agent_v1`.** Open.
+7. **E06 rerun** after any change in how hooks receive their environment. Rerun on 0.178.0: still fails. Live ChatGPT sign-in waits for it.
+8. **Compaction, manual and automatic, in both runtimes** (manual verified; automatic boundary handling tested with fixtures, full-limit live trigger open): Claude's `/compact` over stream-json and its auto-compact; Codex's `thread/compact/start` and its automatic compaction. Record the events and boundary each emits, that sessions keep their mode, approvals, model and diff afterwards, that nothing is written outside the session, and failure and interrupt behaviour. See PLAN.md Phase 2.
+9. **Codex extra skill roots:** does the model get skills set through `skills/extraRoots/set` (seen in `skills/list`, not in the request)?
+10. **Untested Codex and Claude versions:** each new release needs its schema pinned and the spikes rerun before Licode marks it verified. Claude 2.1.353 runs marked not verified.

@@ -40,4 +40,16 @@ struct ProjectSource {
 // directory, or the filesystem root. User-level ~/.claude is not listed.
 QList<ProjectSource> inspectClaudeSources(const ProjectLocation &project);
 
+// The same for Codex (docs/capabilities.md, Codex E01): AGENTS.md and
+// AGENTS.override.md, .codex/ (config.toml, hooks.json, rules, skills) and
+// .agents/skills, from the launch folder up to the Git root (the launch
+// folder only outside Git). Codex itself reads ancestors no higher than
+// the project root.
+QList<ProjectSource> inspectCodexSources(const ProjectLocation &project);
+
+// Repository skill folders among the Codex sources. Codex loads them even
+// in an untrusted folder, with no switch to turn them off, so Licode cannot
+// open such a project restricted with Codex (docs/design.md).
+QStringList codexRepositorySkillFolders(const QList<ProjectSource> &codexSources);
+
 } // namespace licode

@@ -259,11 +259,15 @@ export class Desktop {
       if (result.ok && (checked.method === 'config/read' || checked.method === 'config/write')) this.applyAppearance(result.result);
       return result;
     });
-    ipcMain.handle('licode:chooseDirectory', async (event) => {
+    // `startAt`: where the dialog opens (a resumed session's folder). The
+    // folder still counts as chosen only once the person confirms it.
+    ipcMain.handle('licode:chooseDirectory', async (event, startAt: unknown) => {
       if (!this.senderAllowed(event) || !this.window) return null;
+      const defaultPath = typeof startAt === 'string' && startAt.startsWith('/') && startAt.length <= 4096 && !startAt.includes('\0') ? startAt : undefined;
       const r = await dialog.showOpenDialog(this.window, {
         title: 'Open Project Folder',
         properties: ['openDirectory'],
+        ...(defaultPath ? { defaultPath } : {}),
       });
       if (r.canceled || r.filePaths.length === 0) return null;
       const dir = directoryArgument(r.filePaths[0]!, '/');

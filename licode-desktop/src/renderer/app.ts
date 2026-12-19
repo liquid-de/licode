@@ -9,6 +9,10 @@
 import type {
   Approval,
   ApprovalOption,
+  ImportedSession,
+  ImportedTranscript,
+  ModelInfo,
+  RuntimeName,
   BridgeResult,
   DiffFile,
   DiffView,
@@ -58,6 +62,14 @@ interface SessionUI {
 }
 
 const sessions = new Map<string, SessionUI>();
+// The runtime and model a new chat or project starts with (picked on the
+// welcome screen's model button), and the models Codex offers.
+let preferred: { runtime: RuntimeName; model: string } = { runtime: 'claude', model: '' };
+let codexModels: ModelInfo[] = [];
+let codexUsable = false;
+// The user's own Claude Code and Codex history (import/list).
+let imported: ImportedSession[] = [];
+let importedTotal = 0;
 let current: string | null = null;
 let developerMode = false;
 let serverDown = false;
@@ -106,6 +118,14 @@ function stateLabel(s: SessionSnapshot, ui: SessionUI): string {
     case 'ended':
       return 'Stopped';
   }
+}
+
+function runtimeTitle(name: string): string {
+  return name === 'codex' ? 'Codex' : 'Claude Code';
+}
+
+function rt(ui: SessionUI): string {
+  return runtimeTitle(ui.snap.runtime.name);
 }
 
 function errorText(e: RpcError): string {
@@ -230,10 +250,11 @@ function sourceList(sources: ProjectSource[]): HTMLElement {
   );
 }
 
-// The trust prompt: what Claude Code would load from this folder.
-function trustPrompt(directory: string, sources: ProjectSource[], trust: TrustInfo): Promise<'open_restricted' | null> {
+// The trust prompt: what the runtime would load from this folder.
+function trustPrompt(directory: string, sources: ProjectSource[], trust: TrustInfo, runtime: RuntimeName = preferred.runtime): Promise<'open_restricted' | null> {
+  const name = runtimeTitle(runtime);
   return showDialog<'open_restricted' | null>(
-    'This folder has configuration Claude Code would load',
+    `This folder has configuration ${name} would load`,
     (_body, close) => {
       const openBtn = h('button', { class: 'primary', onclick: () => close('open_restricted') }, 'Open restricted');
       queueMicrotask(() => openBtn.focus());
@@ -243,7 +264,7 @@ function trustPrompt(directory: string, sources: ProjectSource[], trust: TrustIn
         h(
           'p',
           null,
-          'Open restricted keeps all of it inactive: Claude Code starts without the project’s instructions, settings, hooks, MCP servers or helpers.',
+          `Open restricted keeps all of it inactive: ${name} starts without the project’s instructions, settings, hooks, MCP servers or helpers.`,
         ),
         trust.trust_project_available ? null : h('p', { class: 'muted' }, trust.trust_project_unavailable_reason),
         buttonRow(
@@ -266,11 +287,24 @@ function trustPrompt(directory: string, sources: ProjectSource[], trust: TrustIn
 
 // ------------------------------------------------------------------ sessions
 
-async function openProject(directory?: string | null, prompt?: string): Promise<void> {
+// `extra`: runtime, model or resume for this start; otherwise the runtime
+// and model picked on the welcome screen.
+function startChoice(extra: Record<string, unknown> = {}): Record<string, unknown> {
+  const out: Record<string, unknown> = { ...extra };
+  if (!out.runtime && !out.resume) {
+    out.runtime = preferred.runtime;
+    if (preferred.model && !out.model) out.model = preferred.model;
+  }
+  return out;
+}
+
+async function openProject(directory?: string | null, prompt?: string, extra: Record<string, unknown> = {}): Promise<void> {
   if (serverDown) return;
   const dir = directory ?? (await bridge.chooseDirectory());
   if (!dir) return;
-  const inspect = await call('project/inspect', { directory: dir });
+  const choice = startChoice(extra);
+  const runtime = (choice.runtime ?? String(choice.resume ?? '').split(':')[0] ?? 'claude') as RuntimeName;
+  const inspect = await call('project/inspect', { directory: dir, runtime });
   if (!inspect.ok) {
     await showLaunchError(inspect.error);
     return;
@@ -280,18 +314,18 @@ async function openProject(directory?: string | null, prompt?: string): Promise<
     await showLaunchError({ code: -32001, message: info.message, data: info });
     return;
   }
-  const params: Record<string, unknown> = { directory: dir };
+  const params: Record<string, unknown> = { directory: dir, ...choice };
   if (info.trust.required) {
-    const decision = await trustPrompt(info.project.launch_dir, info.sources, info.trust);
+    const decision = await trustPrompt(info.project.launch_dir, info.sources, info.trust, runtime);
     if (!decision) return;
     params.trust = decision;
   }
   await startSession(params, prompt);
 }
 
-async function newChat(prompt?: string): Promise<void> {
+async function newChat(prompt?: string, extra: Record<string, unknown> = {}): Promise<void> {
   if (serverDown) return;
-  await startSession({ scratch: true }, prompt);
+  await startSession({ scratch: true, ...startChoice(extra) }, prompt);
 }
 
 async function startSession(params: Record<string, unknown>, prompt?: string): Promise<void> {
@@ -301,7 +335,7 @@ async function startSession(params: Record<string, unknown>, prompt?: string): P
   if (!r.ok) {
     if (r.error.data?.kind === 'trust_required' && r.error.data.sources && r.error.data.trust) {
       // The folder changed since it was inspected: ask again.
-      const decision = await trustPrompt(String(params.directory), r.error.data.sources, r.error.data.trust);
+      const decision = await trustPrompt(String(params.directory), r.error.data.sources, r.error.data.trust, (params.runtime as RuntimeName) ?? 'claude');
       if (decision) await startSession({ ...params, trust: decision }, prompt);
       return;
     }
@@ -327,6 +361,7 @@ async function startSession(params: Record<string, unknown>, prompt?: string): P
     });
     const ui = sessions.get(snap.session_id)!;
     for (const note of snap.capture_notes) notice(ui, 'info', `Diff baseline: ${note}`);
+    if (snap.resumed_from) notice(ui, 'info', `Continuing ${snap.resumed_from} from your ${runtimeTitle(snap.runtime.name)} history. Licode works on a copy; the original session is not changed.`);
     void refreshChanges(ui);
   }
   const ui = sessions.get(snap.session_id)!;
@@ -338,7 +373,7 @@ async function startSession(params: Record<string, unknown>, prompt?: string): P
   sendPending(ui);
 }
 
-// Sends the prompt typed on the welcome screen once Claude Code is ready.
+// Sends the prompt typed on the welcome screen once the runtime is ready.
 function sendPending(ui: SessionUI): void {
   if (!ui.pending || ui.snap.state !== 'idle') return;
   const text = ui.pending;
@@ -376,7 +411,7 @@ async function closeSession(id: string): Promise<void> {
     const ok = await showDialog<boolean>(
       'Close this session?',
       (_b, close) => [
-        h('p', null, 'A turn is running. Closing stops Claude Code and discards this conversation.'),
+        h('p', null, `A turn is running. Closing stops ${rt(ui)} and discards this conversation.`),
         buttonRow(h('button', { onclick: () => close(false) }, 'Cancel'), h('button', { class: 'danger', onclick: () => close(true) }, 'Close session')),
       ],
       false,
@@ -471,6 +506,107 @@ function renderSidebar(): void {
     }
     list.appendChild(h('div', { class: 'session-group', role: 'listitem' }, header, items));
   }
+  renderImported(list);
+}
+
+// The user's own Claude Code and Codex sessions, read only: open one to see
+// its (redacted) transcript and continue it in the matching runtime.
+function renderImported(list: HTMLElement): void {
+  if (!imported.length) return;
+  const key = '\u0001imported';
+  const collapsed = !collapsedGroups.has(key + ':open');
+  const header = h(
+    'div',
+    { class: 'group-header' },
+    h(
+      'button',
+      {
+        class: 'group-toggle',
+        'aria-expanded': String(!collapsed),
+        title: 'Sessions from your Claude Code and Codex history (read only)',
+        onclick: () => {
+          if (collapsed) collapsedGroups.add(key + ':open');
+          else collapsedGroups.delete(key + ':open');
+          renderSidebar();
+        },
+      },
+      h('span', { class: 'group-name' }, `History (${importedTotal})`),
+      icon('chevron'),
+    ),
+    h('button', { class: 'tool-button small-icon', title: 'Reload your history', 'aria-label': 'Reload your history', onclick: () => void refreshImported() }, icon('search')),
+  );
+  const items = h('div', { class: 'group-items', role: 'group', hidden: collapsed });
+  for (const se of imported) {
+    const when = (se.updated_at || se.started_at).slice(0, 10);
+    items.appendChild(
+      h(
+        'div',
+        { class: 'session-item', role: 'listitem' },
+        h(
+          'button',
+          {
+            class: 'session-open',
+            title: `${runtimeTitle(se.runtime)} · ${when} · ${se.project || 'unknown folder'}`,
+            onclick: () => void openImported(se),
+          },
+          h('span', { class: 'session-icon' }, se.runtime === 'codex' ? modelIcon('codex', 'model-icon tiny') : runtimeIcon('claude-code', 'model-icon tiny')),
+          h('span', { class: 'session-name' }, visibleText(se.title || '(untitled)')),
+        ),
+      ),
+    );
+  }
+  list.appendChild(h('div', { class: 'session-group imported', role: 'listitem' }, header, items));
+}
+
+async function refreshImported(): Promise<void> {
+  const r = await call<{ sessions: ImportedSession[]; total: number }>('import/list', { what: 'sessions', limit: 100 });
+  if (!r.ok) return;
+  imported = r.result.sessions;
+  importedTotal = r.result.total;
+  renderSidebar();
+}
+
+async function openImported(se: ImportedSession): Promise<void> {
+  const r = await call<ImportedTranscript>('import/read', { ref: se.ref });
+  if (!r.ok) {
+    await showLaunchError(r.error);
+    return;
+  }
+  const t = r.result;
+  const choice = await showDialog<'resume' | null>(
+    t.session.title || `${runtimeTitle(se.runtime)} session`,
+    (_body, close) => {
+      const entries = h('div', { class: 'imported-transcript' });
+      for (const e of t.entries) {
+        if (e.role === 'tool')
+          entries.appendChild(h('div', { class: 'tool' }, h('strong', null, visibleText(e.tool ?? 'tool')), ' ', h('span', { class: 'muted' }, visibleText(e.text.slice(0, 300)))));
+        else
+          entries.appendChild(
+            h('div', { class: `msg ${e.role}` }, h('div', { class: 'msg-head' }, e.role === 'user' ? 'You' : runtimeTitle(se.runtime)), h('div', { class: 'msg-body' }, visibleText(e.text))),
+          );
+      }
+      const where = se.project_exists ? `${se.project} (confirm it in the folder dialog)` : se.project ? `a private chat (${se.project} no longer exists)` : 'a private chat';
+      const resume = h('button', { class: 'primary', onclick: () => close('resume') }, `Continue in ${runtimeTitle(se.runtime)}`);
+      return [
+        h('p', { class: 'muted' }, visibleText(`${runtimeTitle(se.runtime)} ${se.runtime_version} · ${se.model || 'model unknown'} · ${(se.updated_at || se.started_at).slice(0, 16).replace('T', ' ')}`)),
+        entries,
+        t.truncated ? h('p', { class: 'muted' }, 'Only the start of this transcript is shown.') : null,
+        h('p', { class: 'muted small' }, visibleText(`Continues in ${where}, restricted, on a copy: the original session is not changed.`)),
+        buttonRow(h('button', { onclick: () => close(null) }, 'Close'), resume),
+      ];
+    },
+    null,
+    true,
+  );
+  if (choice !== 'resume') return;
+  if (!se.project_exists) {
+    await newChat(undefined, { resume: se.ref });
+    return;
+  }
+  // The folder comes from the runtime's own files: the person confirms it
+  // in the folder dialog, like any project.
+  const dir = await bridge.chooseDirectory(se.project);
+  if (dir) await openProject(dir, undefined, { resume: se.ref });
 }
 
 // ------------------------------------------------------------------ main view
@@ -482,6 +618,8 @@ function renderMain(): void {
   // Names the window in the task manager.
   document.title = ui ? `${visibleText(sessionTitle(ui))} — Licode` : 'Licode';
   renderTitlebar(ui);
+  renderUsageIndicator();
+  void refreshUsage(ui?.snap.runtime.name ?? preferred.runtime);
   welcome.hidden = !!ui;
   view.hidden = !ui;
   document.body.classList.toggle('no-session', !ui);
@@ -501,7 +639,7 @@ function renderMain(): void {
       'p',
       { class: 'lead' },
       visibleText(s.scratch ? 'A private chat in an empty folder' : folderName(s.project.launch_dir)),
-      ` · Claude Code ${s.runtime.version} · restricted launch`,
+      ` · ${rt(ui)} ${s.runtime.version}${s.runtime.version_status === "unverified" ? " (not verified)" : ""} · restricted launch`,
     ),
   );
   view.append(hero, ui.transcript, h('div', { id: 'approval-area' }), h('div', { id: 'composer', class: 'composer' }));
@@ -527,7 +665,16 @@ function renderTitlebar(ui: SessionUI | undefined): void {
   clear(title);
   clear(menuBox);
   if (!ui) {
-    title.appendChild(h('button', { class: 'model-button', disabled: true, title: 'Open a project or start a chat to choose a model' }, runtimeIcon('claude-code'), h('span', { class: 'model-name' }, 'Claude Code')));
+    const label = preferred.runtime === 'codex' ? codexModels.find((m) => m.value === preferred.model)?.display_name || preferred.model || 'Codex' : 'Claude Code';
+    const button = h(
+      'button',
+      { class: 'model-button', 'aria-haspopup': 'menu', title: 'The runtime and model new chats and projects start with' },
+      preferred.runtime === 'codex' ? modelIcon(`codex ${label}`) : runtimeIcon('claude-code'),
+      h('span', { class: 'model-name' }, visibleText(label)),
+      icon('chevron'),
+    );
+    button.addEventListener('click', () => showMenu(button, startMenu()));
+    title.appendChild(button);
     return;
   }
   const s = ui.snap;
@@ -546,6 +693,8 @@ function renderTitlebar(ui: SessionUI | undefined): void {
   );
   picker.addEventListener('click', () => showMenu(picker, modelMenu(ui)));
   title.appendChild(picker);
+  if (s.runtime.version_status === 'unverified')
+    title.appendChild(h('span', { class: 'badge warn', title: `${rt(ui)} ${s.runtime.version} is not verified with this Licode` }, 'not verified'));
   const button = h('button', { class: 'tool-button', title: 'Session actions', 'aria-label': 'Session actions', 'aria-haspopup': 'menu' }, icon('more'));
   button.addEventListener('click', () => showMenu(button, sessionActions(ui), 'end'));
   menuBox.appendChild(button);
@@ -572,7 +721,24 @@ function modelMenu(ui: SessionUI): MenuItem[] {
       });
     }
   } else {
-    items.push({ label: s.model || 'Default model', checked: true, disabled: true, detail: 'Claude Code did not report which models it offers, so the model cannot change in this session.' });
+    items.push({ label: s.model || 'Default model', checked: true, disabled: true, detail: `${rt(ui)} did not report which models it offers, so the model cannot change in this session.` });
+  }
+  // The other runtime's models start a new chat in the same place: one
+  // runtime per session.
+  const place = s.scratch ? null : s.project.launch_dir;
+  const startElsewhere = (extra: Record<string, unknown>) => (place ? openProject(place, undefined, extra) : newChat(undefined, extra));
+  if (s.runtime.name === 'claude' && codexUsable && codexModels.length) {
+    items.push({ separator: true, label: '' }, { heading: true, label: 'Codex (new chat)' });
+    for (const m of codexModels)
+      items.push({
+        label: m.display_name || m.value,
+        image: modelIcon(`codex ${m.value} ${m.display_name}`),
+        detail: m.description,
+        run: () => void startElsewhere({ runtime: 'codex', model: m.value }),
+      });
+  } else if (s.runtime.name === 'codex') {
+    items.push({ separator: true, label: '' }, { heading: true, label: 'Claude Code (new chat)' });
+    items.push({ label: 'Claude Code', image: runtimeIcon('claude-code'), run: () => void startElsewhere({ runtime: 'claude' }) });
   }
   items.push({ separator: true, label: '' }, { heading: true, label: 'Reasoning effort' });
   const efforts = ['', ...s.supported_efforts];
@@ -586,6 +752,32 @@ function modelMenu(ui: SessionUI): MenuItem[] {
         if (!r.ok) notice(ui, 'error', `Reasoning effort: ${errorText(r.error)}`);
       },
     });
+  }
+  return items;
+}
+
+// The welcome screen's picker: which runtime and model new chats use.
+function startMenu(): MenuItem[] {
+  const pick = (runtime: RuntimeName, model: string) => {
+    preferred = { runtime, model };
+    renderMain();
+  };
+  const items: MenuItem[] = [
+    { heading: true, label: 'Claude Code' },
+    { label: 'Claude Code', image: runtimeIcon('claude-code'), checked: preferred.runtime === 'claude', run: () => pick('claude', '') },
+  ];
+  items.push({ separator: true, label: '' }, { heading: true, label: 'Codex' });
+  if (!codexUsable || !codexModels.length) {
+    items.push({ label: 'Codex', disabled: true, detail: 'Codex is not installed, not verified with this Licode or not signed in (see Settings).' });
+  } else {
+    for (const m of codexModels)
+      items.push({
+        label: m.display_name || m.value,
+        image: modelIcon(`codex ${m.value} ${m.display_name}`),
+        detail: m.description,
+        checked: preferred.runtime === 'codex' && (preferred.model === m.value || (!preferred.model && !!m.is_default)),
+        run: () => pick('codex', m.value),
+      });
   }
   return items;
 }
@@ -609,11 +801,12 @@ function sessionActions(ui: SessionUI): MenuItem[] {
   const s = ui.snap;
   const items: MenuItem[] = [
     { label: 'Changes…', icon: 'diff', run: () => void openDiff(ui, 'session') },
-    { label: 'Usage limits…', icon: 'gauge', disabled: s.state === 'ended', run: () => void openUsage(ui) },
+    { label: 'Usage limits…', icon: 'gauge', run: () => void openSettings('usage') },
   ];
   if (developerMode) items.push({ label: 'Events…', icon: 'events', run: () => openDebug(ui) });
   items.push(
     { separator: true, label: '' },
+    { label: 'Compact context', icon: 'refresh', disabled: s.state !== 'idle', run: () => void compactContext(ui) },
     { label: 'New conversation', icon: 'refresh', disabled: s.state === 'busy' || s.state === 'interrupting', run: () => void clearConversation(ui) },
     { label: 'Close session', icon: 'close', danger: true, run: () => void closeSession(s.session_id) },
   );
@@ -763,7 +956,7 @@ function renderDetails(ui: SessionUI | undefined): void {
     h('h3', { class: 'details-heading' }, 'Session'),
     group(
       detailRow('folder', visibleText(s.scratch ? 'Private chat folder' : folderName(s.project.launch_dir)), visibleText(s.scratch ? 'Removed when the chat closes' : s.project.launch_dir)),
-      detailRow('runtime', `Claude Code ${s.runtime.version}`, `${modelLabel(s)}${s.effort ? ` · ${s.effort} effort` : ''}`),
+      detailRow('runtime', `${rt(ui)} ${s.runtime.version}${s.runtime.version_status === "unverified" ? " (not verified)" : ""}`, `${modelLabel(s)}${s.effort ? ` · ${s.effort} effort` : ''}`),
       detailRow('shield', 'Restricted launch', restricted),
       detailRow('state', h('span', null, h('span', { class: `dot inline state-${ui.approvals.length ? 'waiting' : s.state}` }), stateLabel(s, ui)), plural(s.turn_count, 'turn')),
     ),
@@ -784,12 +977,13 @@ function renderDetails(ui: SessionUI | undefined): void {
         : null,
     ),
     h('h3', { class: 'details-heading' }, 'Account'),
-    group(detailRow('gauge', 'Usage limits', 'From Claude Code', h('button', { class: 'small', disabled: s.state === 'ended', onclick: () => void openUsage(ui) }, 'View'))),
+    group(detailRow('gauge', 'Usage limits', `From ${rt(ui)}`, h('button', { class: 'small', onclick: () => void openSettings('usage') }, 'View'))),
     developerMode ? h('h3', { class: 'details-heading' }, 'Developer') : null,
     developerMode ? group(detailRow('events', 'Runtime events', `${ui.events.length} in memory`, h('button', { class: 'small', onclick: () => openDebug(ui) }, 'View'))) : null,
     h(
       'div',
       { class: 'details-actions' },
+      h('button', { disabled: s.state !== 'idle', onclick: () => void compactContext(ui) }, 'Compact context'),
       h('button', { disabled: s.state === 'busy' || s.state === 'interrupting', title: 'The Session diff keeps its start', onclick: () => void clearConversation(ui) }, 'New conversation'),
       h('button', { class: 'danger-outline', onclick: () => void closeSession(s.session_id) }, 'Close session'),
     ),
@@ -802,6 +996,11 @@ async function refreshChanges(ui: SessionUI): Promise<void> {
   if (!r.ok || !r.result.available) return;
   ui.changes = { added: r.result.added ?? 0, removed: r.result.removed ?? 0, files: r.result.files.length };
   if (ui.snap.session_id === current) renderDetails(ui);
+}
+
+async function compactContext(ui: SessionUI): Promise<void> {
+  const r = await call('session/compact', { session_id: ui.snap.session_id });
+  if (!r.ok) notice(ui, 'error', errorText(r.error));
 }
 
 async function clearConversation(ui: SessionUI): Promise<void> {
@@ -838,10 +1037,10 @@ function renderComposer(ui: SessionUI): void {
   const busy = s.state === 'busy' || s.state === 'interrupting';
   const input = h('textarea', {
     id: 'composer-input',
-    'aria-label': 'Message to Claude Code',
+    'aria-label': `Message to ${rt(ui)}`,
     disabled: s.state === 'ended',
   }) as HTMLTextAreaElement;
-  input.placeholder = s.state === 'ended' ? 'Claude Code has stopped. Start a new conversation to continue.' : 'How can I help you today?';
+  input.placeholder = s.state === 'ended' ? `${rt(ui)} has stopped. Start a new conversation to continue.` : 'How can I help you today?';
   input.value = draft;
   const send = async () => {
     const text = input.value;
@@ -877,7 +1076,7 @@ function renderComposer(ui: SessionUI): void {
       'div',
       { class: 'composer-status', 'aria-live': 'polite' },
       h('span', { class: `dot inline state-${ui.approvals.length ? 'waiting' : s.state}` }),
-      ui.pending ? 'Starting Claude Code…' : stateLabel(s, ui),
+      ui.pending ? `Starting ${rt(ui)}…` : stateLabel(s, ui),
       h('span', { class: 'sep' }, '·'),
       visibleText(s.scratch ? 'Private chat' : folderName(s.project.launch_dir)),
       h('span', { class: 'sep' }, '·'),
@@ -897,7 +1096,7 @@ function renderWelcome(): void {
   const existing = document.getElementById('welcome-input') as HTMLTextAreaElement | null;
   const draft = existing?.value ?? '';
   clear(box);
-  const input = h('textarea', { id: 'welcome-input', 'aria-label': 'Message to Claude Code', disabled: serverDown }) as HTMLTextAreaElement;
+  const input = h('textarea', { id: 'welcome-input', 'aria-label': `Message to ${runtimeTitle(preferred.runtime)}`, disabled: serverDown }) as HTMLTextAreaElement;
   input.placeholder = 'How can I help you today?';
   input.value = draft;
   const send = () => {
@@ -942,7 +1141,8 @@ function notice(ui: SessionUI, level: 'info' | 'warn' | 'error', text: string, .
 function toolSummary(ui: SessionUI, tool: string, input: Record<string, unknown>): string {
   const s = (k: string) => (typeof input[k] === 'string' ? (input[k] as string) : '');
   const base = ui.snap.project.launch_dir;
-  if (tool === 'Bash') return s('command').split('\n')[0] ?? '';
+  if (tool === 'Bash' || tool === 'command') return s('command').split('\n')[0] ?? '';
+  if (Array.isArray(input.paths)) return (input.paths as unknown[]).map((p) => relativeTo(base, String(p))).join(', ');
   if (s('file_path')) return relativeTo(base, s('file_path'));
   if (s('notebook_path')) return relativeTo(base, s('notebook_path'));
   if (s('pattern')) return s('pattern') + (s('path') ? ` in ${relativeTo(base, s('path'))}` : '');
@@ -987,7 +1187,7 @@ function onEvent(ui: SessionUI, e: SessionEvent): void {
   const t = ui.transcript;
   switch (e.type) {
     case 'session_started':
-      notice(ui, 'info', `Claude Code ${String(e.runtime_version ?? '')} started · model ${String(e.model ?? '')}`);
+      notice(ui, 'info', `${rt(ui)} ${String(e.runtime_version ?? '')} started · model ${String(e.model ?? '')}`);
       break;
     case 'turn_started': {
       finishStream(ui);
@@ -1091,14 +1291,14 @@ function onEvent(ui: SessionUI, e: SessionEvent): void {
     }
     case 'approval_denied': {
       const card = ui.tools.get(String(e.tool_use_id ?? ''));
-      const by = e.decided_by === 'claude' ? 'Claude Code' : e.decided_by === 'licode' ? 'Licode' : 'you';
+      const by = e.decided_by === 'claude' ? 'Claude Code' : e.decided_by === 'codex' ? 'Codex' : e.decided_by === 'licode' ? 'Licode' : 'you';
       const reason = e.reason ? `: ${String(e.reason)}` : '';
       const line = h('div', { class: 'decision denied' }, visibleText(`✗ Denied by ${by}${reason}`));
       stickToBottom(ui, () => (card ?? t).appendChild(line));
       break;
     }
     case 'approval_cancelled':
-      notice(ui, 'info', e.cancelled_by === 'cancelled_by_runtime' ? 'Claude Code withdrew an approval request.' : 'Approval request closed.');
+      notice(ui, 'info', e.cancelled_by === 'cancelled_by_runtime' || e.cancelled_by === 'codex' ? `${rt(ui)} withdrew an approval request.` : 'Approval request closed.');
       break;
     case 'mode_changed':
       notice(ui, 'info', `Permission mode: ${String(e.mode ?? '')}`);
@@ -1109,10 +1309,21 @@ function onEvent(ui: SessionUI, e: SessionEvent): void {
     case 'effort_changed':
       notice(ui, 'info', `Reasoning effort: ${String(e.effort ?? '')}`);
       break;
+    case 'compaction': {
+      finishStream(ui);
+      const tokens = typeof e.tokens_before === 'number' && typeof e.tokens_after === 'number'
+        ? ` · ${formatTokens(e.tokens_before)} → ${formatTokens(e.tokens_after)} tokens` : '';
+      const text = `Context compacted (${String(e.trigger)})${tokens}`;
+      if (ui.response && ui.response.isConnected)
+        stickToBottom(ui, () => responseBody(ui).appendChild(h('div', { class: 'notice info' }, text)));
+      else
+        notice(ui, 'info', text);
+      break;
+    }
     case 'usage': {
       const tokens = (e.tokens ?? {}) as Record<string, number>;
       const parts = [`${formatTokens(tokens.input_tokens ?? 0)} in`, `${formatTokens(tokens.output_tokens ?? 0)} out`];
-      if (typeof e.cost_usd === 'number') parts.push(`$${e.cost_usd.toFixed(4)} (estimated by Claude Code)`);
+      if (typeof e.cost_usd === 'number') parts.push(`$${e.cost_usd.toFixed(4)} (estimated by ${rt(ui)})`);
       stickToBottom(ui, () => {
         // The model Claude Code reported for the turn, now known.
         const name = ui.response?.querySelector('.msg-model');
@@ -1196,8 +1407,8 @@ function renderApproval(ui: SessionUI): void {
   );
   const card = h(
     'section',
-    { class: 'approval', role: 'alertdialog', 'aria-label': `Claude Code asks to use ${a.tool}`, tabindex: -1 },
-    h('div', { class: 'approval-title' }, icon('shield'), h('span', null, 'Claude Code asks to use ', h('strong', null, visibleText(a.tool))), a.description ? h('span', { class: 'muted' }, visibleText(a.description)) : null),
+    { class: 'approval', role: 'alertdialog', 'aria-label': `${rt(ui)} asks to use ${a.tool}`, tabindex: -1 },
+    h('div', { class: 'approval-title' }, icon('shield'), h('span', null, `${rt(ui)} asks to use `, h('strong', null, visibleText(a.tool))), a.description ? h('span', { class: 'muted' }, visibleText(a.description)) : null),
     h(
       'div',
       { class: 'approval-body' },
@@ -1322,49 +1533,233 @@ function renderDiffFile(f: DiffFile): HTMLElement {
 
 // ------------------------------------------------------------------ usage
 
-async function openUsage(ui: SessionUI): Promise<void> {
-  const r = await call('session/requestUsage', { session_id: ui.snap.session_id });
-  await showDialog<void>(
-    'Usage',
-    (body) => {
-      if (!r.ok) return [h('p', { class: 'notice error' }, errorText(r.error))];
-      const fill = () => {
-        clear(body);
-        if (!ui.usage) {
-          body.appendChild(h('p', { class: 'muted' }, 'Asking Claude Code…'));
-          return;
-        }
-        renderUsage(body, ui.usage);
-      };
-      ui.usage = null;
-      usageWaiter = () => fill();
-      fill();
-      return;
-    },
-    undefined,
-  );
-  usageWaiter = null;
+type UsageLimit = UsageReport['limits'][number];
+interface ProviderUsage {
+  report?: UsageReport;
+  models: ModelInfo[];
+  loading: boolean;
+  error?: string;
+  checkedAt: number;
+}
+const providerUsage: Record<RuntimeName, ProviderUsage> = {
+  claude: { models: [], loading: false, checkedAt: 0 },
+  codex: { models: [], loading: false, checkedAt: 0 },
+};
+const usageRefreshMs = 120_000;
+
+async function refreshUsage(runtime: RuntimeName, force = false): Promise<void> {
+  const state = providerUsage[runtime];
+  if (serverDown || state.loading || (!force && Date.now() - state.checkedAt < usageRefreshMs)) return;
+  state.loading = true;
+  state.error = undefined;
+  updateUsageViews();
+  const r = await call<{ report: UsageReport; models: ModelInfo[] }>('runtime/requestUsage', { runtime });
+  state.loading = false;
+  state.checkedAt = Date.now();
+  if (r.ok) {
+    state.report = r.result.report;
+    state.models = r.result.models;
+  } else {
+    state.error = errorText(r.error);
+  }
+  updateUsageViews();
 }
 
-let usageWaiter: (() => void) | null = null;
-
-function renderUsage(box: HTMLElement, u: UsageReport): void {
-  if (u.subscription_type) box.appendChild(h('p', null, `Plan: ${u.subscription_type}`));
-  if (!u.rate_limits_available) box.appendChild(h('p', { class: 'muted' }, visibleText(u.rate_limits_unavailable_reason || 'Rate limits are not reported.')));
-  for (const l of u.limits) {
-    const pct = Math.max(0, Math.min(100, l.used_percent));
-    box.appendChild(
-      h(
-        'div',
-        { class: `limit ${l.severity}` },
-        h('div', { class: 'limit-label' }, `${l.kind.replace(/_/g, ' ')}${l.scope ? ` (${l.scope})` : ''}`, h('span', { class: 'muted' }, ` · ${l.precise ? pct.toFixed(1) : Math.round(pct)}% used${l.resets_at ? ` · resets ${new Date(l.resets_at).toLocaleString()}` : ''}`)),
-        h('div', { class: 'meter', role: 'meter', 'aria-valuenow': String(pct), 'aria-valuemin': '0', 'aria-valuemax': '100' }, h('div', { class: 'meter-fill' })),
-      ),
-    );
-    const fillEl = box.lastElementChild!.querySelector('.meter-fill') as HTMLElement;
-    fillEl.style.width = `${pct}%`;
+function activeUsage(): { runtime: RuntimeName; model: string; label: string; state: ProviderUsage; limits: UsageLimit[] } {
+  const ui = current ? sessions.get(current) : undefined;
+  const runtime = ui?.snap.runtime.name ?? preferred.runtime;
+  const model = ui?.snap.model ?? preferred.model;
+  const state = providerUsage[runtime];
+  const info = model ? state.models.find((m) => m.value === model || m.resolved_model === model) : state.models.find((m) => m.is_default);
+  const label = ui ? modelLabel(ui.snap) : info?.display_name || model || runtimeTitle(runtime);
+  const all = state.report?.limits ?? [];
+  const modelId = (info?.resolved_model || model).toLowerCase();
+  let limits: UsageLimit[];
+  if (runtime === 'codex') {
+    const dedicated = all.filter((l) => !!modelId && [l.model, l.bucket_id].some((id) => id?.toLowerCase() === modelId));
+    limits = dedicated.length ? dedicated : all.filter((l) => !l.bucket_id || l.bucket_id === 'codex');
+  } else {
+    limits = all.filter((l) => ['session', 'five_hour', 'weekly_all', 'seven_day'].includes(l.kind) ||
+      ['opus', 'sonnet', 'haiku'].some((family) => modelId.includes(family) && (l.kind === `weekly_${family}` || l.scope.toLowerCase() === family)));
   }
-  if (u.session_cost_usd !== null) box.appendChild(h('p', { class: 'muted' }, `This session: $${u.session_cost_usd.toFixed(4)} (estimated by Claude Code)`));
+  return { runtime, model, label, state, limits };
+}
+
+function remaining(l: UsageLimit): number {
+  const pct = 100 - Math.max(0, Math.min(100, l.used_percent));
+  return l.precise ? Number(pct.toFixed(1)) : Math.round(pct);
+}
+
+function limitLabel(l: UsageLimit): string {
+  const minutes = l.window_minutes;
+  if (minutes === 10080 || l.kind === 'weekly_all' || l.kind === 'seven_day') return 'Weekly limit';
+  if (minutes === 300 || l.kind === 'session' || l.kind === 'five_hour') return '5-hour limit';
+  if (minutes) return minutes % 1440 === 0 ? `${minutes / 1440}-day limit` : minutes % 60 === 0 ? `${minutes / 60}-hour limit` : `${minutes}-minute limit`;
+  if (l.kind.startsWith('weekly_')) return `Weekly limit · ${l.kind.slice(7).replace(/_/g, ' ')}`;
+  return l.kind.replace(/_/g, ' ');
+}
+
+function resetLabel(value: string): string {
+  const time = Date.parse(value);
+  if (!Number.isFinite(time)) return 'Reset time unavailable';
+  const mins = Math.ceil((time - Date.now()) / 60_000);
+  if (mins <= 0) return 'Reset due — awaiting update';
+  const days = Math.floor(mins / 1440);
+  const hours = Math.floor(mins % 1440 / 60);
+  return `Resets in ${[days && `${days}d`, hours && `${hours}h`, mins % 60 && `${mins % 60}m`].filter(Boolean).join(' ')}`;
+}
+
+function usageSource(u: UsageReport): string {
+  const plan = u.subscription_type.replace(/_/g, ' ');
+  return plan ? `Usage source: ${plan.charAt(0).toUpperCase()}${plan.slice(1)} plan` : 'Account usage';
+}
+
+function usageStatus(state: ProviderUsage): string {
+  if (state.loading) return 'Checking usage…';
+  if (state.error) return state.error;
+  return state.report?.rate_limits_unavailable_reason || 'No usage limits reported.';
+}
+
+function usageRow(l: UsageLimit, meter = false): HTMLElement {
+  const reset = h('span', { class: 'reset-tooltip', role: 'tooltip' }, resetLabel(l.resets_at));
+  const row = h('div', { class: 'usage-limit-row', tabindex: 0, 'aria-label': `${limitLabel(l)}, ${remaining(l)}% left, ${resetLabel(l.resets_at)}` },
+    h('span', null, limitLabel(l)), h('span', null, `${remaining(l)}% left`), reset);
+  row.addEventListener('mouseenter', () => { reset.textContent = resetLabel(l.resets_at); });
+  row.addEventListener('focus', () => { reset.textContent = resetLabel(l.resets_at); });
+  if (!meter) return row;
+  const fill = h('div', { class: 'meter-fill' });
+  fill.style.width = `${remaining(l)}%`;
+  return h('div', { class: `limit ${l.severity}` }, row,
+    h('div', { class: 'meter', role: 'meter', 'aria-label': limitLabel(l), 'aria-valuenow': String(remaining(l)), 'aria-valuemin': '0', 'aria-valuemax': '100' }, fill),
+    l.resets_at ? h('small', { class: 'muted usage-reset-date' }, `Resets ${new Date(l.resets_at).toLocaleString()}`) : null);
+}
+
+function creditsRow(u: UsageReport): HTMLElement | null {
+  if (u.credits) return h('div', { class: 'usage-limit-row' }, 'Credits', u.credits.unlimited ? 'Unlimited' : u.credits.balance ? `${u.credits.balance} credits` : u.credits.has_credits ? 'Available' : '0 credits');
+  if (!u.extra_usage) return null;
+  const extra = u.extra_usage;
+  const amount = (n: number) => `${n.toFixed(2)}${extra.currency ? ` ${extra.currency}` : ''}`;
+  const detail = !extra.enabled ? 'Disabled' : extra.used_amount !== null ? `${amount(extra.used_amount)}${extra.limit_amount !== null ? ` / ${amount(extra.limit_amount)}` : ''}` : 'Enabled';
+  return h('div', { class: 'usage-limit-row' }, 'Extra usage', detail);
+}
+
+function renderUsageSettings(box: HTMLElement): void {
+  clear(box);
+  for (const runtime of ['claude', 'codex'] as const) {
+    const state = providerUsage[runtime];
+    const u = state.report;
+    const card = h('section', { class: 'usage-provider' },
+      h('div', { class: 'usage-provider-heading' }, h('h3', null, runtimeTitle(runtime)),
+        h('button', { class: 'small', disabled: state.loading, onclick: () => void refreshUsage(runtime, true) }, state.loading ? 'Checking…' : 'Refresh')));
+    if (!u || state.error || !u.rate_limits_available) card.appendChild(h('p', { class: 'muted small' }, visibleText(usageStatus(state))));
+    if (u) {
+      card.appendChild(h('p', { class: 'muted small' }, usageSource(u)));
+      const groups = new Map<string, UsageLimit[]>();
+      for (const l of u.limits) {
+        const key = l.bucket_id || 'shared';
+        const group = groups.get(key) ?? [];
+        group.push(l);
+        groups.set(key, group);
+      }
+      for (const [key, limits] of groups) {
+        const first = limits[0]!;
+        const name = key === 'shared' || key === 'codex' ? 'Shared limits' :
+          state.models.find((m) => m.value === first.model || m.resolved_model === first.model)?.display_name || first.bucket_name || first.model || key;
+        card.appendChild(h('h4', null, visibleText(name)));
+        if (key === 'shared' || key === 'codex') {
+          const sharedModels = state.models.filter((m) => !u.limits.some((l) => l.model && (l.model === m.value || l.model === m.resolved_model)));
+          if (sharedModels.length) card.appendChild(h('p', { class: 'muted small usage-models' }, visibleText(sharedModels.map((m) => m.display_name || m.value).join(' · '))));
+        }
+        for (const l of limits) card.appendChild(usageRow(l, true));
+      }
+      append(card, creditsRow(u));
+    }
+    const ui = current ? sessions.get(current) : undefined;
+    if (ui?.snap.runtime.name === runtime && ui.usage?.session_cost_usd != null) {
+      card.appendChild(h('p', { class: 'muted small' }, `This session: $${ui.usage.session_cost_usd.toFixed(4)} (estimated by ${runtimeTitle(runtime)})`));
+    }
+    box.appendChild(card);
+  }
+}
+
+function placeUsageOverlay(el: HTMLElement): void {
+  const anchor = $('#usage-indicator').getBoundingClientRect();
+  el.style.left = `${Math.max(6, Math.min(anchor.left, window.innerWidth - el.offsetWidth - 6))}px`;
+  el.style.bottom = `${window.innerHeight - anchor.top + 6}px`;
+}
+
+function renderUsageIndicator(): void {
+  const active = activeUsage();
+  const button = $('#usage-indicator');
+  const tooltip = $('#usage-tooltip');
+  const popup = $('#usage-popup');
+  const pct = active.limits.length ? Math.min(...active.limits.map(remaining)) : null;
+  clear(button);
+  const ring = h('span', { class: 'usage-ring', 'aria-hidden': 'true' });
+  ring.style.setProperty('--remaining', `${pct ?? 0}%`);
+  ring.classList.toggle('unknown', pct === null);
+  ring.classList.toggle('low', pct !== null && pct <= 20);
+  button.appendChild(ring);
+  button.setAttribute('aria-label', `${active.label} usage${pct === null ? '' : `, ${pct}% remaining`}`);
+  clear(tooltip);
+  if (active.limits.length) {
+    for (const l of active.limits) tooltip.appendChild(h('div', null, `${limitLabel(l)} · ${remaining(l)}% remaining`));
+    if (active.state.error) tooltip.appendChild(h('div', { class: 'muted small' }, 'Refresh failed · last reported usage'));
+  } else tooltip.appendChild(h('div', null, visibleText(usageStatus(active.state))));
+  if (!tooltip.hidden) placeUsageOverlay(tooltip);
+  if (popup.hidden) return;
+  clear(popup);
+  const u = active.state.report;
+  append(popup, h('div', { class: 'usage-popup-heading' }, h('strong', null, visibleText(active.label)), u ? h('span', { class: 'muted small' }, usageSource(u)) : null),
+    h('div', { class: 'usage-popup-limits' }, ...active.limits.map((l) => usageRow(l)),
+      !active.limits.length || active.state.error ? h('p', { class: 'muted small' }, visibleText(usageStatus(active.state))) : null,
+      u ? creditsRow(u) : null),
+    h('button', { class: 'usage-manage', onclick: () => { closeUsagePopup(); void openSettings('usage'); } }, 'Manage usage', icon('chevron-right')));
+  placeUsageOverlay(popup);
+}
+
+function updateUsageViews(): void {
+  renderUsageIndicator();
+  const settings = document.getElementById('usage-settings');
+  if (settings) renderUsageSettings(settings);
+}
+
+function closeUsagePopup(): void {
+  $('#usage-popup').hidden = true;
+  $('#usage-indicator').setAttribute('aria-expanded', 'false');
+}
+
+function initUsageIndicator(): void {
+  const button = $('#usage-indicator');
+  const tooltip = $('#usage-tooltip');
+  const popup = $('#usage-popup');
+  const showTooltip = () => {
+    if (!popup.hidden) return;
+    tooltip.hidden = false;
+    renderUsageIndicator();
+    void refreshUsage(activeUsage().runtime);
+  };
+  button.addEventListener('mouseenter', showTooltip);
+  button.addEventListener('focus', showTooltip);
+  button.addEventListener('mouseleave', () => { tooltip.hidden = true; });
+  button.addEventListener('blur', () => { tooltip.hidden = true; });
+  button.addEventListener('click', () => {
+    tooltip.hidden = true;
+    if (!popup.hidden) { closeUsagePopup(); return; }
+    popup.hidden = false;
+    button.setAttribute('aria-expanded', 'true');
+    renderUsageIndicator();
+    void refreshUsage(activeUsage().runtime);
+  });
+  document.addEventListener('pointerdown', (e) => {
+    if (!popup.contains(e.target as Node) && !button.contains(e.target as Node)) closeUsagePopup();
+  });
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape' && !popup.hidden) { closeUsagePopup(); button.focus(); }
+  });
+  window.addEventListener('resize', () => { if (!popup.hidden) placeUsageOverlay(popup); });
+  window.addEventListener('blur', () => { closeUsagePopup(); tooltip.hidden = true; });
+  setInterval(() => { if (!document.hidden) void refreshUsage(activeUsage().runtime); }, usageRefreshMs);
 }
 
 // ------------------------------------------------------------------ developer view
@@ -1406,7 +1801,7 @@ function openDebug(ui: SessionUI): void {
 
 // ------------------------------------------------------------------ settings
 
-async function openSettings(): Promise<void> {
+async function openSettings(initialTab = 'general'): Promise<void> {
   const cfg = await call<UserConfig>('config/read');
   if (!cfg.ok) {
     await showDialog<void>('Settings', () => [h('p', { class: 'notice error' }, errorText(cfg.error))], undefined);
@@ -1426,6 +1821,28 @@ async function openSettings(): Promise<void> {
       const maxTotal = h('input', { type: 'number', id: 'diff-total', value: String(mib(c.diff_max_total_bytes)) }) as HTMLInputElement;
       maxFile.min = maxTotal.min = '1';
       const message = h('div', { 'aria-live': 'polite' });
+      const promptMode = h('select', { id: 'system-prompt-mode', 'aria-label': 'System prompt scope' },
+        h('option', { value: 'shared' }, 'Shared across all models'),
+        h('option', { value: 'provider' }, 'Separate by provider'));
+      promptMode.value = c.share_system_prompt ? 'shared' : 'provider';
+      const sharedPrompt = h('textarea', { id: 'shared-system-prompt', class: 'system-prompt', value: c.shared_system_prompt });
+      const claudePrompt = h('textarea', { id: 'claude-system-prompt', class: 'system-prompt', value: c.claude_system_prompt });
+      const codexPrompt = h('textarea', { id: 'codex-system-prompt', class: 'system-prompt', value: c.codex_system_prompt });
+      for (const prompt of [sharedPrompt, claudePrompt, codexPrompt]) {
+        prompt.rows = 6;
+        prompt.maxLength = 32768;
+      }
+      const sharedFields = h('div', null,
+        h('label', { for: sharedPrompt.id }, 'Shared system prompt'), sharedPrompt);
+      const providerFields = h('div', null,
+        h('label', { for: claudePrompt.id }, 'Claude Code'), claudePrompt,
+        h('label', { for: codexPrompt.id }, 'Codex'), codexPrompt);
+      const showPromptMode = () => {
+        sharedFields.hidden = promptMode.value !== 'shared';
+        providerFields.hidden = !sharedFields.hidden;
+      };
+      promptMode.addEventListener('change', showPromptMode);
+      showPromptMode();
       const check = async () => {
         clear(status);
         status.appendChild(h('span', { class: 'muted' }, 'Checking…'));
@@ -1441,6 +1858,10 @@ async function openSettings(): Promise<void> {
           allow_bypass_permissions: bypass.checked,
           diff_max_file_bytes: Math.max(1, Number(maxFile.value) || 1) * 1024 * 1024,
           diff_max_total_bytes: Math.max(1, Number(maxTotal.value) || 1) * 1024 * 1024,
+          share_system_prompt: promptMode.value === 'shared',
+          shared_system_prompt: sharedPrompt.value,
+          claude_system_prompt: claudePrompt.value,
+          codex_system_prompt: codexPrompt.value,
         });
         if (!r.ok) message.appendChild(h('p', { class: 'notice error' }, errorText(r.error)));
         else {
@@ -1469,6 +1890,8 @@ async function openSettings(): Promise<void> {
       dev.addEventListener('change', async () => {
         dev.checked = await setDeveloperMode(dev.checked);
       });
+      const usageSettings = h('div', { id: 'usage-settings' });
+      renderUsageSettings(usageSettings);
       const sections: [string, string, string, Child[]][] = [
         [
           'general',
@@ -1499,6 +1922,24 @@ async function openSettings(): Promise<void> {
           ],
         ],
         [
+          'usage',
+          'Usage',
+          'gauge',
+          [usageSettings],
+        ],
+        [
+          'system-prompts',
+          'System prompts',
+          'compose',
+          [
+            h('h3', null, 'System prompt scope'),
+            promptMode,
+            h('p', { class: 'muted small' }, 'Custom instructions are added to the provider’s built-in instructions for new sessions. Leave a prompt blank to use the provider’s defaults.'),
+            sharedFields,
+            providerFields,
+          ],
+        ],
+        [
           'permissions',
           'Permissions',
           'shield',
@@ -1524,12 +1965,18 @@ async function openSettings(): Promise<void> {
       const show = (id: string) => {
         tabs.querySelectorAll<HTMLElement>('[role="tab"]').forEach((t) => t.setAttribute('aria-selected', String(t.dataset.tab === id)));
         panes.querySelectorAll<HTMLElement>('[role="tabpanel"]').forEach((p) => (p.hidden = p.dataset.tab !== id));
+        if (id === 'usage') {
+          void refreshUsage('claude');
+          void refreshUsage('codex');
+          const ui = current ? sessions.get(current) : undefined;
+          if (ui?.snap.runtime.name === 'claude' && ui.snap.state === 'idle') void call('session/requestUsage', { session_id: ui.snap.session_id });
+        }
       };
       for (const [id, label, iconName, content] of sections) {
         tabs.appendChild(h('button', { class: 'settings-tab', role: 'tab', 'data-tab': id, onclick: () => show(id) }, icon(iconName), label));
         panes.appendChild(h('div', { class: 'settings-pane', role: 'tabpanel', 'data-tab': id, 'aria-label': label }, ...content));
       }
-      show('general');
+      show(initialTab);
       panes.classList.add('settings-pane');
       return [
         h('div', { class: 'settings-layout' }, tabs, panes),
@@ -1559,13 +2006,22 @@ function renderRuntimeCheck(box: HTMLElement, r: RuntimeCheck): void {
   if (r.version_error) box.appendChild(h('div', { class: 'notice error' }, visibleText(`Version: ${r.version_error}`)));
   if (r.version)
     box.appendChild(
-      h('div', null, `Version ${r.version} `, r.tested ? h('span', { class: 'badge ok' }, 'verified') : h('span', { class: 'badge warn' }, `not verified (verified: ${r.tested_versions.join(', ')})`)),
+      h('div', null, `Version ${r.version} `, r.tested ? h('span', { class: 'badge ok' }, 'verified') : h('span', { class: 'badge warn' }, `${r.version_status === 'refused' ? 'refused' : 'not verified'} (verified: ${r.tested_versions.join(', ')})`)),
     );
   if (r.auth) {
     const a = r.auth;
     const text = a.logged_in === null ? `Sign-in status unknown${a.error ? ` (${a.error})` : ''}` : a.logged_in ? ['Signed in', a.auth_method, a.api_provider].filter(Boolean).join(' · ') : 'Not signed in: run "claude auth login" in a terminal';
     box.appendChild(h('div', null, visibleText(text)));
   }
+}
+
+// Codex: whether it can start, and the models it offers, for the pickers.
+async function refreshCodex(): Promise<void> {
+  const r = await call<RuntimeCheck>('runtime/check', { runtime: 'codex' });
+  if (!r.ok) return;
+  codexUsable = !!(r.result.found && (r.result.version_status === 'verified' || r.result.version_status === 'unverified') && r.result.auth?.logged_in);
+  codexModels = r.result.models ?? [];
+  if (!current) renderTitlebar(undefined);
 }
 
 async function refreshWelcome(): Promise<void> {
@@ -1581,7 +2037,7 @@ async function refreshWelcome(): Promise<void> {
   if (!c.found) el.textContent = 'Claude Code was not found. Install it, or set its path in Provider settings.';
   else if (!c.version) el.textContent = `Claude Code at ${c.path}: ${c.version_error ?? 'version unknown'}`;
   else
-    el.textContent = `Claude Code ${c.version}${c.tested ? '' : ' (not verified with this Licode; sessions are refused)'}${c.auth?.logged_in === false ? ' · not signed in' : c.auth?.logged_in ? ' · signed in' : ''}`;
+    el.textContent = `Claude Code ${c.version}${c.tested ? '' : c.version_status === 'refused' ? ' (not verified; sessions are refused)' : ' (not verified with this Licode)'}${c.auth?.logged_in === false ? ' · not signed in' : c.auth?.logged_in ? ' · signed in' : ''}`;
 }
 
 // ------------------------------------------------------------------ notifications
@@ -1620,6 +2076,7 @@ function onNotification(n: Notification): void {
       ui.approvals = ui.snap.open_approvals.slice();
       sendPending(ui);
       renderSidebar();
+      if (ui.snap.session_id === current) renderUsageIndicator();
       if (ui.snap.session_id === current) {
         renderApproval(ui);
         renderComposer(ui);
@@ -1648,6 +2105,7 @@ function onNotification(n: Notification): void {
       finishStream(ui);
       ui.response?.classList.add('done');
       void refreshChanges(ui);
+      void refreshUsage(ui.snap.runtime.name, true);
       if (p.status === 'interrupted') notice(ui, 'warn', 'Interrupted.');
       else if (p.status !== 'success') notice(ui, 'error', p.error_message || 'The turn ended with an error.');
       break;
@@ -1659,7 +2117,7 @@ function onNotification(n: Notification): void {
       notice(
         ui,
         p.exit_code === 0 ? 'info' : 'error',
-        `Claude Code stopped${p.during_startup ? ' during start-up' : ''} (exit ${p.exit_code})${p.message ? `: ${p.message}` : ''}`,
+        `${rt(ui)} stopped${p.during_startup ? ' during start-up' : ''} (exit ${p.exit_code})${p.message ? `: ${p.message}` : ''}`,
         tail.length ? h('pre', { class: 'stderr' }, visibleText(tail.join('\n'))) : null,
         h('div', null, restart),
       );
@@ -1676,15 +2134,22 @@ function onNotification(n: Notification): void {
       ui.responseText = [];
       ui.approvals = [];
       ui.events = [];
+      ui.usage = null;
       notice(ui, 'info', 'New conversation. The Session diff still compares with the start of this session.');
       break;
     case 'session/controlFailed':
-      notice(ui, 'error', `Claude Code refused: ${String(p.message ?? '')}`);
+      notice(ui, 'error', `${rt(ui)} refused: ${String(p.message ?? '')}`);
       break;
-    case 'session/usage':
+    case 'session/usage': {
+      const state = providerUsage[ui.snap.runtime.name];
       ui.usage = p.report as UsageReport;
-      usageWaiter?.();
+      state.report = ui.usage;
+      state.models = ui.snap.models;
+      state.checkedAt = Date.now();
+      state.error = undefined;
+      updateUsageViews();
       break;
+    }
   }
 }
 
@@ -1718,7 +2183,11 @@ function panelShown(which: 'sidebar' | 'details'): boolean {
 }
 
 function togglePanel(which: 'sidebar' | 'details'): void {
-  if (which === 'sidebar') document.body.classList.toggle('hide-sidebar');
+  if (which === 'sidebar') {
+    document.body.classList.toggle('hide-sidebar');
+    closeUsagePopup();
+    $('#usage-tooltip').hidden = true;
+  }
   else document.body.classList.toggle('show-details');
   updatePanelButtons();
 }
@@ -1782,10 +2251,9 @@ function openSearch(): void {
 }
 
 function userMenu(anchor: HTMLElement): void {
-  const ui = current ? sessions.get(current) : undefined;
   showMenu(anchor, [
     { label: 'Settings…', icon: 'gear', run: () => void openSettings() },
-    { label: 'Usage limits…', icon: 'gauge', disabled: !ui || ui.snap.state === 'ended', run: () => ui && void openUsage(ui) },
+    { label: 'Usage limits…', icon: 'gauge', run: () => void openSettings('usage') },
     { separator: true, label: '' },
     { label: 'Developer mode', checked: developerMode, run: () => void setDeveloperMode(!developerMode) },
   ]);
@@ -1857,6 +2325,7 @@ function init(): void {
   $('#welcome-settings').append(icon('gear'), h('span', null, 'Settings…'));
   updatePanelButtons();
   initSidebarResize();
+  initUsageIndicator();
   $('#open-project').addEventListener('click', () => void openProject());
   $('#welcome-place').addEventListener('click', () => void openProject(undefined, welcomeDraft()));
   $('#new-chat').addEventListener('click', () => void newChat());
@@ -1884,6 +2353,8 @@ function init(): void {
   renderSidebar();
   renderMain();
   void refreshWelcome();
+  void refreshCodex();
+  void refreshImported();
   void openPending();
 }
 

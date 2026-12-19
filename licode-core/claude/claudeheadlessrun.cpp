@@ -75,7 +75,17 @@ QStringList ClaudeHeadlessRun::claudeArguments(const ClaudeRunOptions &o)
         args << QStringLiteral("--model") << o.model;
     if (o.effort)
         args << QStringLiteral("--effort") << reasoningEffortName(*o.effort);
+    if (!o.resumeSessionId.isEmpty())
+        args << QStringLiteral("--resume") << o.resumeSessionId << QStringLiteral("--fork-session");
     return args;
+}
+
+QJsonObject ClaudeHeadlessRun::initializeRequest(const ClaudeRunOptions &options)
+{
+    QJsonObject request{{QStringLiteral("subtype"), QStringLiteral("initialize")}};
+    if (!options.systemPrompt.isEmpty())
+        request.insert(QStringLiteral("appendSystemPrompt"), options.systemPrompt);
+    return request;
 }
 
 void ClaudeHeadlessRun::start()
@@ -91,7 +101,7 @@ void ClaudeHeadlessRun::start()
         return;
     send({{QStringLiteral("type"), QStringLiteral("control_request")},
           {QStringLiteral("request_id"), QStringLiteral("licode-init")},
-          {QStringLiteral("request"), QJsonObject{{QStringLiteral("subtype"), QStringLiteral("initialize")}}}});
+          {QStringLiteral("request"), initializeRequest(m_options)}});
     m_handshakeTimer.start(m_options.handshakeTimeoutMs);
 }
 
