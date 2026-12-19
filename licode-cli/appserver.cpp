@@ -21,12 +21,14 @@
 #include "project.h"
 #include "redactor.h"
 #include "runtimeenvironment.h"
+#include "sessioncontext.h"
 
 #include <QCoreApplication>
 #include <QDir>
 #include <QEventLoop>
 #include <QFile>
 #include <QFileInfo>
+#include <QFileSystemWatcher>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
@@ -393,6 +395,12 @@ struct ServerSession {
     int conversation = 0;
     bool everReady = false;
     std::optional<std::pair<int, QString>> ended;
+    // The session panel: the branch last reported, and watches on .git
+    // and the memory folder so the client hears of changes.
+    GitHead head;
+    std::unique_ptr<QFileSystemWatcher> watcher;
+    QString memoryDir;
+    QStringList pendingSections;
 };
 
 class AppServer : public QObject
@@ -804,6 +812,17 @@ private:
             return importList(p);
         if (m == QLatin1String("import/read"))
             return importRead(p);
+
+        if (m == QLatin1String("context/get"))
+            return contextGet(p);
+        if (m == QLatin1String("context/read"))
+            return contextRead(p);
+        if (m == QLatin1String("context/preview"))
+            return contextPreview(p);
+        if (m == QLatin1String("context/write"))
+            return contextWrite(p);
+        if (m == QLatin1String("context/delete"))
+            return contextDelete(p);
         throw RpcFailure{MethodNotFound, QStringLiteral("unknown method \"%1\"").arg(m)};
     }
 
@@ -1304,6 +1323,7 @@ private:
 
         ServerSession &ref = *s;
         m_sessions.emplace(s->id, std::move(s));
+        watchContext(ref);
         createAgent(ref);
         return ref;
     }
@@ -1787,6 +1807,261 @@ private:
         if (view == QLatin1String("working_tree"))
             return diffViewToJson(s.baseline.workingTreeView());
         Params::bad(QStringLiteral("unknown view \"%1\" (expected session or working_tree)").arg(view));
+    }
+
+    // ------------------------------------------------------------- context
+
+    static QString runtimeHome(const ServerSession &s)
+    {
+        return s.launch.environment.environment.value(QStringLiteral("HOME"));
+    }
+
+    SessionContext sessionContext(const ServerSession &s) const
+    {
+        SessionContextInput in;
+        in.project = s.launch.project;
+        // Only s.launch and s.scratch: the panel does not depend on the
+        // runtime process. Looked at again each time, so a file added since
+        // the start is listed too.
+        in.runtime = runtimeName(s.launch.runtime);
+        in.sources = s.scratch ? QList<ProjectSource>() :
+            (s.launch.runtime == Runtime::Codex ? inspectCodexSources(s.launch.project) : inspectClaudeSources(s.launch.project));
+        in.home = runtimeHome(s);
+        in.scratch = bool(s.scratch);
+        in.trusted = s.trusted;
+        return collectSessionContext(in);
+    }
+
+    static QJsonObject contextFileJson(const ContextFile &f)
+    {
+        return {{QStringLiteral("id"), f.id},
+                {QStringLiteral("section"), f.section},
+                {QStringLiteral("scope"), f.scope},
+                {QStringLiteral("runtime"), f.runtime},
+                {QStringLiteral("kind"), f.kind},
+                {QStringLiteral("display"), f.display},
+                {QStringLiteral("exists"), f.exists},
+                {QStringLiteral("status"), f.status},
+                {QStringLiteral("reason"), f.reason},
+                {QStringLiteral("size"), f.size},
+                {QStringLiteral("title"), f.title},
+                {QStringLiteral("description"), f.description},
+                {QStringLiteral("deletable"), f.deletable}};
+    }
+
+    static QJsonValue gitJson(const GitHead &g, const QString &root, const QString &home)
+    {
+        if (!g.repository)
+            return QJsonValue::Null;
+        return QJsonObject{{QStringLiteral("root_display"), Redactor::redact(licode::tildePath(root, home))},
+                           {QStringLiteral("state"), !g.branch.isEmpty() ? QStringLiteral("branch")
+                                                     : !g.detachedAt.isEmpty() ? QStringLiteral("detached")
+                                                                               : QStringLiteral("unknown")},
+                           {QStringLiteral("branch"), g.branch},
+                           {QStringLiteral("detached_at"), g.detachedAt}};
+    }
+
+    QJsonValue contextGet(const Params &p)
+    {
+        ServerSession &s = session(p);
+        const SessionContext ctx = sessionContext(s);
+        const QString home = QFileInfo(runtimeHome(s)).canonicalFilePath();
+        s.head = readGitHead(s.launch.project.gitRoot);
+        QJsonArray instructions;
+        for (const ContextFile &f : ctx.instructions)
+            instructions.append(contextFileJson(f));
+        QJsonArray memory;
+        for (const ContextFile &f : ctx.memory)
+            memory.append(contextFileJson(f));
+        QJsonArray servers;
+        for (const ConnectorInfo &k : ctx.connectors)
+            servers.append(QJsonObject{{QStringLiteral("name"), k.name},
+                                       {QStringLiteral("transport"), k.transport},
+                                       {QStringLiteral("scope"), k.scope},
+                                       {QStringLiteral("source"), k.source},
+                                       {QStringLiteral("status"), k.status},
+                                       {QStringLiteral("reason"), k.reason}});
+        const QString folder = s.launch.project.launchDir;
+        return QJsonObject{
+            {QStringLiteral("session_id"), s.id},
+            {QStringLiteral("environment"),
+             QJsonObject{{QStringLiteral("runtime"), QJsonObject{{QStringLiteral("name"), runtimeName(s.launch.runtime)},
+                                                                 {QStringLiteral("title"), runtimeTitle(s.launch.runtime)},
+                                                                 {QStringLiteral("version"), s.launch.version}}},
+                         // Environment profiles arrive with a later milestone.
+                         {QStringLiteral("profile"), QJsonValue::Null},
+                         {QStringLiteral("launch"), s.trusted ? QStringLiteral("trusted") : QStringLiteral("restricted")},
+                         {QStringLiteral("scratch"), bool(s.scratch)},
+                         {QStringLiteral("folder"), Redactor::redact(folder)},
+                         {QStringLiteral("folder_display"),
+                          s.scratch ? QStringLiteral("Private chat folder") : Redactor::redact(licode::tildePath(folder, home))},
+                         {QStringLiteral("git"), gitJson(s.head, s.launch.project.gitRoot, home)}}},
+            {QStringLiteral("instructions"), instructions},
+            {QStringLiteral("can_add_user_instructions"), ctx.canAddUserInstructions},
+            {QStringLiteral("memory"),
+             QJsonObject{{QStringLiteral("folder_display"), Redactor::redact(licode::tildePath(ctx.memoryDir, home))},
+                         {QStringLiteral("exists"), ctx.memoryDirExists},
+                         {QStringLiteral("status"), ctx.memoryStatus},
+                         {QStringLiteral("reason"), ctx.memoryReason},
+                         {QStringLiteral("entries"), memory}}},
+            {QStringLiteral("connectors"),
+             QJsonObject{{QStringLiteral("servers"), servers},
+                         {QStringLiteral("notes"), QJsonArray::fromStringList(ctx.connectorNotes)}}},
+        };
+    }
+
+    // A file the panel lists, by its id; nothing else can be named.
+    ContextFile contextFile(const ServerSession &s, const Params &p, bool forWrite)
+    {
+        const QString id = p.string("id", true, 4096);
+        const SessionContext ctx = sessionContext(s);
+        const ContextFile *f = ctx.find(id);
+        if (!f)
+            throw wrongState(QStringLiteral("unknown_file"), QStringLiteral("\"%1\" is not one of this session's instruction or memory files").arg(id));
+        if (forWrite && !f->exists && f->id != QLatin1String("user/CLAUDE.md"))
+            throw wrongState(QStringLiteral("changed_on_disk"), QStringLiteral("%1 no longer exists").arg(f->display));
+        return *f;
+    }
+
+    static QByteArray shaParam(const Params &p)
+    {
+        const QString sha = p.string("base_sha256", true, 64);
+        static const QRegularExpression hex(QStringLiteral("^([0-9a-f]{64})?$"));
+        if (!hex.match(sha).hasMatch())
+            Params::bad(QStringLiteral("\"base_sha256\" must be a SHA-256 in hex, or \"\" for a new file"));
+        return sha.toLatin1();
+    }
+
+    QString contentParam(const Params &p)
+    {
+        const QString content = p.string("content", true, kMaxContextFileBytes);
+        if (content.toUtf8().size() > kMaxContextFileBytes)
+            Params::bad(QStringLiteral("\"content\" is too long"));
+        return content;
+    }
+
+    QJsonValue contextRead(const Params &p)
+    {
+        ServerSession &s = session(p);
+        const ContextFile f = contextFile(s, p, false);
+        const ContextFileContent c = readContextFile(f);
+        if (!c.ok)
+            throw wrongState(QStringLiteral("unreadable"), Redactor::redact(c.error));
+        return QJsonObject{{QStringLiteral("file"), contextFileJson(f)},
+                           {QStringLiteral("content"), c.content},
+                           {QStringLiteral("sha256"), QString::fromLatin1(c.sha256)},
+                           {QStringLiteral("redacted"), c.redacted},
+                           {QStringLiteral("editable"), c.editable},
+                           {QStringLiteral("not_editable_reason"), c.notEditableReason}};
+    }
+
+    // The diff a save would make, for the person to confirm first.
+    QJsonValue contextPreview(const Params &p)
+    {
+        ServerSession &s = session(p);
+        const ContextFile f = contextFile(s, p, true);
+        const QString content = contentParam(p);
+        const ContextFileContent now = readContextFile(f);
+        if (!now.ok)
+            throw wrongState(QStringLiteral("unreadable"), Redactor::redact(now.error));
+        if (!now.editable && f.exists)
+            throw wrongState(QStringLiteral("not_editable"), now.notEditableReason);
+        if (p.o.contains(QStringLiteral("base_sha256")) && shaParam(p) != now.sha256)
+            throw wrongState(QStringLiteral("changed_on_disk"),
+                             QStringLiteral("%1 changed since it was opened; open it again to see the new version").arg(f.display));
+        const TextDiff d = diffTexts(now.content, Redactor::redact(content));
+        QJsonArray hunks;
+        for (const DiffHunk &h : d.hunks) {
+            QJsonArray lines;
+            for (const DiffLine &l : h.lines)
+                lines.append(QJsonArray{QString(QLatin1Char(l.kind)), l.text});
+            hunks.append(QJsonObject{{QStringLiteral("old_start"), h.oldStart}, {QStringLiteral("old_count"), h.oldCount},
+                                     {QStringLiteral("new_start"), h.newStart}, {QStringLiteral("new_count"), h.newCount},
+                                     {QStringLiteral("lines"), lines}});
+        }
+        return QJsonObject{{QStringLiteral("file"), contextFileJson(f)},
+                           {QStringLiteral("creates"), !f.exists},
+                           {QStringLiteral("unchanged"), f.exists && d.hunks.isEmpty() && d.complete},
+                           {QStringLiteral("complete"), d.complete},
+                           {QStringLiteral("added"), d.complete ? QJsonValue(d.added) : QJsonValue(QJsonValue::Null)},
+                           {QStringLiteral("removed"), d.complete ? QJsonValue(d.removed) : QJsonValue(QJsonValue::Null)},
+                           {QStringLiteral("hunks"), hunks},
+                           {QStringLiteral("trust_unchanged"), f.scope == QLatin1String("project")}};
+    }
+
+    QJsonValue contextWrite(const Params &p)
+    {
+        ServerSession &s = session(p);
+        const ContextFile f = contextFile(s, p, true);
+        const QString content = contentParam(p);
+        const ContextWriteResult r = writeContextFile(f, content, shaParam(p));
+        if (!r.ok)
+            throw wrongState(r.kind, Redactor::redact(r.message));
+        // Trust is not touched: the file is listed again with its status.
+        const SessionContext ctx = sessionContext(s);
+        const ContextFile *now = ctx.find(f.id);
+        return QJsonObject{{QStringLiteral("file"), now ? contextFileJson(*now) : contextFileJson(f)},
+                           {QStringLiteral("sha256"), QString::fromLatin1(r.sha256)}};
+    }
+
+    QJsonValue contextDelete(const Params &p)
+    {
+        ServerSession &s = session(p);
+        const ContextFile f = contextFile(s, p, true);
+        if (f.section != QLatin1String("memory"))
+            throw wrongState(QStringLiteral("not_editable"), QStringLiteral("only memory entries can be deleted"));
+        const ContextWriteResult r = deleteContextFile(f, shaParam(p));
+        if (!r.ok)
+            throw wrongState(r.kind, Redactor::redact(r.message));
+        return QJsonObject{{QStringLiteral("deleted"), f.id}};
+    }
+
+    // Tells the client when the branch changes, or the memory folder does.
+    void watchContext(ServerSession &s)
+    {
+        s.head = readGitHead(s.launch.project.gitRoot);
+        s.watcher = std::make_unique<QFileSystemWatcher>();
+        if (!s.head.headFile.isEmpty()) {
+            // Git replaces HEAD by renaming: watch its folder as well.
+            s.watcher->addPath(QFileInfo(s.head.headFile).absolutePath());
+            if (QFileInfo::exists(s.head.headFile))
+                s.watcher->addPath(s.head.headFile);
+        }
+        s.memoryDir = sessionContext(s).memoryDir;
+        if (!s.memoryDir.isEmpty() && QFileInfo(s.memoryDir).isDir())
+            s.watcher->addPath(s.memoryDir);
+        const QString id = s.id;
+        auto changed = [this, id](const QString &path) {
+            auto it = m_sessions.find(id);
+            if (it == m_sessions.end())
+                return;
+            ServerSession &ss = *it->second;
+            if (!ss.head.headFile.isEmpty() && QFileInfo::exists(ss.head.headFile)
+                && !ss.watcher->files().contains(ss.head.headFile))
+                ss.watcher->addPath(ss.head.headFile);
+            if (path == ss.memoryDir) {
+                if (!ss.pendingSections.contains(QStringLiteral("memory")))
+                    ss.pendingSections << QStringLiteral("memory");
+            } else {
+                const GitHead now = readGitHead(ss.launch.project.gitRoot);
+                if (now.branch == ss.head.branch && now.detachedAt == ss.head.detachedAt)
+                    return;
+                ss.head = now;
+                if (!ss.pendingSections.contains(QStringLiteral("environment")))
+                    ss.pendingSections << QStringLiteral("environment");
+            }
+            // One notification for a burst of changes.
+            QTimer::singleShot(150, this, [this, id] {
+                auto it2 = m_sessions.find(id);
+                if (it2 == m_sessions.end() || it2->second->pendingSections.isEmpty())
+                    return;
+                const QStringList sections = std::exchange(it2->second->pendingSections, {});
+                notify(QStringLiteral("session/contextChanged"),
+                       {{QStringLiteral("session_id"), id}, {QStringLiteral("sections"), QJsonArray::fromStringList(sections)}});
+            });
+        };
+        connect(s.watcher.get(), &QFileSystemWatcher::fileChanged, this, changed);
+        connect(s.watcher.get(), &QFileSystemWatcher::directoryChanged, this, changed);
     }
 
     // ------------------------------------------------------------- shutdown

@@ -9,6 +9,7 @@
 // runtimes stop with the client.
 
 #include "diff/gitreader.h"
+#include "sessioncontext.h"
 #include "testutil.h"
 
 #include <QJsonArray>
@@ -272,6 +273,25 @@ QJsonObject fixture(const QString &path, const QJsonObject &extra = {})
     QJsonObject o = extra;
     o.insert(QStringLiteral("FAKE_CLAUDE_FIXTURE"), path);
     return o;
+}
+
+void writeFile(const QString &path, const QByteArray &data)
+{
+    QFile f(path);
+    QVERIFY2(f.open(QIODevice::WriteOnly | QIODevice::Truncate), qPrintable(path));
+    f.write(data);
+}
+
+QByteArray readFile(const QString &path)
+{
+    QFile f(path);
+    return f.open(QIODevice::ReadOnly) ? f.readAll() : QByteArray("<missing>");
+}
+
+QString startedId(const QJsonObject &response)
+{
+    return response.value(QStringLiteral("result")).toObject().value(QStringLiteral("session")).toObject()
+        .value(QStringLiteral("session_id")).toString();
 }
 
 } // namespace
@@ -1499,6 +1519,268 @@ private Q_SLOTS:
         QCOMPARE(errorCode(r), -32602);
         s.call(QStringLiteral("shutdown"));
         QVERIFY(s.waitExit(8000));
+    }
+
+    // ---------------------------------------------------------------- session panel (context/*)
+
+    void contextHelpers()
+    {
+        QCOMPARE(licode::claudeProjectKey(QStringLiteral("/home/a/liquid-de/.claude/wt_1")),
+                 QStringLiteral("-home-a-liquid-de--claude-wt-1"));
+        QCOMPARE(licode::tildePath(QStringLiteral("/h/u/x"), QStringLiteral("/h/u")), QStringLiteral("~/x"));
+        QCOMPARE(licode::tildePath(QStringLiteral("/h/ux"), QStringLiteral("/h/u")), QStringLiteral("/h/ux"));
+        // A linked worktree keys memory by its main work tree and reads its own HEAD.
+        QTemporaryDir t;
+        const QString main = QFileInfo(t.path()).canonicalFilePath() + QStringLiteral("/main");
+        const QString wt = QFileInfo(t.path()).canonicalFilePath() + QStringLiteral("/wt");
+        QDir().mkpath(main + QStringLiteral("/.git/worktrees/wt"));
+        QDir().mkpath(wt);
+        writeFile(wt + QStringLiteral("/.git"), "gitdir: " + main.toUtf8() + "/.git/worktrees/wt\n");
+        writeFile(main + QStringLiteral("/.git/worktrees/wt/HEAD"), "ref: refs/heads/side\n");
+        const licode::ProjectLocation loc = licode::locateProject(wt);
+        QCOMPARE(licode::claudeMemoryProject(loc), main);
+        QCOMPARE(licode::readGitHead(loc.gitRoot).branch, QStringLiteral("side"));
+        QVERIFY(!licode::readGitHead(QString()).repository);
+    }
+
+    void contextEnvironmentAndBranch()
+    {
+        Server s(fixture(synthetic("synthetic-interactive.jsonl")));
+        writeFile(s.sb.project + QStringLiteral("/.git/HEAD"), "ref: refs/heads/feature/panel\n");
+        QVERIFY(s.initialize());
+        const QString sid = startedId(s.start({{QStringLiteral("model"), QStringLiteral("haiku")}}));
+        QVERIFY(s.waitState("idle"));
+        QJsonObject ctx = s.result(QStringLiteral("context/get"), {{QStringLiteral("session_id"), sid}});
+        QJsonObject env = ctx.value(QStringLiteral("environment")).toObject();
+        QCOMPARE(env.value(QStringLiteral("runtime")).toObject().value(QStringLiteral("title")).toString(), QStringLiteral("Claude Code"));
+        QCOMPARE(env.value(QStringLiteral("launch")).toString(), QStringLiteral("restricted"));
+        QVERIFY(env.value(QStringLiteral("profile")).isNull());
+        QCOMPARE(env.value(QStringLiteral("folder")).toString(), QFileInfo(s.sb.project).canonicalFilePath());
+        QJsonObject git = env.value(QStringLiteral("git")).toObject();
+        QCOMPARE(git.value(QStringLiteral("state")).toString(), QStringLiteral("branch"));
+        QCOMPARE(git.value(QStringLiteral("branch")).toString(), QStringLiteral("feature/panel"));
+
+        // A checkout elsewhere: git replaces HEAD by renaming a new file.
+        const qsizetype from = s.notes.size();
+        writeFile(s.sb.project + QStringLiteral("/.git/HEAD.lock"), "ref: refs/heads/main\n");
+        QVERIFY(QFile::remove(s.sb.project + QStringLiteral("/.git/HEAD")));
+        QVERIFY(QFile::rename(s.sb.project + QStringLiteral("/.git/HEAD.lock"), s.sb.project + QStringLiteral("/.git/HEAD")));
+        const auto changed = s.waitNote([&](const QJsonObject &n) {
+            return n.value(QStringLiteral("method")).toString() == QLatin1String("session/contextChanged")
+                && n.value(QStringLiteral("params")).toObject().value(QStringLiteral("sections")).toArray().contains(QStringLiteral("environment"));
+        }, 10000, from);
+        QVERIFY(changed);
+        git = s.result(QStringLiteral("context/get"), {{QStringLiteral("session_id"), sid}})
+                  .value(QStringLiteral("environment")).toObject().value(QStringLiteral("git")).toObject();
+        QCOMPARE(git.value(QStringLiteral("branch")).toString(), QStringLiteral("main"));
+        writeFile(s.sb.project + QStringLiteral("/.git/HEAD"), "0123456789abcdef0123456789abcdef01234567\n");
+        git = s.result(QStringLiteral("context/get"), {{QStringLiteral("session_id"), sid}})
+                  .value(QStringLiteral("environment")).toObject().value(QStringLiteral("git")).toObject();
+        QCOMPARE(git.value(QStringLiteral("state")).toString(), QStringLiteral("detached"));
+        QCOMPARE(git.value(QStringLiteral("detached_at")).toString(), QStringLiteral("0123456"));
+
+        // A folder in the home directory, outside Git: shown with "~", no branch.
+        const QString work = s.sb.home + QStringLiteral("/work");
+        QDir().mkpath(work);
+        const QString sid2 = startedId(s.start({{QStringLiteral("directory"), work}}));
+        env = s.result(QStringLiteral("context/get"), {{QStringLiteral("session_id"), sid2}}).value(QStringLiteral("environment")).toObject();
+        QCOMPARE(env.value(QStringLiteral("folder_display")).toString(), QStringLiteral("~/work"));
+        QVERIFY(env.value(QStringLiteral("git")).isNull());
+        QCOMPARE(errorCode(s.call(QStringLiteral("context/get"), {{QStringLiteral("session_id"), QStringLiteral("s99")}})), -32004);
+    }
+
+    void contextInstructionsKeepTrust()
+    {
+        Server s(fixture(synthetic("synthetic-interactive.jsonl")));
+        writeFile(s.sb.project + QStringLiteral("/CLAUDE.md"), "# Project\nUse tabs.\n");
+        QDir().mkpath(s.sb.project + QStringLiteral("/.claude/rules/style"));
+        writeFile(s.sb.project + QStringLiteral("/.claude/rules/style/naming.md"), "Name things well.\n");
+        writeFile(s.sb.project + QStringLiteral("/.claude/settings.json"), R"({"hooks":{}})");
+        writeFile(s.sb.root.filePath(QStringLiteral("outside.md")), "outside\n");
+        QVERIFY(QFile::link(s.sb.root.filePath(QStringLiteral("outside.md")), s.sb.project + QStringLiteral("/CLAUDE.local.md")));
+        QDir().mkpath(s.sb.home + QStringLiteral("/.claude/rules"));
+        writeFile(s.sb.home + QStringLiteral("/.claude/rules/keys.md"), "token sk-ant-api03-abcdefghijklmnopqrst\n");
+        writeFile(s.sb.home + QStringLiteral("/.claude/.credentials.json"), R"({"secret":"x"})");
+        QDir().mkpath(s.sb.home + QStringLiteral("/.codex"));
+        writeFile(s.sb.home + QStringLiteral("/.codex/AGENTS.md"), "codex rules\n");
+        QVERIFY(s.initialize());
+        const QString sid = startedId(s.start({{QStringLiteral("trust"), QStringLiteral("open_restricted")}}));
+        QVERIFY(s.waitState("idle"));
+        const QStringList argvBefore = s.runtimeArgv();
+
+        QJsonObject ctx = s.result(QStringLiteral("context/get"), {{QStringLiteral("session_id"), sid}});
+        QVERIFY(ctx.value(QStringLiteral("can_add_user_instructions")).toBool());
+        QMap<QString, QJsonObject> files;
+        for (const QJsonValue &v : ctx.value(QStringLiteral("instructions")).toArray())
+            files.insert(v.toObject().value(QStringLiteral("id")).toString(), v.toObject());
+        QCOMPARE(files.value(QStringLiteral("user/CLAUDE.md")).value(QStringLiteral("status")).toString(), QStringLiteral("missing"));
+        QCOMPARE(files.value(QStringLiteral("user/rules/keys.md")).value(QStringLiteral("status")).toString(), QStringLiteral("unverified"));
+        QCOMPARE(files.value(QStringLiteral("user/codex/AGENTS.md")).value(QStringLiteral("status")).toString(), QStringLiteral("inactive"));
+        QCOMPARE(files.value(QStringLiteral("project/CLAUDE.md")).value(QStringLiteral("status")).toString(), QStringLiteral("inactive"));
+        QCOMPARE(files.value(QStringLiteral("project/.claude/rules/style/naming.md")).value(QStringLiteral("kind")).toString(), QStringLiteral("rules"));
+        QVERIFY(!files.contains(QStringLiteral("project/CLAUDE.local.md"))); // a symbolic link is never listed
+        for (const QString &id : files.keys())
+            QVERIFY2(!id.contains(QLatin1String("settings")) && !id.contains(QLatin1String("credentials")), qPrintable(id));
+
+        // Read, preview, save: only with the hash of what was read.
+        const QJsonObject read = s.result(QStringLiteral("context/read"), {{QStringLiteral("session_id"), sid}, {QStringLiteral("id"), QStringLiteral("project/CLAUDE.md")}});
+        QCOMPARE(read.value(QStringLiteral("content")).toString(), QStringLiteral("# Project\nUse tabs.\n"));
+        QVERIFY(read.value(QStringLiteral("editable")).toBool());
+        const QString sha = read.value(QStringLiteral("sha256")).toString();
+        const QString edited = QStringLiteral("# Project\nUse spaces.\n");
+        const QJsonObject preview = s.result(QStringLiteral("context/preview"), {{QStringLiteral("session_id"), sid}, {QStringLiteral("id"), QStringLiteral("project/CLAUDE.md")},
+                                                                                {QStringLiteral("content"), edited}, {QStringLiteral("base_sha256"), sha}});
+        QCOMPARE(preview.value(QStringLiteral("added")).toInt(), 1);
+        QCOMPARE(preview.value(QStringLiteral("removed")).toInt(), 1);
+        QVERIFY(preview.value(QStringLiteral("trust_unchanged")).toBool());
+        QCOMPARE(readFile(s.sb.project + QStringLiteral("/CLAUDE.md")), QByteArray("# Project\nUse tabs.\n")); // a preview writes nothing
+        QJsonObject r = s.call(QStringLiteral("context/write"), {{QStringLiteral("session_id"), sid}, {QStringLiteral("id"), QStringLiteral("project/CLAUDE.md")},
+                                                                  {QStringLiteral("content"), edited}, {QStringLiteral("base_sha256"), QString(64, QLatin1Char('0'))}});
+        QCOMPARE(errorCode(r), -32003);
+        QCOMPARE(errorData(r).value(QStringLiteral("kind")).toString(), QStringLiteral("changed_on_disk"));
+        const QJsonObject written = s.result(QStringLiteral("context/write"), {{QStringLiteral("session_id"), sid}, {QStringLiteral("id"), QStringLiteral("project/CLAUDE.md")},
+                                                                               {QStringLiteral("content"), edited}, {QStringLiteral("base_sha256"), sha}});
+        QCOMPARE(readFile(s.sb.project + QStringLiteral("/CLAUDE.md")), edited.toUtf8());
+        // Still inactive: an edit does not trust the project, and the runtime keeps its restricted launch.
+        QCOMPARE(written.value(QStringLiteral("file")).toObject().value(QStringLiteral("status")).toString(), QStringLiteral("inactive"));
+        QCOMPARE(s.runtimeArgv(), argvBefore);
+        QCOMPARE(errorData(s.start({{QStringLiteral("trust"), QStringLiteral("trust_project")}})).value(QStringLiteral("kind")).toString(),
+                 QStringLiteral("trust_unavailable"));
+
+        // A redacted file is shown but cannot be saved over.
+        const QJsonObject keys = s.result(QStringLiteral("context/read"), {{QStringLiteral("session_id"), sid}, {QStringLiteral("id"), QStringLiteral("user/rules/keys.md")}});
+        QVERIFY(keys.value(QStringLiteral("redacted")).toBool());
+        QVERIFY(!keys.value(QStringLiteral("content")).toString().contains(QLatin1String("abcdefghijklmnop")));
+        QVERIFY(!keys.value(QStringLiteral("editable")).toBool());
+        r = s.call(QStringLiteral("context/write"), {{QStringLiteral("session_id"), sid}, {QStringLiteral("id"), QStringLiteral("user/rules/keys.md")},
+                                                     {QStringLiteral("content"), QStringLiteral("x")}, {QStringLiteral("base_sha256"), keys.value(QStringLiteral("sha256")).toString()}});
+        QCOMPARE(errorData(r).value(QStringLiteral("kind")).toString(), QStringLiteral("not_editable"));
+
+        // Only listed files: no paths, no settings, no credentials, no symbolic links.
+        for (const QString &id : {QStringLiteral("project/../../etc/passwd"), QStringLiteral("project/.claude/settings.json"),
+                                  QStringLiteral("user/.credentials.json"), QStringLiteral("project/CLAUDE.local.md"),
+                                  QString(s.sb.project + QStringLiteral("/CLAUDE.md"))}) {
+            r = s.call(QStringLiteral("context/write"), {{QStringLiteral("session_id"), sid}, {QStringLiteral("id"), id},
+                                                         {QStringLiteral("content"), QStringLiteral("x")}, {QStringLiteral("base_sha256"), QString()}});
+            QCOMPARE(errorData(r).value(QStringLiteral("kind")).toString(), QStringLiteral("unknown_file"));
+        }
+        QCOMPARE(readFile(s.sb.root.filePath(QStringLiteral("outside.md"))), QByteArray("outside\n"));
+        QCOMPARE(readFile(s.sb.home + QStringLiteral("/.claude/.credentials.json")), QByteArray(R"({"secret":"x"})"));
+        QCOMPARE(errorCode(s.call(QStringLiteral("context/write"), {{QStringLiteral("session_id"), sid}, {QStringLiteral("id"), QStringLiteral("project/CLAUDE.md")},
+                                                                    {QStringLiteral("content"), QStringLiteral("x")}, {QStringLiteral("base_sha256"), QStringLiteral("nothex")}})),
+                 -32602);
+
+        // Add: a new user instructions file, private, only if it is still missing.
+        r = s.call(QStringLiteral("context/write"), {{QStringLiteral("session_id"), sid}, {QStringLiteral("id"), QStringLiteral("user/CLAUDE.md")},
+                                                     {QStringLiteral("content"), QStringLiteral("Be brief.\n")}, {QStringLiteral("base_sha256"), QString()}});
+        QVERIFY2(r.contains(QStringLiteral("result")), QJsonDocument(r).toJson().constData());
+        const QString userFile = s.sb.home + QStringLiteral("/.claude/CLAUDE.md");
+        QCOMPARE(readFile(userFile), QByteArray("Be brief.\n"));
+        QCOMPARE(QFileInfo(userFile).permissions() & 0x0077, QFileDevice::Permissions());
+        QCOMPARE(r.value(QStringLiteral("result")).toObject().value(QStringLiteral("file")).toObject().value(QStringLiteral("status")).toString(),
+                 QStringLiteral("unverified"));
+        r = s.call(QStringLiteral("context/write"), {{QStringLiteral("session_id"), sid}, {QStringLiteral("id"), QStringLiteral("user/CLAUDE.md")},
+                                                     {QStringLiteral("content"), QStringLiteral("again")}, {QStringLiteral("base_sha256"), QString()}});
+        QCOMPARE(errorData(r).value(QStringLiteral("kind")).toString(), QStringLiteral("changed_on_disk"));
+        QVERIFY(!s.result(QStringLiteral("context/get"), {{QStringLiteral("session_id"), sid}}).value(QStringLiteral("can_add_user_instructions")).toBool());
+        r = s.call(QStringLiteral("context/delete"), {{QStringLiteral("session_id"), sid}, {QStringLiteral("id"), QStringLiteral("user/CLAUDE.md")},
+                                                      {QStringLiteral("base_sha256"), QString()}});
+        QCOMPARE(errorData(r).value(QStringLiteral("kind")).toString(), QStringLiteral("not_editable"));
+        QVERIFY(QFileInfo::exists(userFile));
+    }
+
+    void contextMemory()
+    {
+        Server s(fixture(synthetic("synthetic-interactive.jsonl")));
+        const QString dir = s.sb.home + QStringLiteral("/.claude/projects/")
+            + licode::claudeProjectKey(QFileInfo(s.sb.project).canonicalFilePath()) + QStringLiteral("/memory");
+        QDir().mkpath(dir);
+        writeFile(dir + QStringLiteral("/MEMORY.md"), "- [Tabs](tabs.md)\n");
+        writeFile(dir + QStringLiteral("/tabs.md"), "---\nname: tabs-not-spaces\ndescription: The user prefers tabs\n---\n\nTabs.\n");
+        writeFile(dir + QStringLiteral("/a-old.md"), "old\n");
+        writeFile(s.sb.root.filePath(QStringLiteral("elsewhere.md")), "elsewhere\n");
+        QVERIFY(QFile::link(s.sb.root.filePath(QStringLiteral("elsewhere.md")), dir + QStringLiteral("/linked.md")));
+        QVERIFY(s.initialize());
+        const QString sid = startedId(s.start());
+        QVERIFY(s.waitState("idle"));
+        const QJsonObject memory = s.result(QStringLiteral("context/get"), {{QStringLiteral("session_id"), sid}}).value(QStringLiteral("memory")).toObject();
+        QVERIFY(memory.value(QStringLiteral("exists")).toBool());
+        QVERIFY(memory.value(QStringLiteral("folder_display")).toString().startsWith(QLatin1String("~/.claude/projects/")));
+        const QJsonArray entries = memory.value(QStringLiteral("entries")).toArray();
+        QStringList ids;
+        for (const QJsonValue &v : entries)
+            ids << v.toObject().value(QStringLiteral("id")).toString();
+        QCOMPARE(ids, (QStringList{QStringLiteral("memory/MEMORY.md"), QStringLiteral("memory/a-old.md"), QStringLiteral("memory/tabs.md")}));
+        QCOMPARE(entries.at(2).toObject().value(QStringLiteral("title")).toString(), QStringLiteral("tabs-not-spaces"));
+        QCOMPARE(entries.at(2).toObject().value(QStringLiteral("description")).toString(), QStringLiteral("The user prefers tabs"));
+
+        const auto sha = [&](const QString &id) {
+            return s.result(QStringLiteral("context/read"), {{QStringLiteral("session_id"), sid}, {QStringLiteral("id"), id}}).value(QStringLiteral("sha256")).toString();
+        };
+        s.result(QStringLiteral("context/write"), {{QStringLiteral("session_id"), sid}, {QStringLiteral("id"), QStringLiteral("memory/tabs.md")},
+                                                   {QStringLiteral("content"), QStringLiteral("Tabs, width 4.\n")}, {QStringLiteral("base_sha256"), sha(QStringLiteral("memory/tabs.md"))}});
+        QCOMPARE(readFile(dir + QStringLiteral("/tabs.md")), QByteArray("Tabs, width 4.\n"));
+        QJsonObject r = s.call(QStringLiteral("context/delete"), {{QStringLiteral("session_id"), sid}, {QStringLiteral("id"), QStringLiteral("memory/a-old.md")},
+                                                                  {QStringLiteral("base_sha256"), QString(64, QLatin1Char('1'))}});
+        QCOMPARE(errorData(r).value(QStringLiteral("kind")).toString(), QStringLiteral("changed_on_disk"));
+        QVERIFY(QFileInfo::exists(dir + QStringLiteral("/a-old.md")));
+        const qsizetype from = s.notes.size();
+        s.result(QStringLiteral("context/delete"), {{QStringLiteral("session_id"), sid}, {QStringLiteral("id"), QStringLiteral("memory/a-old.md")},
+                                                    {QStringLiteral("base_sha256"), sha(QStringLiteral("memory/a-old.md"))}});
+        QVERIFY(!QFileInfo::exists(dir + QStringLiteral("/a-old.md")));
+        QVERIFY(s.waitNote([](const QJsonObject &n) {
+            return n.value(QStringLiteral("method")).toString() == QLatin1String("session/contextChanged")
+                && n.value(QStringLiteral("params")).toObject().value(QStringLiteral("sections")).toArray().contains(QStringLiteral("memory"));
+        }, 10000, from));
+        r = s.call(QStringLiteral("context/delete"), {{QStringLiteral("session_id"), sid}, {QStringLiteral("id"), QStringLiteral("memory/linked.md")},
+                                                      {QStringLiteral("base_sha256"), QString()}});
+        QCOMPARE(errorData(r).value(QStringLiteral("kind")).toString(), QStringLiteral("unknown_file"));
+        QVERIFY(QFileInfo::exists(s.sb.root.filePath(QStringLiteral("elsewhere.md"))));
+    }
+
+    void contextConnectorsAreViewOnly()
+    {
+        Server s(fixture(synthetic("synthetic-interactive.jsonl")));
+        const QString project = QFileInfo(s.sb.project).canonicalFilePath();
+        writeFile(s.sb.home + QStringLiteral("/.claude.json"),
+                  QJsonDocument(QJsonObject{
+                      {QStringLiteral("oauthAccount"), QJsonObject{{QStringLiteral("emailAddress"), QStringLiteral("person@example.invalid")}}},
+                      {QStringLiteral("mcpServers"), QJsonObject{{QStringLiteral("tracker"), QJsonObject{{QStringLiteral("type"), QStringLiteral("http")},
+                                                                                                         {QStringLiteral("url"), QStringLiteral("https://mcp.example.invalid/x")},
+                                                                                                         {QStringLiteral("headers"), QJsonObject{{QStringLiteral("Authorization"), QStringLiteral("Bearer hunter2hunter2")}}}}}}},
+                      {QStringLiteral("projects"), QJsonObject{{project, QJsonObject{{QStringLiteral("mcpServers"),
+                          QJsonObject{{QStringLiteral("localdb"), QJsonObject{{QStringLiteral("command"), QStringLiteral("/opt/db-mcp")},
+                                                                               {QStringLiteral("env"), QJsonObject{{QStringLiteral("DB_TOKEN"), QStringLiteral("tok-123456")}}}}}}}}}}}})
+                      .toJson());
+        writeFile(s.sb.project + QStringLiteral("/.mcp.json"), R"({"mcpServers":{"projtool":{"command":"node","args":["server.js"]}}})");
+        const QByteArray before = readFile(s.sb.home + QStringLiteral("/.claude.json"));
+        QVERIFY(s.initialize());
+        const QString sid = startedId(s.start({{QStringLiteral("trust"), QStringLiteral("open_restricted")}}));
+        QVERIFY(s.waitState("idle"));
+        const QJsonObject r = s.call(QStringLiteral("context/get"), {{QStringLiteral("session_id"), sid}});
+        const QJsonArray servers = r.value(QStringLiteral("result")).toObject().value(QStringLiteral("connectors")).toObject().value(QStringLiteral("servers")).toArray();
+        QMap<QString, QJsonObject> byName;
+        for (const QJsonValue &v : servers)
+            byName.insert(v.toObject().value(QStringLiteral("name")).toString(), v.toObject());
+        QCOMPARE(byName.keys(), (QStringList{QStringLiteral("localdb"), QStringLiteral("projtool"), QStringLiteral("tracker")}));
+        QCOMPARE(byName.value(QStringLiteral("tracker")).value(QStringLiteral("scope")).toString(), QStringLiteral("user"));
+        QCOMPARE(byName.value(QStringLiteral("tracker")).value(QStringLiteral("transport")).toString(), QStringLiteral("http"));
+        QCOMPARE(byName.value(QStringLiteral("localdb")).value(QStringLiteral("scope")).toString(), QStringLiteral("local"));
+        QCOMPARE(byName.value(QStringLiteral("projtool")).value(QStringLiteral("scope")).toString(), QStringLiteral("project"));
+        for (const QJsonObject &k : byName) {
+            QCOMPARE(k.value(QStringLiteral("status")).toString(), QStringLiteral("inactive"));
+            QVERIFY(k.value(QStringLiteral("reason")).toString().contains(QLatin1String("strict-mcp-config")));
+        }
+        QVERIFY(byName.value(QStringLiteral("projtool")).value(QStringLiteral("reason")).toString().contains(QLatin1String("Trust project")));
+        // Names and transports only: no URL, command, header, environment or account detail.
+        const QByteArray out = QJsonDocument(r).toJson();
+        for (const char *secret : {"hunter2", "example.invalid", "/opt/db-mcp", "tok-123456", "server.js", "person@"})
+            QVERIFY2(!out.contains(secret), secret);
+        // The runtime still gets no MCP configuration, and ~/.claude.json is untouched.
+        QVERIFY(s.runtimeArgv().contains(QStringLiteral("--strict-mcp-config")));
+        QVERIFY(!s.runtimeArgv().contains(QStringLiteral("--mcp-config")));
+        QCOMPARE(readFile(s.sb.home + QStringLiteral("/.claude.json")), before);
+        QCOMPARE(errorCode(s.call(QStringLiteral("context/enable"), {{QStringLiteral("session_id"), sid}})), -32601);
     }
 
     void argumentParsing()

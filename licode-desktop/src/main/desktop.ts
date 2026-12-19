@@ -285,15 +285,16 @@ export class Desktop {
       this.openExternal(url);
       return true;
     });
-    ipcMain.handle('licode:copyText', (event, text: unknown) => {
+    ipcMain.handle('licode:copyText', async (event, text: unknown) => {
       if (!this.senderAllowed(event) || typeof text !== 'string' || text.length > MAX_COPY_CHARS) return false;
-      clipboard.writeText(text);
+      await clipboard.writeText(text);
       return true;
     });
     // Only while the window has focus: a paste is the person's own action.
-    ipcMain.handle('licode:clipboardFiles', (event) => {
+    ipcMain.handle('licode:clipboardFiles', async (event) => {
       if (!this.senderAllowed(event) || !this.window?.isFocused()) return [];
-      return readClipboardFiles();
+      const files = await readClipboardFiles();
+      return this.senderAllowed(event) && this.window?.isFocused() ? files : [];
     });
     ipcMain.handle('licode:decoration', (event) => {
       if (!this.senderAllowed(event)) return null;

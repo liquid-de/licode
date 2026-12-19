@@ -38,6 +38,15 @@ const PATHS: Record<string, string[]> = {
   'chevron-right': ['M10 8l4 4-4 4'],
   file: ['M6.5 3.5h7.5l4 4v13h-11.5z', 'M13.5 3.5v4.5h4.5'],
   image: ['M4.5 5.5h15v13h-15z', 'M4.5 15.5l4-4 3.5 3.5 2.5-2.5 5 4.5', 'M15 9.5h.01'],
+
+  // The session panel.
+  branch: ['M7 4.5v10', 'M7 19.5a2 2 0 1 0 0-4 2 2 0 0 0 0 4z', 'M17 9.5a2 2 0 1 0 0-4 2 2 0 0 0 0 4z', 'M17 9.5c0 4-4 4.5-9.4 6.8'],
+  note: ['M6.5 3.5h7l4 4v13h-11z', 'M13.5 3.5v4h4', 'M9 12h6', 'M9 15.5h6'],
+  memory: ['M8 4.5h8a2 2 0 0 1 2 2v13l-6-3.5-6 3.5v-13a2 2 0 0 1 2-2z'],
+  plug: ['M9 3.5v4', 'M15 3.5v4', 'M6.5 7.5h11v3a5.5 5.5 0 0 1-11 0z', 'M12 16v4.5'],
+  output: ['M6 3.5h8.5L19 8v12.5H6z', 'M9.5 14.5l2.5 2.5 2.5-2.5', 'M12 10v7'],
+  layers: ['M12 4l8 4-8 4-8-4z', 'M4 12l8 4 8-4', 'M4 16l8 4 8-4'],
+  trash: ['M5 7h14', 'M9.5 7V5h5v2', 'M7 7l.8 12.5h8.4L17 7'],
 };
 
 export function icon(name: keyof typeof PATHS | string, label?: string): SVGSVGElement {

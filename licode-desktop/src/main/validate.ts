@@ -18,6 +18,9 @@ interface Field {
 }
 
 const SESSION_ID: Field = { type: 'string', required: true, max: 64 };
+const CONTEXT_ID: Field = { type: 'string', required: true, max: 4096 };
+const CONTEXT_CONTENT: Field = { type: 'string', required: true, max: 512 * 1024 };
+const SHA256: Field = { type: 'string', max: 64 };
 const MODES = ['manual', 'accept-edits', 'auto', 'plan', 'bypass'] as const;
 const EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'] as const;
 const RUNTIMES = ['claude', 'codex'] as const;
@@ -91,6 +94,13 @@ export const BRIDGE_METHODS: Record<string, Record<string, Field>> = {
     mode: { type: 'string', values: MODES },
   },
   'diff/get': { session_id: SESSION_ID, view: { type: 'string', values: ['session', 'working_tree'] } },
+  // The session panel. Files are named by the server's ids, never by path;
+  // the server looks every id up again and writes only listed files.
+  'context/get': { session_id: SESSION_ID },
+  'context/read': { session_id: SESSION_ID, id: CONTEXT_ID },
+  'context/preview': { session_id: SESSION_ID, id: CONTEXT_ID, content: CONTEXT_CONTENT, base_sha256: SHA256 },
+  'context/write': { session_id: SESSION_ID, id: CONTEXT_ID, content: CONTEXT_CONTENT, base_sha256: { ...SHA256, required: true } },
+  'context/delete': { session_id: SESSION_ID, id: CONTEXT_ID, base_sha256: { ...SHA256, required: true } },
 };
 
 export class BridgeRejection extends Error {}

@@ -13,13 +13,20 @@ import { fileURLToPath } from 'node:url';
 
 import { ATTACHMENT_LIMITS, ClipboardFile, MAX_CLIPBOARD_FILE_BYTES } from '../shared/protocol';
 
-function clipboardUris(): string[] {
+async function clipboardUris(): Promise<string[]> {
   const lists: string[] = [];
-  for (const format of ['text/uri-list', 'x-special/gnome-copied-files']) {
-    try {
-      lists.push(clipboard.readBuffer(format).toString('utf8'));
-    } catch {
-      // Format not offered.
+  const formats = ['text/uri-list', 'x-special/gnome-copied-files'];
+  for (const item of await clipboard.read()) {
+    for (const format of formats) {
+      for (const type of [format, `electron application/osclipboard;format="${format}"`]) {
+        if (!item.types.includes(type)) continue;
+        try {
+          const data = await item.getType(type);
+          if ('text' in data) lists.push(await data.text());
+        } catch {
+          // Format no longer offered.
+        }
+      }
     }
   }
   return lists
@@ -29,10 +36,10 @@ function clipboardUris(): string[] {
     .filter((l) => l.startsWith('file://'));
 }
 
-export function readClipboardFiles(): ClipboardFile[] {
+export async function readClipboardFiles(): Promise<ClipboardFile[]> {
   const out: ClipboardFile[] = [];
   const seen = new Set<string>();
-  for (const uri of clipboardUris()) {
+  for (const uri of await clipboardUris()) {
     if (out.length >= ATTACHMENT_LIMITS.count) break;
     let file: string;
     try {

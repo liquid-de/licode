@@ -194,6 +194,71 @@ export interface DiffView {
   files: DiffFile[];
 }
 
+// The session panel (`context/get` and friends, docs/app-server.md).
+export type ContextStatus = 'active' | 'inactive' | 'unverified' | 'missing';
+
+export interface ContextFile {
+  id: string;
+  section: 'instructions' | 'memory';
+  scope: 'user' | 'project';
+  runtime: string;
+  kind: 'instructions' | 'rules' | 'memory';
+  display: string;
+  exists: boolean;
+  status: ContextStatus;
+  reason: string;
+  size: number;
+  title: string;
+  description: string;
+  deletable: boolean;
+}
+
+export interface ConnectorInfo {
+  name: string;
+  transport: string;
+  scope: 'user' | 'local' | 'project';
+  source: string;
+  status: 'inactive' | 'active';
+  reason: string;
+}
+
+export interface SessionContextInfo {
+  session_id: string;
+  environment: {
+    runtime: { name: string; title: string; version: string };
+    profile: string | null;
+    launch: string;
+    scratch: boolean;
+    folder: string;
+    folder_display: string;
+    git: { root_display: string; state: 'branch' | 'detached' | 'unknown'; branch: string; detached_at: string } | null;
+  };
+  instructions: ContextFile[];
+  can_add_user_instructions: boolean;
+  memory: { folder_display: string; exists: boolean; status: string; reason: string; entries: ContextFile[] };
+  connectors: { servers: ConnectorInfo[]; notes: string[] };
+}
+
+export interface ContextFileContent {
+  file: ContextFile;
+  content: string;
+  sha256: string;
+  redacted: boolean;
+  editable: boolean;
+  not_editable_reason: string;
+}
+
+export interface ContextPreview {
+  file: ContextFile;
+  creates: boolean;
+  unchanged: boolean;
+  complete: boolean;
+  added: number | null;
+  removed: number | null;
+  hunks: DiffHunk[];
+  trust_unchanged: boolean;
+}
+
 export type Appearance = 'system' | 'light' | 'dark';
 
 export interface UserConfig {
@@ -398,6 +463,7 @@ export const FORWARDED_NOTIFICATIONS: readonly string[] = [
   'session/cleared',
   'session/controlFailed',
   'session/usage',
+  'session/contextChanged',
   'approval/requested',
   'approval/closed',
   'turn/finished',
