@@ -3377,11 +3377,11 @@ function init(): void {
   });
   renderSidebar();
   renderMain();
+  void refreshSaved();
+  void refreshRecent();
   void refreshWelcome();
   void refreshCodex();
   void refreshImported();
-  void refreshSaved();
-  void refreshRecent();
   void openPending();
 }
 

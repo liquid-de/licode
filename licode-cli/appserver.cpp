@@ -43,6 +43,7 @@
 #include <QRegularExpression>
 #include <QSocketNotifier>
 #include <QTemporaryDir>
+#include <QThreadPool>
 #include <QTimer>
 
 #include <cerrno>
@@ -444,6 +445,7 @@ public:
         ::fcntl(STDIN_FILENO, F_SETFL, ::fcntl(STDIN_FILENO, F_GETFL) | O_NONBLOCK);
         m_input = std::make_unique<QSocketNotifier>(STDIN_FILENO, QSocketNotifier::Read);
         connect(m_input.get(), &QSocketNotifier::activated, this, [this] { onInput(); });
+        m_workers.setMaxThreadCount(4);
         startSessionBridge();
         m_loop.exec();
         return m_exitCode;
@@ -802,7 +804,7 @@ private:
         if (m == QLatin1String("config/write"))
             return configWrite(p);
         if (m == QLatin1String("runtime/check"))
-            return runtimeCheck(p);
+            return runtimeCheck(p, id);
         if (m == QLatin1String("runtime/requestUsage"))
             return runtimeRequestUsage(p, id);
         if (m == QLatin1String("developer/setEnabled"))
@@ -840,7 +842,7 @@ private:
         if (m == QLatin1String("diff/get"))
             return diffGet(p);
         if (m == QLatin1String("import/list"))
-            return importList(p);
+            return importList(p, id);
         if (m == QLatin1String("saved/list"))
             return savedList();
         if (m == QLatin1String("saved/read"))
@@ -1004,7 +1006,9 @@ private:
     // Discovery, version and sign-in status, as `licode doctor` checks them;
     // `claude_path` / `codex_path` tries an override before it is saved.
     // For Codex the reply also lists the models Codex offers (model/list).
-    QJsonValue runtimeCheck(const Params &p)
+    // The subprocess probes run on a worker thread so fast requests like
+    // `saved/list` are not blocked behind them.
+    std::optional<QJsonValue> runtimeCheck(const Params &p, const QJsonValue &id)
     {
         requireSafeProfile();
         const Runtime runtime = runtimeParam(p, "runtime").value_or(Runtime::Claude);
@@ -1028,36 +1032,43 @@ private:
         out.insert(QStringLiteral("override_error"), found.overrideError);
         if (!found.found())
             return out;
-        const RuntimeEnvironment env = runtimeEnvironment(QProcessEnvironment::systemEnvironment(), {});
-        const RuntimeVersionCheck version = checkRuntimeVersion(runtime, found.path, env.environment);
-        out.insert(QStringLiteral("version_status"), versionStatusName(version.status));
-        out.insert(QStringLiteral("tested"), version.status == VersionStatus::Verified);
-        if (version.text.isEmpty()) {
-            out.insert(QStringLiteral("version_error"), version.error);
-            return out;
-        }
-        out.insert(QStringLiteral("version"), version.text);
-        if (!version.runnable())
-            return out;
-        if (codex) {
-            const CodexAccountProbe auth = probeCodexAccount(found.path, 20000, env.environment);
-            out.insert(QStringLiteral("auth"),
-                       QJsonObject{{QStringLiteral("logged_in"),
-                                    auth.loggedIn ? QJsonValue(*auth.loggedIn) : QJsonValue(QJsonValue::Null)},
-                                   {QStringLiteral("auth_method"), auth.accountType},
-                                   {QStringLiteral("error"), auth.error}});
-            out.insert(QStringLiteral("models"), modelsToJson(auth.models));
-            out.insert(QStringLiteral("models_reported"), auth.modelsReported);
-            return out;
-        }
-        const ClaudeAuthProbe auth = probeClaudeAuth(found.path, 15000, env.environment);
-        out.insert(QStringLiteral("auth"),
-                   QJsonObject{{QStringLiteral("logged_in"),
-                                auth.loggedIn ? QJsonValue(*auth.loggedIn) : QJsonValue(QJsonValue::Null)},
-                               {QStringLiteral("auth_method"), auth.authMethod},
-                               {QStringLiteral("api_provider"), auth.apiProvider},
-                               {QStringLiteral("error"), auth.error}});
-        return out;
+        const QProcessEnvironment env = runtimeEnvironment(QProcessEnvironment::systemEnvironment(), {}).environment;
+        const QString path = found.path;
+        m_workers.start([this, id, runtime, codex, path, env, out = std::move(out)]() mutable {
+            const RuntimeVersionCheck version = checkRuntimeVersion(runtime, path, env);
+            out.insert(QStringLiteral("version_status"), versionStatusName(version.status));
+            out.insert(QStringLiteral("tested"), version.status == VersionStatus::Verified);
+            if (version.text.isEmpty()) {
+                out.insert(QStringLiteral("version_error"), version.error);
+            } else {
+                out.insert(QStringLiteral("version"), version.text);
+                if (version.runnable()) {
+                    if (codex) {
+                        const CodexAccountProbe auth = probeCodexAccount(path, 20000, env);
+                        out.insert(QStringLiteral("auth"),
+                                   QJsonObject{{QStringLiteral("logged_in"),
+                                                auth.loggedIn ? QJsonValue(*auth.loggedIn) : QJsonValue(QJsonValue::Null)},
+                                               {QStringLiteral("auth_method"), auth.accountType},
+                                               {QStringLiteral("error"), auth.error}});
+                        out.insert(QStringLiteral("models"), modelsToJson(auth.models));
+                        out.insert(QStringLiteral("models_reported"), auth.modelsReported);
+                    } else {
+                        const ClaudeAuthProbe auth = probeClaudeAuth(path, 15000, env);
+                        out.insert(QStringLiteral("auth"),
+                                   QJsonObject{{QStringLiteral("logged_in"),
+                                                auth.loggedIn ? QJsonValue(*auth.loggedIn) : QJsonValue(QJsonValue::Null)},
+                                               {QStringLiteral("auth_method"), auth.authMethod},
+                                               {QStringLiteral("api_provider"), auth.apiProvider},
+                                               {QStringLiteral("error"), auth.error}});
+                    }
+                }
+            }
+            QMetaObject::invokeMethod(this, [this, id, out = std::move(out)] {
+                if (!m_quitting)
+                    respond(id, out);
+            }, Qt::QueuedConnection);
+        });
+        return std::nullopt;
     }
 
     static std::optional<Runtime> runtimeParam(const Params &p, const char *key)
@@ -1092,39 +1103,54 @@ private:
     // --------------------------------------------------------------- import
 
     // The user's own Claude Code and Codex history and skills, read only
-    // and redacted (import/runtimestores.h).
-    QJsonValue importList(const Params &p)
+    // and redacted (import/runtimestores.h). Runs on a worker thread so
+    // scanning runtime history files does not block other RPC calls.
+    std::optional<QJsonValue> importList(const Params &p, const QJsonValue &id)
     {
         requireSafeProfile();
         const QString what = p.string("what", false, 32);
         const std::optional<Runtime> runtime = runtimeParam(p, "runtime");
+        if (!what.isEmpty() && what != QLatin1String("sessions") && what != QLatin1String("projects")
+            && what != QLatin1String("skills"))
+            Params::bad(QStringLiteral("\"what\" must be sessions, projects or skills"));
+        const qint64 limit = (what.isEmpty() || what == QLatin1String("sessions"))
+            ? p.integer("limit", 1, 5000).value_or(200)
+            : 200;
         const RuntimeStores stores = RuntimeStores::fromEnvironment(
             runtimeEnvironment(QProcessEnvironment::systemEnvironment(), {}).environment);
-        if (what == QLatin1String("skills")) {
-            QJsonArray a;
-            for (const ImportedSkill &sk : listImportedSkills(stores)) {
-                if (!runtime || sk.availableTo.contains(*runtime))
-                    a.append(sk.toJson());
+        m_workers.start([this, id, what, runtime, limit, stores] {
+            QJsonObject result;
+            if (what == QLatin1String("skills")) {
+                QJsonArray a;
+                for (const ImportedSkill &sk : listImportedSkills(stores)) {
+                    if (!runtime || sk.availableTo.contains(*runtime))
+                        a.append(sk.toJson());
+                }
+                result = QJsonObject{{QStringLiteral("skills"), a}};
+            } else {
+                const QList<ImportedSession> sessions = listImportedSessions(stores, runtime);
+                if (what == QLatin1String("projects")) {
+                    QJsonArray a;
+                    for (const ImportedProject &pr : importedProjects(sessions))
+                        a.append(pr.toJson());
+                    result = QJsonObject{{QStringLiteral("projects"), a}};
+                } else {
+                    QJsonArray a;
+                    for (const ImportedSession &se : sessions) {
+                        if (a.size() >= limit)
+                            break;
+                        a.append(se.toJson());
+                    }
+                    result = QJsonObject{{QStringLiteral("sessions"), a},
+                                         {QStringLiteral("total"), int(sessions.size())}};
+                }
             }
-            return QJsonObject{{QStringLiteral("skills"), a}};
-        }
-        const QList<ImportedSession> sessions = listImportedSessions(stores, runtime);
-        if (what == QLatin1String("projects")) {
-            QJsonArray a;
-            for (const ImportedProject &pr : importedProjects(sessions))
-                a.append(pr.toJson());
-            return QJsonObject{{QStringLiteral("projects"), a}};
-        }
-        if (!what.isEmpty() && what != QLatin1String("sessions"))
-            Params::bad(QStringLiteral("\"what\" must be sessions, projects or skills"));
-        const qint64 limit = p.integer("limit", 1, 5000).value_or(200);
-        QJsonArray a;
-        for (const ImportedSession &se : sessions) {
-            if (a.size() >= limit)
-                break;
-            a.append(se.toJson());
-        }
-        return QJsonObject{{QStringLiteral("sessions"), a}, {QStringLiteral("total"), int(sessions.size())}};
+            QMetaObject::invokeMethod(this, [this, id, result = std::move(result)] {
+                if (!m_quitting)
+                    respond(id, result);
+            }, Qt::QueuedConnection);
+        });
+        return std::nullopt;
     }
 
     QJsonValue importRead(const Params &p)
@@ -2449,6 +2475,7 @@ private:
         m_exitCode = code;
         if (m_input)
             m_input->setEnabled(false);
+        m_workers.clear();
         // Stop every runtime: close its stdin, wait briefly, then kill.
         QList<AgentSession *> running;
         for (auto &[id, s] : m_sessions) {
@@ -2509,6 +2536,7 @@ private:
     };
     std::map<Runtime, ModelListCache> m_modelLists;
     QSet<AgentSession *> m_stopping;
+    QThreadPool m_workers;
 };
 
 } // namespace

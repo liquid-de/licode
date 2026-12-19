@@ -14,6 +14,8 @@
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QMap>
+#include <QMutex>
+#include <QMutexLocker>
 #include <QRegularExpression>
 
 #include <algorithm>
@@ -407,6 +409,12 @@ struct CachedHeader {
     std::optional<ImportedSession> session;
 };
 
+QMutex &headerCacheMutex()
+{
+    static QMutex mutex;
+    return mutex;
+}
+
 QHash<QString, CachedHeader> &headerCache()
 {
     static QHash<QString, CachedHeader> cache;
@@ -416,13 +424,21 @@ QHash<QString, CachedHeader> &headerCache()
 template<typename Parse>
 std::optional<ImportedSession> cachedHeader(const QFileInfo &f, Parse parse)
 {
-    CachedHeader &c = headerCache()[f.filePath()];
-    if (c.size == f.size() && c.modified == f.lastModified())
-        return c.session;
-    c.size = f.size();
-    c.modified = f.lastModified();
-    c.session = parse();
-    return c.session;
+    const QString path = f.filePath();
+    const qint64 size = f.size();
+    const QDateTime modified = f.lastModified();
+    {
+        QMutexLocker lock(&headerCacheMutex());
+        const auto it = headerCache().constFind(path);
+        if (it != headerCache().constEnd() && it->size == size && it->modified == modified)
+            return it->session;
+    }
+    auto session = parse();
+    {
+        QMutexLocker lock(&headerCacheMutex());
+        headerCache().insert(path, {size, modified, session});
+    }
+    return session;
 }
 
 void finish(ImportedSession &s)
