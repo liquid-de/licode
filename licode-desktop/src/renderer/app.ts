@@ -42,7 +42,7 @@ import { icon } from './icons';
 import { modelIcon, runtimeIcon } from './modelicons';
 import { TitleBar } from './titlebar';
 import { commandInput } from './promptcommands';
-import { cancelDictation, dictationControl } from './dictation';
+import { finishDictation, dictationControl } from './dictation';
 import { hideTooltip, initTooltips } from './tooltip';
 
 declare global {
@@ -355,7 +355,7 @@ function startChoice(extra: Record<string, unknown> = {}): Record<string, unknow
   return out;
 }
 
-async function openProject(directory?: string | null, prompt?: string, extra: Record<string, unknown> = {}, attachments: PromptAttachment[] = []): Promise<void> {
+async function openProject(directory?: string | null, prompt?: string, extra: Record<string, unknown> = {}, attachments: PromptAttachment[] = [], replaceId?: string): Promise<void> {
   if (serverDown) return;
   const dir = directory ?? (await bridge.chooseDirectory());
   if (!dir) return;
@@ -372,20 +372,31 @@ async function openProject(directory?: string | null, prompt?: string, extra: Re
     return;
   }
   const params: Record<string, unknown> = { directory: dir, save: true, ...choice };
-  if (info.trust.required) {
+  if (info.trust.required && !params.trust) {
     const decision = await trustPrompt(info.project.launch_dir, info.sources, info.trust, runtime);
     if (!decision) return;
     Object.assign(params, decision);
   }
-  await startSession(params, prompt, attachments);
+  await startSession(params, prompt, attachments, replaceId);
 }
 
-async function newChat(prompt?: string, extra: Record<string, unknown> = {}, attachments: PromptAttachment[] = []): Promise<void> {
+async function newChat(prompt?: string, extra: Record<string, unknown> = {}, attachments: PromptAttachment[] = [], replaceId?: string): Promise<void> {
   if (serverDown) return;
-  await startSession({ scratch: true, ...startChoice(extra) }, prompt, attachments);
+  await startSession({ scratch: true, ...startChoice(extra) }, prompt, attachments, replaceId);
 }
 
-async function startSession(params: Record<string, unknown>, prompt?: string, attachments: PromptAttachment[] = []): Promise<void> {
+function replaceSessionInOrder(oldId: string, newId: string): void {
+  const newUi = sessions.get(newId);
+  if (!newUi || !sessions.has(oldId)) return;
+  const entries = [...sessions.entries()];
+  sessions.clear();
+  for (const [k, v] of entries) {
+    if (k === oldId) sessions.set(newId, newUi);
+    else if (k !== newId) sessions.set(k, v);
+  }
+}
+
+async function startSession(params: Record<string, unknown>, prompt?: string, attachments: PromptAttachment[] = [], replaceId?: string): Promise<void> {
   setBusyCursor(true);
   const r = await call<{ session: SessionSnapshot }>('session/start', params);
   setBusyCursor(false);
@@ -393,7 +404,7 @@ async function startSession(params: Record<string, unknown>, prompt?: string, at
     if (r.error.data?.kind === 'trust_required' && r.error.data.sources && r.error.data.trust) {
       // The folder changed since it was inspected: ask again.
       const decision = await trustPrompt(String(params.directory), r.error.data.sources, r.error.data.trust, (params.runtime as RuntimeName) ?? 'claude');
-      if (decision) await startSession({ ...params, ...decision }, prompt, attachments);
+      if (decision) await startSession({ ...params, ...decision }, prompt, attachments, replaceId);
       return;
     }
     await showLaunchError(r.error);
@@ -401,6 +412,26 @@ async function startSession(params: Record<string, unknown>, prompt?: string, at
   }
   const snap = r.result.session;
   const ui = registerSession(snap);
+  if (replaceId && sessions.has(replaceId)) {
+    const old = sessions.get(replaceId)!;
+    if (old.snap.turn_count === 0 && old.snap.state !== 'busy' && old.snap.state !== 'interrupting') {
+      const activeInput = current === replaceId ? document.querySelector<HTMLTextAreaElement>('#composer-input') : null;
+      const draft = activeInput ? activeInput.value : old.draft;
+      const files = old.attachments.slice();
+      replaceSessionInOrder(replaceId, snap.session_id);
+      ui.draft = draft;
+      ui.attachments.push(...files);
+      if (current === replaceId) current = snap.session_id;
+      const dispose = old.snap.saved_id
+        ? call('saved/delete', { id: old.snap.saved_id })
+        : call('session/close', { session_id: replaceId });
+      void dispose.then(() => { void refreshSaved(); });
+      void refreshRecent();
+      renderSidebar();
+      renderMain();
+      return;
+    }
+  }
   if (typeof params.resume === 'string' && params.resume.startsWith('saved:')) {
     const history = await call<{ events: SessionEvent[]; truncated: boolean }>('saved/read', { id: snap.saved_id });
     if (history.ok) {
@@ -955,21 +986,23 @@ function modelMenu(ui: SessionUI): MenuItem[] {
   } else {
     items.push({ label: s.model || 'Default model', checked: true, disabled: true, detail: `${rt(ui)} did not report which models it offers, so the model cannot change in this session.` });
   }
-  // The other runtime's models start a new chat in the same place: one
-  // runtime per session.
+  // The other runtime's models replace an untouched (0-turn) session in place,
+  // preserving any draft and attachments, or start a new chat once a turn exists.
   const place = s.scratch ? null : s.project.launch_dir;
+  const canReplace = s.turn_count === 0 && s.state !== 'busy' && s.state !== 'interrupting';
   const startElsewhere = async (extra: Record<string, unknown>) => {
-    // An untouched session is replaced rather than left behind empty. It is
-    // checked after the new chat opens: typing during the wait keeps it.
-    if (place) await openProject(place, undefined, extra);
-    else await newChat(undefined, extra);
-    const old = sessions.get(id);
-    if (!old || current === id) return;
-    const empty = old.snap.turn_count === 0 && old.snap.state === 'idle' && !old.draft.trim() && !old.attachments.length;
-    if (empty) await closeSession(id);
+    const opts: Record<string, unknown> = { ...extra };
+    if (canReplace) {
+      if (s.mode) opts.mode = s.mode;
+      if (!s.scratch) opts.trust = s.trusted ? 'trust_project' : 'open_restricted';
+      if (s.parent_session_id) opts.parent_session_id = s.parent_session_id;
+    }
+    const replaceId = canReplace ? id : undefined;
+    if (place) await openProject(place, undefined, opts, [], replaceId);
+    else await newChat(undefined, opts, [], replaceId);
   };
   if (s.runtime.name === 'claude' && codexUsable && codexModels.length) {
-    items.push({ separator: true, label: '' }, { heading: true, label: 'Codex (new chat)' });
+    items.push({ separator: true, label: '' }, { heading: true, label: canReplace ? 'Codex' : 'Codex (new chat)' });
     for (const m of codexModels)
       items.push({
         label: m.display_name || m.value,
@@ -978,7 +1011,7 @@ function modelMenu(ui: SessionUI): MenuItem[] {
         run: () => void startElsewhere({ runtime: 'codex', model: m.value }),
       });
   } else if (s.runtime.name === 'codex') {
-    items.push({ separator: true, label: '' }, { heading: true, label: 'Claude Code (new chat)' });
+    items.push({ separator: true, label: '' }, { heading: true, label: canReplace ? 'Claude Code' : 'Claude Code (new chat)' });
     items.push({ label: 'Claude Code', image: runtimeIcon('claude-code'), run: () => void startElsewhere({ runtime: 'claude' }) });
   }
   return items;
@@ -1696,22 +1729,29 @@ function renderComposer(ui: SessionUI): void {
   updateComposerPlaceholder(ui, input);
   input.value = draft;
   const attach = attachmentTray(input, 'composer-attachments', () => ui.attachments, () => updateTray(ui), (message) => notice(ui, 'error', message));
+  let sending = false;
   const send = async () => {
-    cancelDictation();
-    const text = input.value;
-    const files = ui.attachments.slice();
-    if ((!text.trim() && !files.length) || ui.snap.state !== 'idle') return;
-    const r = await submitPrompt(ui, text, files);
-    if (r.ok) {
-      const active = s.session_id === current ? document.querySelector<HTMLTextAreaElement>('#composer-input') : null;
-      if (active?.value === text) {
-        active.value = '';
-        active.dispatchEvent(new Event('input'));
+    if (sending) return;
+    sending = true;
+    try {
+      await finishDictation(input);
+      const text = input.value;
+      const files = ui.attachments.slice();
+      if ((!text.trim() && !files.length) || ui.snap.state !== 'idle') return;
+      const r = await submitPrompt(ui, text, files);
+      if (r.ok) {
+        const active = s.session_id === current ? document.querySelector<HTMLTextAreaElement>('#composer-input') : null;
+        if (active?.value === text) {
+          active.value = '';
+          active.dispatchEvent(new Event('input'));
+        }
+        if (ui.draft === text) ui.draft = '';
+        dropAttachments(ui, files);
+      } else {
+        notice(ui, 'error', errorText(r.error));
       }
-      if (ui.draft === text) ui.draft = '';
-      dropAttachments(ui, files);
-    } else {
-      notice(ui, 'error', errorText(r.error));
+    } finally {
+      sending = false;
     }
   };
   const interrupt = async () => {
@@ -1792,21 +1832,28 @@ function renderWelcome(): void {
   input.placeholder = 'How can I help you today?';
   input.value = draft;
   const attach = attachmentTray(input, 'welcome-attachments', () => welcomeAttachments, () => showTray('welcome-attachments', () => welcomeAttachments), (message) => void showDialog<void>('Not attached', (_b, close) => [h('p', null, message), buttonRow(h('button', { class: 'primary', onclick: () => close() }, 'OK'))], undefined));
-  const send = () => {
-    cancelDictation();
-    const text = input.value;
-    if ((!text.trim() && !welcomeAttachments.length) || serverDown) return;
-    input.value = '';
-    void newChat(text, {}, takeWelcomeAttachments());
+  let sending = false;
+  const send = async () => {
+    if (sending) return;
+    sending = true;
+    try {
+      await finishDictation(input);
+      const text = input.value;
+      if ((!text.trim() && !welcomeAttachments.length) || serverDown) return;
+      input.value = '';
+      void newChat(text, {}, takeWelcomeAttachments());
+    } finally {
+      sending = false;
+    }
   };
   input.addEventListener('keydown', (e) => {
     if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
       e.preventDefault();
-      send();
+      void send();
     }
   });
   const place = h('div', { class: 'session-controls' }, h('span', { class: 'pill', tooltip: 'Chat without a project. Uses an empty temporary folder that is deleted when the chat closes. Messages go to the selected AI provider.' }, icon('chat'), h('span', null, 'Private chat')));
-  const composer = composerBox(input, place, sendButton(serverDown, send), promptCommands(), composerPickers(), undefined, attach.tray);
+  const composer = composerBox(input, place, sendButton(serverDown, () => void send()), promptCommands(), composerPickers(), undefined, attach.tray);
   attach.wire(composer);
   box.append(composer);
   if (!dialogEl.open) input.focus();
