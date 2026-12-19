@@ -22,10 +22,12 @@
 
 import { app, BrowserWindow, clipboard, ClipboardItem, ipcMain, webContents } from 'electron';
 import * as fs from 'node:fs';
+import { createHash } from 'node:crypto';
 import * as path from 'node:path';
 import { pathToFileURL } from 'node:url';
 
 import { Desktop, prepareApp } from '../src/main/desktop';
+import { cacheWhisperModel } from '../src/main/whispermodel';
 
 const appDir = process.env.E18_APP_DIR ?? '';
 const project = process.env.E18_PROJECT ?? '';
@@ -92,6 +94,19 @@ const desktop = new Desktop({
 });
 
 async function main(): Promise<void> {
+  // Test downloads without contacting the model host or requiring Whisper.
+  const modelDir = fs.mkdtempSync(path.join(process.env.E18_SCRATCH!, 'model-test-'));
+  const model = path.join(modelDir, 'ggml-base.bin');
+  const modelBytes = 'test model';
+  const modelHash = createHash('sha256').update(modelBytes).digest('hex');
+  const badDownload = await cacheWhisperModel(model, async () => new Response('corrupt'), modelHash).then(() => false, () => true);
+  check('dictation-model-rejects-corruption', badDownload && fs.readdirSync(modelDir).length === 0);
+  const downloaded = await cacheWhisperModel(model, async () => new Response(modelBytes), modelHash);
+  check('dictation-model-download', downloaded === model && fs.readFileSync(model, 'utf8') === modelBytes);
+  const cached = await cacheWhisperModel(model, async () => { throw new Error('Unexpected network request'); }, modelHash);
+  check('dictation-model-offline-cache', cached === model);
+  fs.rmSync(modelDir, { recursive: true, force: true });
+
   await desktop.start();
   const win = desktop.window!;
   const wc = win.webContents;
@@ -117,7 +132,7 @@ async function main(): Promise<void> {
     `[typeof require, typeof process, typeof module, typeof Buffer, typeof window.licode, Object.keys(window.licode).sort().join(',')]`,
   );
   check('renderer-has-no-node', globals[0] === 'undefined' && globals[1] === 'undefined' && globals[2] === 'undefined' && globals[3] === 'undefined', globals);
-  check('bridge-is-fixed-list', globals[4] === 'object' && globals[5] === 'chooseDirectory,clipboardFiles,copyText,decoration,initialDirectory,onNotification,openExternal,reconnect,request,transcribeAudio,windowControl,windowState', globals[5]);
+  check('bridge-is-fixed-list', globals[4] === 'object' && globals[5] === 'chooseDirectory,clipboardFiles,copyText,decoration,initialDirectory,onNotification,openExternal,prepareDictation,reconnect,request,transcribeAudio,windowControl,windowState', globals[5]);
   const frozen = await js<boolean>(`(() => { try { window.licode.request = () => 1; } catch {} return Object.isFrozen(window.licode); })()`);
   check('bridge-is-frozen', frozen);
 
@@ -437,6 +452,9 @@ async function main(): Promise<void> {
   check('empty-chat-centred', empty.empty && empty.composer && empty.transcript === 'none' && Math.abs(empty.offset) < 20, empty);
   // Use Chromium's fake microphone and a deterministic transcription result.
   let capturedAudio = false;
+  let prepared = false;
+  ipcMain.removeHandler('licode:prepareDictation');
+  ipcMain.handle('licode:prepareDictation', () => { prepared = true; });
   ipcMain.removeHandler('licode:transcribeAudio');
   ipcMain.handle('licode:transcribeAudio', (_event, audio: unknown) => {
     capturedAudio = audio instanceof Uint8Array && audio.byteLength > 0;
@@ -446,7 +464,7 @@ async function main(): Promise<void> {
     document.getElementById('composer-input').setSelectionRange(14, 14);
     document.querySelector('#composer .dictation').click()`);
   const recording = await waitFor(() => js<boolean>(`document.querySelector('#composer .dictation')?.getAttribute('aria-pressed') === 'true'`), 5000);
-  check('dictation-recording', recording);
+  check('dictation-recording', recording && prepared);
   if (recording) {
     await sleep(350);
     await js(`document.querySelector('#composer .dictation').click()`);

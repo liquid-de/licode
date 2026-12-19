@@ -371,6 +371,7 @@ export interface LicodeBridge {
   copyText(text: string): Promise<boolean>;
   // Files copied in a file manager (the clipboard's file URLs), for a paste.
   clipboardFiles(): Promise<ClipboardFile[]>;
+  prepareDictation(): Promise<void>;
   transcribeAudio(audio: Uint8Array): Promise<string>;
 }
 

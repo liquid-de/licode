@@ -38,7 +38,7 @@ The desktop app also needs Node.js with npm and Arch's Electron (`electron`,
 or a versioned `electronNN` package; the newest one installed is used):
 
 ```sh
-sudo pacman -S nodejs npm electron
+sudo pacman -S nodejs npm electron whisper-cpp ffmpeg
 ```
 
 The build runs `npm ci --ignore-scripts` once in `licode-desktop/` (it
@@ -64,6 +64,10 @@ to also save light and dark screenshots of the panel there.
 `sudo cmake --install build` installs `licode`, the `licode-desktop` launcher,
 the app to `/usr/lib/licode-desktop` and the `.desktop` file. A
 `-DBUILD_DESKTOP=OFF` build installs only `licode`.
+
+On Arch Linux and CachyOS, the included `PKGBUILD` builds a Pacman package
+from this checkout. `makepkg -si` installs Licode with its runtime dependencies,
+including Whisper and FFmpeg for dictation.
 
 ## Usage
 
@@ -127,10 +131,12 @@ and under your KDE title bar buttons:
 - **Composer**: a rounded box with the permission mode as a pill and a round
   send button (stop while a turn runs; `Esc` interrupts). Approval cards
   appear above it. Click the microphone, speak, then click it again to
-  transcribe into the editable prompt. Dictation runs locally using `ffmpeg`
-  and `whisper-cli` (whisper.cpp) on PATH. Set `LICODE_WHISPER_MODEL` to a
-  multilingual Whisper model file, or place `ggml-base.bin` in
-  `$XDG_DATA_HOME/licode/` (defaults to `~/.local/share/licode/`).
+  transcribe into the editable prompt. On first use, Licode automatically
+  downloads the multilingual Whisper base model (148 MB), checks its checksum
+  and caches it in `$XDG_DATA_HOME/licode/` (defaults to `~/.local/share/licode/`).
+  Subsequent dictation works offline. The Pacman package installs `ffmpeg` and
+  `whisper-cli` (whisper.cpp). For source builds these must be on PATH.
+  Set `LICODE_WHISPER_MODEL` to use an existing local model instead.
 - **Title bar**: the traffic lights, the sidebar button and the session name, with session actions, New chat and the **Session panel**
   (`Ctrl+Shift+B`), described below. It starts hidden. The composer has model
   and reasoning effort selectors; switching runtimes starts a new chat.

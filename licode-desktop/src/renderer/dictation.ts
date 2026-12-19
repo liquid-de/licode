@@ -56,8 +56,11 @@ export function dictationControl(input: HTMLTextAreaElement): HTMLElement {
     cancelActive = cancel;
     observer.observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ['disabled', 'hidden'] });
     button.disabled = true;
-    status.textContent = 'Opening microphone…';
+    status.textContent = 'Preparing dictation (first use downloads 148 MB)…';
     try {
+      await window.licode.prepareDictation();
+      if (attempt !== generation || !input.isConnected) return;
+      status.textContent = 'Opening microphone…';
       const audio = await navigator.mediaDevices.getUserMedia({ audio: true });
       if (attempt !== generation || !input.isConnected) { audio.getTracks().forEach((track) => track.stop()); return; }
       stream = audio;
