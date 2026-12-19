@@ -37,6 +37,11 @@ struct ClaudeRunOptions {
     // Passed as `--resume <id> --fork-session`: with --no-session-persistence
     // the fork is never saved, so the original transcript is left as it is.
     QString resumeSessionId;
+    // A session Licode saved (sessionstore.h): Claude Code keeps its
+    // transcript (no --no-session-persistence), and resumeSessionId is
+    // continued in place instead of forked.
+    bool persistSession = false;
+    bool forkSession = false;
     // Use runtimeEnvironment() with the project's roots; never the raw
     // environment of the launching shell.
     QProcessEnvironment environment = defaultRuntimeEnvironment();

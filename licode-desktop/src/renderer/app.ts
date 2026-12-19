@@ -95,6 +95,17 @@ let preferred: { runtime: RuntimeName; model: string; effort: string } = { runti
 let codexModels: ModelInfo[] = [];
 let codexUsable = false;
 // The user's own Claude Code and Codex history (import/list).
+interface SavedSession {
+  id: string;
+  title: string;
+  directory: string;
+  directory_exists: boolean;
+  runtime: RuntimeName;
+  model: string;
+  effort: string;
+}
+let savedSessions: SavedSession[] = [];
+const openingSaved = new Set<string>();
 let imported: ImportedSession[] = [];
 let importedTotal = 0;
 let current: string | null = null;
@@ -350,7 +361,7 @@ async function openProject(directory?: string | null, prompt?: string, extra: Re
     await showLaunchError({ code: -32001, message: info.message, data: info });
     return;
   }
-  const params: Record<string, unknown> = { directory: dir, ...choice };
+  const params: Record<string, unknown> = { directory: dir, save: true, ...choice };
   if (info.trust.required) {
     const decision = await trustPrompt(info.project.launch_dir, info.sources, info.trust, runtime);
     if (!decision) return;
@@ -380,6 +391,20 @@ async function startSession(params: Record<string, unknown>, prompt?: string, at
   }
   const snap = r.result.session;
   const ui = registerSession(snap);
+  if (typeof params.resume === 'string' && params.resume.startsWith('saved:')) {
+    const history = await call<{ events: SessionEvent[]; truncated: boolean }>('saved/read', { id: snap.saved_id });
+    if (history.ok) {
+      const live = ui.events.slice();
+      clear(ui.transcript);
+      ui.events = [];
+      ui.stream = null;
+      ui.response = null;
+      ui.tools.clear();
+      if (history.result.truncated) notice(ui, 'info', 'Earlier messages were truncated.');
+      for (const event of [...history.result.events, ...live]) onEvent(ui, event);
+    } else notice(ui, 'error', errorText(history.error));
+  }
+  void refreshSaved();
   if (prompt?.trim() || attachments.length) {
     ui.pending = prompt ?? '';
     ui.draft = prompt ?? '';
@@ -473,8 +498,10 @@ async function closeSession(id: string): Promise<void> {
     );
     if (!ok) return;
   }
-  await call('session/close', { session_id: id });
+  const closed = await call('session/close', { session_id: id });
+  if (!closed.ok) { await showLaunchError(closed.error); return; }
   sessions.delete(id);
+  void refreshSaved();
   if (current === id) current = sessions.keys().next().value ?? null;
   renderSidebar();
   renderMain();
@@ -575,7 +602,54 @@ function renderSidebar(): void {
     }
     list.appendChild(h('div', { class: 'session-group', role: 'listitem' }, header, items));
   }
+  renderSaved(list);
   renderImported(list);
+}
+
+async function refreshSaved(): Promise<void> {
+  const r = await call<{ sessions: SavedSession[] }>('saved/list', {});
+  if (!r.ok) return;
+  savedSessions = r.result.sessions;
+  renderSidebar();
+}
+
+function renderSaved(list: HTMLElement): void {
+  const live = new Set([...sessions.values()].map(ui => ui.snap.saved_id));
+  const inactive = savedSessions.filter(s => !live.has(s.id));
+  if (!inactive.length) return;
+  const key = 'saved-sessions';
+  const collapsed = collapsedGroups.has(key);
+  const header = h('div', { class: 'group-header' }, h('button', {
+    class: 'group-toggle', 'aria-expanded': String(!collapsed), onclick: () => {
+      if (collapsed) collapsedGroups.delete(key);
+      else collapsedGroups.add(key);
+      renderSidebar();
+    },
+  }, h('span', { class: 'group-name' }, 'Saved sessions'), icon('chevron')));
+  const items = h('div', { class: 'group-items', role: 'group', hidden: collapsed });
+  for (const saved of inactive) {
+    items.appendChild(h('div', { class: 'session-item', role: 'listitem' }, h('button', {
+      class: 'session-open', tooltip: saved.directory,
+      onclick: () => void openSaved(saved), disabled: openingSaved.has(saved.id),
+    }, h('span', { class: 'session-name' }, visibleText(saved.title || folderName(saved.directory))))));
+  }
+  list.appendChild(h('div', { class: 'session-group', role: 'listitem' }, header, items));
+}
+
+async function openSaved(saved: SavedSession): Promise<void> {
+  if (openingSaved.has(saved.id)) return;
+  openingSaved.add(saved.id);
+  renderSidebar();
+  try {
+    await openProject(saved.directory, undefined, {
+      resume: `saved:${saved.id}`, runtime: saved.runtime,
+      ...(saved.model ? { model: saved.model } : {}),
+      ...(saved.effort ? { effort: saved.effort } : {}),
+    });
+  } finally {
+    openingSaved.delete(saved.id);
+    renderSidebar();
+  }
 }
 
 // The user's own Claude Code and Codex sessions, read only: open one to see
@@ -1686,7 +1760,7 @@ function finishStream(ui: SessionUI): void {
 // The current turn's answer, created at its first text or tool call: the
 // model's avatar and name, then everything it did, then Copy and the time.
 function responseBody(ui: SessionUI): HTMLElement {
-  if (!ui.response || !ui.response.isConnected) {
+  if (!ui.response || !ui.transcript.contains(ui.response)) {
     ui.transcript.querySelectorAll('.msg.latest').forEach((el) => el.classList.remove('latest'));
     const texts: string[] = [];
     ui.responseText = texts;
@@ -2602,12 +2676,13 @@ function onNotification(n: Notification): void {
   const p = n.params ?? {};
   if (n.method === 'server/exited') {
     serverDown = true;
-    showBanner(`licode app-server stopped unexpectedly${p.code !== null && p.code !== undefined ? ` (exit ${p.code})` : p.signal ? ` (${p.signal})` : ''}. Its sessions are gone.`, 'Restart', async () => {
+    showBanner(`licode app-server stopped unexpectedly${p.code !== null && p.code !== undefined ? ` (exit ${p.code})` : p.signal ? ` (${p.signal})` : ''}. Active sessions stopped.`, 'Restart', async () => {
       const r = await bridge.reconnect();
       if (r.ok) {
         serverDown = false;
         sessions.clear();
         current = null;
+        void refreshSaved();
         hideBanner();
         if (developerMode) await call('developer/setEnabled', { enabled: true });
         renderSidebar();
@@ -2932,6 +3007,7 @@ function init(): void {
   void refreshWelcome();
   void refreshCodex();
   void refreshImported();
+  void refreshSaved();
   void openPending();
 }
 

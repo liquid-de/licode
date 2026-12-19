@@ -66,8 +66,9 @@ QStringList ClaudeHeadlessRun::claudeArguments(const ClaudeRunOptions &o)
         // MCP servers, skills, rules or instructions (E04, E02, E03).
         QStringLiteral("--setting-sources"), QStringLiteral("user"),
         QStringLiteral("--strict-mcp-config"),
-        QStringLiteral("--no-session-persistence"),
     };
+    if (!o.persistSession)
+        args << QStringLiteral("--no-session-persistence");
     // Text deltas, as in the recorded streaming case (e05-interrupt-stream).
     if (o.includePartialMessages)
         args << QStringLiteral("--include-partial-messages");
@@ -78,7 +79,11 @@ QStringList ClaudeHeadlessRun::claudeArguments(const ClaudeRunOptions &o)
     if (o.effort)
         args << QStringLiteral("--effort") << reasoningEffortName(*o.effort);
     if (!o.resumeSessionId.isEmpty())
-        args << QStringLiteral("--resume") << o.resumeSessionId << QStringLiteral("--fork-session");
+    {
+        args << QStringLiteral("--resume") << o.resumeSessionId;
+        if (!o.persistSession || o.forkSession)
+            args << QStringLiteral("--fork-session");
+    }
     return args;
 }
 

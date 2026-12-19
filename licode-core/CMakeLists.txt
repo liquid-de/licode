@@ -13,6 +13,7 @@ add_library(licode-core STATIC
     discovery.cpp discovery.h
     project.cpp project.h
     sessioncontext.cpp sessioncontext.h
+    sessionstore.cpp sessionstore.h
     runtimeenvironment.cpp runtimeenvironment.h
     claude/claudeversion.cpp claude/claudeversion.h
     claude/claudetranslator.cpp claude/claudetranslator.h

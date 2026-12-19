@@ -38,6 +38,11 @@ struct CodexRunOptions {
     // with `ephemeral: true`, so the original rollout file is never written
     // (verified, spikes/codex/user_home.py fork-ephemeral-path).
     QString forkThreadId;
+    // A session Licode saved (sessionstore.h): the thread is not ephemeral,
+    // so Codex keeps its rollout file, and resumeThreadId (a thread this
+    // saved session started) is continued with thread/resume.
+    bool persistThread = false;
+    QString resumeThreadId;
     // User-level skill folders of other runtimes (e.g. ~/.claude/skills),
     // added with skills/extraRoots/set before the thread starts.
     QStringList extraSkillRoots;

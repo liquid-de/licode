@@ -83,7 +83,7 @@ bool writeJson(const QString &path, const QJsonObject &object, QString *error)
     return true;
 }
 
-ReadResult readJson(const QString &path)
+ReadResult readJson(const QString &path, qint64 maxBytes)
 {
     ReadResult r;
     if (!QFileInfo::exists(path) && !QFileInfo(path).isSymLink())
@@ -105,7 +105,7 @@ ReadResult readJson(const QString &path)
         return r;
     }
     QJsonParseError err{};
-    const QJsonDocument doc = QJsonDocument::fromJson(file.read(1024 * 1024), &err);
+    const QJsonDocument doc = QJsonDocument::fromJson(file.read(maxBytes), &err);
     if (err.error != QJsonParseError::NoError || !doc.isObject()) {
         r.problem = err.error != QJsonParseError::NoError
             ? QStringLiteral("is not valid JSON (%1)").arg(err.errorString())

@@ -183,13 +183,18 @@ QJsonObject codexThreadParams(const CodexRunOptions &o)
                   {QStringLiteral("approvalsReviewer"), QStringLiteral("user")},
                   // Never "workspace-write" here: E04, it persists folder trust.
                   {QStringLiteral("sandbox"), QStringLiteral("read-only")},
-                  {QStringLiteral("ephemeral"), true},
                   {QStringLiteral("config"), codexThreadConfig(o.untrustedRoots)}};
+    // thread/resume has no "ephemeral": the resumed thread keeps its own.
+    if (o.resumeThreadId.isEmpty())
+        p.insert(QStringLiteral("ephemeral"), !o.persistThread);
     if (!o.model.isEmpty())
         p.insert(QStringLiteral("model"), o.model);
     if (!o.systemPrompt.isEmpty())
         p.insert(QStringLiteral("developerInstructions"), o.systemPrompt);
-    if (!o.forkThreadId.isEmpty()) {
+    if (!o.resumeThreadId.isEmpty()) {
+        p.insert(QStringLiteral("threadId"), o.resumeThreadId);
+        p.insert(QStringLiteral("excludeTurns"), true);
+    } else if (!o.forkThreadId.isEmpty()) {
         p.insert(QStringLiteral("threadId"), o.forkThreadId);
         // Codex requires excludeTurns for an ephemeral fork of a paginated
         // thread; the transcript comes from Licode's importer instead.
@@ -364,7 +369,9 @@ void CodexSession::handleLine(const QByteArray &line)
 
 void CodexSession::startThread()
 {
-    const QString name = m_options.forkThreadId.isEmpty() ? method(codex::kThreadStart) : method(codex::kThreadFork);
+    const QString name = !m_options.resumeThreadId.isEmpty() ? method(codex::kThreadResume)
+        : m_options.forkThreadId.isEmpty()                    ? method(codex::kThreadStart)
+                                                              : method(codex::kThreadFork);
     sendRequest(name, codexThreadParams(m_options), QStringLiteral("thread"));
 }
 
@@ -430,8 +437,9 @@ void CodexSession::handleResponse(const QJsonObject &message)
         m_handshakeTimer.stop();
         const QJsonObject thread = result.value(QStringLiteral("thread")).toObject();
         m_threadId = str(thread, "id");
-        // A thread that is not ephemeral would leave a session file behind.
-        if (!thread.value(QStringLiteral("ephemeral")).toBool()) {
+        // A thread that is not ephemeral would leave a session file behind,
+        // which only a saved session wants.
+        if (!m_options.persistThread && !thread.value(QStringLiteral("ephemeral")).toBool()) {
             fail(ExitBackendUnavailable, QStringLiteral("not_ephemeral"),
                  QStringLiteral("Codex started a thread that is saved to disk; Licode stopped it"));
             return;

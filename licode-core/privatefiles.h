@@ -31,7 +31,7 @@ struct ReadResult {
 // Reads a JSON object. A missing file is not an error (exists == false).
 // A file or parent directory that is not owned by this user, or that group
 // or others can write, is rejected so its contents never take effect.
-ReadResult readJson(const QString &path);
+ReadResult readJson(const QString &path, qint64 maxBytes = 1024 * 1024);
 
 // Empty when the path is private; otherwise a description of the problem.
 QString privacyProblem(const QString &path, bool isDirectory);

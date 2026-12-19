@@ -732,10 +732,37 @@ async function main(): Promise<void> {
   const focused = win.isFocused();
   const pasted = await js<{ name: string; size: number }[]>(`window.licode.clipboardFiles().then((f) => f.map((x) => ({ name: x.name, size: x.data.length })))`);
   check('clipboard-files', focused ? pasted.length === 1 && pasted[0]!.name === 'e18 paste.txt' && pasted[0]!.size === 11 : pasted.length === 0, { focused, pasted });
+  // Save a completed conversation through the desktop bridge, then restart
+  // the server and reload the renderer as on the next launch.
+  const savedStart = await req('session/start', { directory: real, runtime: 'codex', save: true });
+  const savedId = savedStart.result?.session?.saved_id;
+  const savedLive = savedStart.result?.session?.session_id;
+  const readyToSave = await waitFor(async () => {
+    const r = await req('session/list', {});
+    return r.ok && r.result.sessions.some((s: any) => s.session_id === savedLive && s.state === 'idle');
+  }, 10000);
+  if (readyToSave) await req('turn/start', { session_id: savedLive, text: 'Persistence restart check' });
+  const savedTurn = await waitFor(async () => {
+    const r = await req('saved/read', { id: savedId });
+    return r.ok && r.result.session.turns === 1;
+  }, 10000);
+  check('session-saved-before-restart', savedTurn);
   const t0 = Date.now();
   await desktop.stopServer();
   const stopped = await waitFor(() => !alive(serverPid) && processesIn(project).length === 0, 8000);
   check('stops-with-app', stopped, { ms: Date.now() - t0, server: alive(serverPid), runtime: processesIn(project) });
+  if (savedTurn) {
+    const restarted = await desktop.startServer();
+    await new Promise<void>((resolve) => { wc.once('did-finish-load', () => resolve()); wc.reload(); });
+    const listed = await waitFor(async () => js<boolean>(`[...document.querySelectorAll('.session-open')].some(b => b.textContent.includes('Persistence restart check'))`), 10000);
+    check('saved-session-listed-after-restart', restarted.ok && listed);
+    if (listed) {
+      await js(`[...document.querySelectorAll('.session-open')].find(b => b.textContent.includes('Persistence restart check')).click()`);
+      const restored = await waitFor(async () => js<boolean>(`document.querySelector('.transcript')?.textContent.includes('Persistence restart check') && document.querySelector('.transcript')?.textContent.includes('Hello from fake Codex.')`), 10000);
+      check('saved-session-transcript-restored', restored);
+    }
+    await desktop.server?.stop();
+  }
 
   const failed = results.filter((r) => !r.ok).length;
   process.stdout.write(JSON.stringify({ summary: { passed: results.length - failed, failed } }) + '\n');

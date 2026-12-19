@@ -93,6 +93,7 @@ export interface SessionSnapshot {
   runtime: { name: RuntimeName; version: string; version_status: VersionStatus; session_id?: string };
   // "RUNTIME:ID" of an imported session this one continues.
   resumed_from?: string | null;
+  saved_id?: string | null;
   conversation: number;
   state: SessionState;
   mode: string;

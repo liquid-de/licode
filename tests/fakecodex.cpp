@@ -292,7 +292,7 @@ int appServer()
             out({{QStringLiteral("id"), id}, {QStringLiteral("result"), limits}});
         } else if (method == QLatin1String("skills/extraRoots/set")) {
             out({{QStringLiteral("id"), id}, {QStringLiteral("result"), QJsonObject{}}});
-        } else if (method == QLatin1String("thread/start") || method == QLatin1String("thread/fork")) {
+        } else if (method == QLatin1String("thread/start") || method == QLatin1String("thread/fork") || method == QLatin1String("thread/resume")) {
             if (!setting("FAKE_CODEX_THREAD_ERROR").isEmpty()) {
                 out({{QStringLiteral("id"), id},
                      {QStringLiteral("error"), QJsonObject{{QStringLiteral("code"), -32600},
@@ -301,7 +301,9 @@ int appServer()
             }
             QJsonObject result = g_threadResult.isEmpty() ? syntheticThread(params, threadId) : g_threadResult;
             QJsonObject thread = result.value(QStringLiteral("thread")).toObject();
-            thread.insert(QStringLiteral("ephemeral"), setting("FAKE_CODEX_NOT_EPHEMERAL").isEmpty());
+            thread.insert(QStringLiteral("ephemeral"), method != QLatin1String("thread/resume") && params.value(QStringLiteral("ephemeral")).toBool(true) && setting("FAKE_CODEX_NOT_EPHEMERAL").isEmpty());
+            if (method == QLatin1String("thread/resume"))
+                thread.insert(QStringLiteral("id"), params.value(QStringLiteral("threadId")));
             if (method == QLatin1String("thread/fork"))
                 thread.insert(QStringLiteral("forkedFromId"), params.value(QStringLiteral("threadId")));
             result.insert(QStringLiteral("thread"), thread);

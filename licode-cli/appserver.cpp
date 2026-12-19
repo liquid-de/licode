@@ -22,6 +22,7 @@
 #include "redactor.h"
 #include "runtimeenvironment.h"
 #include "sessioncontext.h"
+#include "sessionstore.h"
 
 #include <QCoreApplication>
 #include <QDir>
@@ -389,6 +390,12 @@ struct ServerSession {
     bool trusted = false;
     QString trustedInstructions;
     QString resumeId; // an imported session the first conversation continues
+    // A saved session (sessionstore.h): its record, the runtime session the
+    // first conversation resumes, and the events of earlier app runs.
+    std::optional<SavedSession> saved;
+    QString savedResumeId;
+    QJsonArray savedEvents;
+    int savedTurnsBefore = 0;
     PermissionMode mode = PermissionMode::Manual;
     QString model;
     std::optional<ReasoningEffort> effort;
@@ -810,6 +817,16 @@ private:
             return diffGet(p);
         if (m == QLatin1String("import/list"))
             return importList(p);
+        if (m == QLatin1String("saved/list"))
+            return savedList();
+        if (m == QLatin1String("saved/read"))
+            return savedRead(p);
+        if (m == QLatin1String("saved/delete"))
+            return savedDelete(p);
+        if (m == QLatin1String("recent/list"))
+            return recentList();
+        if (m == QLatin1String("recent/remove"))
+            return recentRemove(p);
         if (m == QLatin1String("import/read"))
             return importRead(p);
 
@@ -1169,6 +1186,7 @@ private:
                                                     {QStringLiteral("session_id"), c ? c->runtimeSessionId() : QString()}}},
             {QStringLiteral("resumed_from"), s.resumeId.isEmpty() ? QJsonValue(QJsonValue::Null)
                                                                   : QJsonValue(runtimeName(s.launch.runtime) + QLatin1Char(':') + s.resumeId)},
+            {QStringLiteral("saved_id"), s.saved ? QJsonValue(s.saved->id) : QJsonValue(QJsonValue::Null)},
             {QStringLiteral("conversation"), s.conversation},
             {QStringLiteral("state"), c ? sessionStateName(c->state()) : QStringLiteral("ended")},
             {QStringLiteral("mode"), permissionModeName(mode)},
@@ -1222,7 +1240,21 @@ private:
         // original is never written).
         QString resumeId;
         const QString resume = p.string("resume", false, 200);
-        if (!resume.isEmpty()) {
+        // "resume": "saved:ID" continues a session Licode saved, in place.
+        std::optional<SavedSession> saved;
+        if (resume.startsWith(QLatin1String("saved:"))) {
+            requireSafeProfile();
+            saved = SessionStore().find(resume.mid(6));
+            if (!saved)
+                throw RpcFailure{InvalidParams, QStringLiteral("no saved session \"%1\"").arg(resume.mid(6))};
+            if (runtimeChoice && *runtimeChoice != saved->runtime)
+                Params::bad(QStringLiteral("\"resume\" names a different runtime"));
+            runtimeChoice = saved->runtime;
+            for (const auto &[id, live] : m_sessions) {
+                if (live->saved && live->saved->id == saved->id)
+                    throw RpcFailure{InvalidParams, QStringLiteral("saved session is already open")};
+            }
+        } else if (!resume.isEmpty()) {
             Runtime rr;
             if (!parseSessionReference(resume, &rr, &resumeId))
                 Params::bad(QStringLiteral("\"resume\" must be RUNTIME:ID"));
@@ -1247,6 +1279,11 @@ private:
         s->creatorId = creator;
         s->initialPrompt = p.string("prompt", false, kMaxPromptChars);
         QString directory;
+        const bool save = saved || p.boolean("save").value_or(false);
+        if (save && scratch)
+            Params::bad(QStringLiteral("private chats are not saved"));
+        if (save && !creator.isEmpty())
+            Params::bad(QStringLiteral("agent-launched sessions are not saved"));
         if (scratch) {
             if (p.o.contains(QStringLiteral("directory")))
                 Params::bad(QStringLiteral("give either \"directory\" or \"scratch\""));
@@ -1261,6 +1298,8 @@ private:
             directory = s->scratch->path();
         } else {
             directory = p.directory("directory");
+            if (saved && QDir::cleanPath(directory) != QDir::cleanPath(saved->directory))
+                Params::bad(QStringLiteral("\"directory\" is not the saved session's folder"));
         }
 
         // Exactly the checks `licode -p` and the terminal make (7, 1, 3, 5, 6).
@@ -1300,6 +1339,33 @@ private:
         }
 
         s->id = QStringLiteral("s%1").arg(m_nextSession++);
+        if (saved) {
+            s->savedResumeId = saved->runtimeSessionId;
+            s->savedEvents = SessionStore().readEvents(saved->id);
+            s->savedTurnsBefore = saved->turns;
+            s->saved = saved;
+        } else if (save) {
+            SavedSession record;
+            record.id = QUuid::createUuid().toString(QUuid::WithoutBraces);
+            record.directory = s->launch.project.launchDir;
+            record.runtime = runtime;
+            record.created = record.updated = QDateTime::currentDateTimeUtc();
+            s->saved = record;
+        }
+        if (s->saved) {
+            s->saved->mode = permissionModeName(mode);
+            s->saved->trusted = trust == QLatin1String("trust_project");
+            if (!model.isEmpty())
+                s->saved->model = model;
+            if (effort)
+                s->saved->effort = reasoningEffortName(*effort);
+            persistSaved(*s);
+        }
+        if (!scratch && creator.isEmpty()) {
+            QString error;
+            if (!touchRecentFolder(s->launch.project.launchDir, &error))
+                qWarning("licode app-server: %s", qPrintable(error));
+        }
         s->mode = mode;
         s->model = model;
         s->effort = effort;
@@ -1333,6 +1399,7 @@ private:
         // The imported session is continued by the first conversation only;
         // session/clear starts a new one.
         const QString resume = s.conversation == 0 ? s.resumeId : QString();
+        const QString savedResume = s.conversation == 0 ? s.savedResumeId : QString();
         s.ended.reset();
         s.lastResult.clear();
         s.lastStatus.clear();
@@ -1369,6 +1436,8 @@ private:
             o.systemPrompt = systemPrompt;
             o.effort = s.effort;
             o.forkThreadId = resume;
+            o.persistThread = s.saved.has_value();
+            o.resumeThreadId = savedResume;
             o.environment = environment;
             s.agent = std::make_unique<CodexSession>(o);
         } else {
@@ -1380,7 +1449,9 @@ private:
             o.model = s.model;
             o.systemPrompt = systemPrompt;
             o.effort = s.effort;
-            o.resumeSessionId = resume;
+            o.resumeSessionId = savedResume.isEmpty() ? resume : savedResume;
+            o.forkSession = !resume.isEmpty();
+            o.persistSession = s.saved.has_value();
             o.environment = environment;
             s.agent = std::make_unique<ClaudeSession>(o);
         }
@@ -1395,7 +1466,11 @@ private:
             auto it = m_sessions.find(id);
             return it == m_sessions.end() ? nullptr : it->second.get();
         };
-        connect(c, &AgentSession::eventRecorded, this, [this, id](const Event &e) {
+        connect(c, &AgentSession::eventRecorded, this, [this, id, find](const Event &e) {
+            if (e.type == EventType::SessionStarted) {
+                if (ServerSession *s = find(); s && s->saved)
+                    savedConversationStarted(*s);
+            }
             if (e.type == EventType::Raw && !m_developerMode)
                 return; // unknown runtime messages: Developer mode only
             QJsonObject ev = e.toJson();
@@ -1405,6 +1480,8 @@ private:
         connect(c, &AgentSession::ready, this, [this, find] {
             if (ServerSession *s = find()) {
                 s->everReady = true;
+                if (s->saved)
+                    savedConversationStarted(*s);
                 publishState(*s);
                 if (!s->initialPrompt.trimmed().isEmpty()) {
                     const QString prompt = std::exchange(s->initialPrompt, QString());
@@ -1431,6 +1508,8 @@ private:
             if (ServerSession *s = find()) {
                 s->lastResult = o.resultText;
                 s->lastStatus = o.status;
+                if (s->saved)
+                    savedTurnFinished(*s);
                 publishState(*s);
                 QTimer::singleShot(0, s->agent.get(), [this, find] {
                     if (ServerSession *recipient = find())
@@ -1492,6 +1571,172 @@ private:
                      QJsonArray::fromStringList(s->agent ? s->agent->stderrTail() : QStringList())}});
             publishState(*s);
         });
+    }
+
+    // ---------------------------------------------------- saved sessions
+
+    void persistSaved(const ServerSession &s)
+    {
+        QString error;
+        if (!SessionStore().save(*s.saved, &error))
+            qWarning("licode app-server: could not save session: %s", qPrintable(error));
+    }
+
+    QString runtimeHome() const
+    {
+        return runtimeEnvironment(QProcessEnvironment::systemEnvironment(), {}).environment.value(QStringLiteral("HOME"));
+    }
+
+    // A conversation is ready: the first one continues the saved runtime
+    // session; a later one (session/clear, a trust change) replaces it, so
+    // the old runtime copy and events are deleted.
+    void savedConversationStarted(ServerSession &s)
+    {
+        const QString runtimeId = s.agent->runtimeSessionId();
+        if (runtimeId.isEmpty() || runtimeId == s.saved->runtimeSessionId)
+            return;
+        if (!s.saved->runtimeSessionId.isEmpty()) {
+            int removed = 0;
+            QString error;
+            if (!removeRuntimeCopy(s.saved->runtime, s.saved->runtimeSessionId, s.saved->directory, runtimeHome(), &removed, &error))
+                qWarning("licode app-server: %s", qPrintable(error));
+            s.savedEvents = {};
+            s.savedTurnsBefore = 0;
+            s.saved->turns = 0;
+            s.saved->title.clear();
+            if (!SessionStore().saveEvents(s.saved->id, {}, &error))
+                qWarning("licode app-server: %s", qPrintable(error));
+        }
+        s.saved->runtimeSessionId = runtimeId;
+        s.saved->updated = QDateTime::currentDateTimeUtc();
+        persistSaved(s);
+    }
+
+    void savedTurnFinished(ServerSession &s)
+    {
+        savedConversationStarted(s);
+        QJsonArray events = s.savedEvents;
+        for (const Event &e : s.agent->record().events()) {
+            if (e.type == EventType::Raw)
+                continue;
+            const QJsonObject ev = e.toJson();
+            if (s.saved->title.isEmpty() && ev.value(QStringLiteral("type")).toString() == QLatin1String("turn_started")) {
+                const QString first = ev.value(QStringLiteral("text")).toString().trimmed().section(QLatin1Char('\n'), 0, 0);
+                s.saved->title = Redactor::redact(first).left(120);
+            }
+            events.append(ev);
+        }
+        s.saved->turns = s.savedTurnsBefore + s.agent->turnCount();
+        s.saved->model = s.agent->model().isEmpty() ? s.saved->model : s.agent->model();
+        s.saved->mode = permissionModeName(s.agent->mode());
+        if (const auto effort = s.agent->effort())
+            s.saved->effort = reasoningEffortName(*effort);
+        s.saved->trusted = s.trusted;
+        s.saved->updated = QDateTime::currentDateTimeUtc();
+        persistSaved(s);
+        QString error;
+        if (!SessionStore().saveEvents(s.saved->id, events, &error))
+            qWarning("licode app-server: could not save session events: %s", qPrintable(error));
+    }
+
+    QJsonObject savedJson(const SavedSession &saved) const
+    {
+        QJsonObject o = saved.toJson();
+        o.insert(QStringLiteral("directory_exists"), QFileInfo(saved.directory).isDir());
+        QString live;
+        for (const auto &[id, s] : m_sessions) {
+            if (s->saved && s->saved->id == saved.id)
+                live = id;
+        }
+        o.insert(QStringLiteral("session_id"), live.isEmpty() ? QJsonValue(QJsonValue::Null) : QJsonValue(live));
+        return o;
+    }
+
+    QJsonValue savedList()
+    {
+        requireSafeProfile();
+        QJsonArray out;
+        for (const SavedSession &saved : SessionStore().list())
+            out.append(savedJson(saved));
+        return QJsonObject{{QStringLiteral("sessions"), out}};
+    }
+
+    SavedSession savedParam(const Params &p)
+    {
+        requireSafeProfile();
+        const QString id = p.string("id", true, 64);
+        const auto saved = SessionStore().find(id);
+        if (!saved)
+            throw RpcFailure{InvalidParams, QStringLiteral("no saved session \"%1\"").arg(id)};
+        return *saved;
+    }
+
+    QJsonValue savedRead(const Params &p)
+    {
+        const SavedSession saved = savedParam(p);
+        bool truncated = false;
+        const QJsonArray events = SessionStore().readEvents(saved.id, &truncated);
+        return QJsonObject{{QStringLiteral("session"), savedJson(saved)},
+                           {QStringLiteral("events"), events},
+                           {QStringLiteral("truncated"), truncated}};
+    }
+
+    // Deletes the record, its events and the runtime's copy. A live session
+    // using it is closed first.
+    QJsonValue savedDelete(const Params &p)
+    {
+        const SavedSession saved = savedParam(p);
+        QStringList live;
+        for (const auto &[id, s] : m_sessions) {
+            if (s->saved && s->saved->id == saved.id)
+                live << id;
+        }
+        QString runtimeId = saved.runtimeSessionId;
+        for (const QString &id : live) {
+            ServerSession &s = *m_sessions.at(id);
+            if (s.agent && !s.agent->runtimeSessionId().isEmpty())
+                runtimeId = s.agent->runtimeSessionId();
+            stopAgent(s);
+            m_sessions.erase(id);
+            notify(QStringLiteral("session/ended"), {{QStringLiteral("session_id"), id},
+                                                     {QStringLiteral("exit_code"), 0},
+                                                     {QStringLiteral("message"), QStringLiteral("deleted")},
+                                                     {QStringLiteral("during_startup"), false},
+                                                     {QStringLiteral("stderr_tail"), QJsonArray{}}});
+        }
+        int removed = 0;
+        QString error;
+        const bool runtimeOk = removeRuntimeCopy(saved.runtime, runtimeId, saved.directory, runtimeHome(), &removed, &error);
+        if (!SessionStore().remove(saved.id, &error))
+            throw refusal(Refused, ExitFailure, QStringLiteral("delete_failed"), error);
+        return QJsonObject{{QStringLiteral("deleted"), true},
+                           {QStringLiteral("closed"), QJsonArray::fromStringList(live)},
+                           {QStringLiteral("runtime_copy_removed"), runtimeOk},
+                           {QStringLiteral("runtime_files_removed"), removed},
+                           {QStringLiteral("error"), runtimeOk ? QString() : error}};
+    }
+
+    QJsonValue recentList()
+    {
+        requireSafeProfile();
+        QJsonArray out;
+        for (const RecentFolder &f : readRecentFolders()) {
+            out.append(QJsonObject{{QStringLiteral("path"), f.path},
+                                   {QStringLiteral("display"), licode::tildePath(f.path, QDir::homePath())},
+                                   {QStringLiteral("exists"), QFileInfo(f.path).isDir()},
+                                   {QStringLiteral("last_used"), f.lastUsed.toString(Qt::ISODateWithMs)}});
+        }
+        return QJsonObject{{QStringLiteral("folders"), out}};
+    }
+
+    QJsonValue recentRemove(const Params &p)
+    {
+        requireSafeProfile();
+        const QString path = p.string("path", true, 4096);
+        QString error;
+        if (!removeRecentFolder(path, &error))
+            throw refusal(Refused, ExitFailure, QStringLiteral("config_error"), error);
+        return recentList();
     }
 
     QJsonValue sessionList()

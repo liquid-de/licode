@@ -257,6 +257,12 @@ export class Desktop {
       if (!this.server || !this.server.running)
         return { ok: false, error: { code: -32099, message: 'licode app-server is not running' } };
       const result = await this.server.request(checked.method, checked.params);
+      if (result.ok && checked.method === 'saved/list') {
+        // These folders were chosen in a previous app run and recorded by the server.
+        for (const saved of result.result.sessions) {
+          if (saved.directory_exists && typeof saved.directory === 'string') this.grantDirectory(saved.directory);
+        }
+      }
       if (result.ok && checked.method === 'developer/setEnabled') this.developerMode = checked.params.enabled === true;
       if (result.ok && (checked.method === 'config/read' || checked.method === 'config/write')) this.applyAppearance(result.result);
       return result;
