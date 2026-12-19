@@ -183,6 +183,28 @@ private Q_SLOTS:
         QCOMPARE(runArgv(sb).at(runArgv(sb).indexOf(QStringLiteral("--permission-mode")) + 1), QStringLiteral("acceptEdits"));
     }
 
+    void autoMode()
+    {
+        Sandbox sb;
+        sb.setClaudePath(fakeClaude());
+        const Run r = runLicode(json("x", "json", {QStringLiteral("--permission-mode"), QStringLiteral("auto")}),
+                                withFixture(sb, recorded("e05-auto.jsonl")), sb.project);
+        QCOMPARE(r.exitCode, 0);
+        const QStringList args = runArgv(sb);
+        QCOMPARE(args.at(args.indexOf(QStringLiteral("--permission-mode")) + 1), QStringLiteral("auto"));
+    }
+
+    void bypassArguments()
+    {
+        ClaudeRunOptions options;
+        QVERIFY(!ClaudeHeadlessRun::claudeArguments(options).contains(QStringLiteral("--allow-dangerously-skip-permissions")));
+        options.allowBypassPermissions = true;
+        options.mode = PermissionMode::Bypass;
+        const QStringList args = ClaudeHeadlessRun::claudeArguments(options);
+        QCOMPARE(args.at(args.indexOf(QStringLiteral("--permission-mode")) + 1), QStringLiteral("bypassPermissions"));
+        QVERIFY(args.contains(QStringLiteral("--allow-dangerously-skip-permissions")));
+    }
+
     void runtimeReportedDenial()
     {
         // Recorded with --permission-prompts none: Claude denies and reports it.
@@ -507,15 +529,10 @@ private Q_SLOTS:
         Sandbox sb;
         sb.setClaudePath(fakeClaude());
         const auto env = withFixture(sb, recorded("e05-manual-deny.jsonl"));
-        QCOMPARE(runLicode(json("x", "json", {QStringLiteral("--permission-mode"), QStringLiteral("auto")}), env, sb.project).exitCode, 6);
-        // Bypass without the settings opt-in: 3. With it: still unverified, 6.
         Run r = runLicode(json("x", "json", {QStringLiteral("--permission-mode"), QStringLiteral("bypass")}), env, sb.project);
         QCOMPARE(r.exitCode, 3);
         QCOMPARE(r.json().value(QStringLiteral("error")).toObject().value(QStringLiteral("kind")).toString(),
                  QStringLiteral("bypass_not_allowed"));
-        sb.setSettings({{QStringLiteral("allowBypassPermissions"), true}});
-        QCOMPARE(runLicode(json("x", "json", {QStringLiteral("--permission-mode"), QStringLiteral("bypass")}), env, sb.project).exitCode, 6);
-        // None of these started a Claude run.
         QVERIFY(runArgv(sb).isEmpty());
     }
 

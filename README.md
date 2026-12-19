@@ -18,8 +18,8 @@ and Codex sessions, projects and skills. See [`docs/PLAN.md`](docs/PLAN.md).
 
 | Runtime | Versions | Status |
 |---|---|---|
-| Claude Code | 2.1.346 | Verified. Newer 2.1 patches run with an unverified notice. Other versions are refused (exit `5`). |
-| Codex | 0.177.4, 0.178.0 | Verified with a local mock model and one short live turn; Manual mode only. Newer patches in 0.177 and 0.178 run with an unverified notice. Other versions are refused (exit `5`). |
+| Claude Code | 2.1.346, 2.1.353 | Verified. Newer 2.1 patches run with an unverified notice. Other versions are refused (exit `5`). |
+| Codex | 0.177.4, 0.178.0 | Verified with a local mock model and one short live turn. Newer patches in 0.177 and 0.178 run with an unverified notice. Other versions are refused (exit `5`). |
 
 Licode uses your existing Claude Code sign-in. It never reads credentials:
 `licode doctor` asks `claude auth status` and keeps only whether you are
@@ -315,13 +315,15 @@ both versions before they are compared.
 model in the desktop's picker) or `--resume codex:ID` runs Codex through
 `codex app-server` instead of Claude Code, with the same events, approvals,
 interrupt, model and effort changes and diffs. Licode starts every Codex
-thread read-only and ephemeral, grants writes per turn through approvals,
+thread read-only and ephemeral, sets its sandbox and approvals per turn,
 and keeps `ACCESS_TOKEN` out of the commands Codex runs.
 
-- **Modes:** only `manual`. `accept-edits`, `plan`, `auto` and `bypass` are
-  refused with exit `6` until they are verified for Codex. Headless Codex
-  runs deny every approval and report `denials_complete: false`, because
-  Codex does not report all refusals.
+- **Modes:** Manual, Accept edits, Auto, Plan and Bypass are available.
+  Codex's Accept edits permits sandboxed shell commands as well as file edits.
+  Auto uses Codex's automatic reviewer. Plan uses Codex's native planning mode
+  with read-only access. Bypass requires the settings opt-in. The new Codex
+  mappings have been exercised with a local mock model. Live automatic-review
+  decisions and Claude’s new modes still need verification.
 - **Project configuration:** the project's `AGENTS.md`, `.codex/` config,
   hooks, rules and MCP servers stay inactive, even if you trusted the folder
   in Codex itself (Licode overrides that trust for its own threads, without
@@ -360,10 +362,10 @@ Licode also offers them to Codex as an extra skill folder.
 | Mode | Interactive | Headless (`-p`) |
 |---|---|---|
 | `manual` (default) | Licode asks you before anything that needs approval. | Read-only tools run; anything that needs approval is denied. |
-| `accept-edits` | File edits in the project run; Licode asks about the rest. | File edits in the project run; other approvals are denied. |
-| `plan` | Claude plans; you approve the plan. | Claude plans without changing files. A delivered plan counts as success (`plan_delivered: true`). |
-| `auto` | Claude’s automatic permission reviewer. Selectable between turns. | Refused (exit `6`): its headless guarantees are not verified yet. |
-| `bypass` | Unavailable: exit `3` unless `allowBypassPermissions` is set; with it, exit `6` until verified. | Same as interactive. |
+| `accept-edits` | Project edits run. Codex also runs sandboxed commands. Other approvals ask. | The same sandbox applies and outstanding approvals are denied. |
+| `plan` | The runtime plans. Approve the plan in Claude, or switch modes to execute it in Codex. | Plans without changing files. A delivered plan counts as success (`plan_delivered: true`). |
+| `auto` | The runtime’s automatic permission reviewer. | Automatic review, with remaining host approval requests denied. |
+| `bypass` | Full access; requires `allowBypassPermissions` (exit `3` without it). | Same as interactive. |
 
 Interactive mode changes (`/permissions`, `/plan`, an approval's `a`) take
 effect between turns.
@@ -511,7 +513,7 @@ From 0.1c:
 
 - Automatic compaction events from both runtimes appear in the transcript. Automatic triggering at the full context limit is covered by fixtures and has not been exercised live.
 - Newer patch releases of a verified runtime minor version run marked not verified. Older untested patches, different minor or major versions and unreadable versions are refused.
-- Headless `auto` and `bypass` modes are refused, and project trust is unavailable.
+- Headless runs cannot grant project trust.
 - Exit codes `3` (from a runtime result) and `8` (provider error) are not
   derived yet: there is no recorded evidence of how Claude reports them, so
   those cases exit `1`.
@@ -521,8 +523,8 @@ From 0.1c:
   without an approval request (seen live with 2.1.346). Licode cannot stop
   this yet, so plan text is stored on disk by Claude Code.
 - Interactive mode changes happen between turns only. Changing mode in the
-  middle of a turn, and Claude's `AskUserQuestion` tool (Licode can only
-  decline it), are not verified yet.
+  middle of a turn is not verified yet. Structured questions from Claude
+  and Codex can be answered in both clients. Live runtime checks are pending.
 - Interactive history lasts for the session only; nothing is saved.
 - The desktop app keeps sessions only while it runs; closing the window
   stops every session.

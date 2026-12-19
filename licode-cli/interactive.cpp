@@ -231,6 +231,7 @@ private:
         const QString model = m_chosenModel.isEmpty() ? m_req.model : m_chosenModel;
         if (m_launch.runtime == Runtime::Codex) {
             CodexRunOptions opts;
+            opts.allowBypassPermissions = m_launch.config.allowBypassPermissions;
             opts.executable = m_launch.executable;
             opts.workingDirectory = m_launch.project.launchDir;
             opts.untrustedRoots = m_launch.codexUntrustedRoots;
@@ -244,6 +245,7 @@ private:
             m_session = std::make_unique<CodexSession>(opts);
         } else {
             ClaudeRunOptions opts;
+            opts.allowBypassPermissions = m_launch.config.allowBypassPermissions;
             opts.executable = m_launch.executable;
             opts.workingDirectory = m_launch.project.launchDir;
             opts.mode = m_mode;
@@ -397,6 +399,10 @@ private:
                 note(QStringLiteral("Cancelled: %1 was not started.").arg(rt()));
                 quit(ExitSuccess);
             }
+            return;
+        }
+        if (!m_approvals.isEmpty() && isQuestionRequest(m_approvals.constFirst())) {
+            handleQuestionKey(k);
             return;
         }
         // An approval takes its keys at once; the draft stays as typed.
@@ -1070,6 +1076,8 @@ private:
             m_session.release()->deleteLater();
         }
         m_approvals.clear();
+        m_questionAnswers = {};
+        m_questionEditor.setText({});
         m_queue.clear();
         m_toolNames.clear();
         flushPartial();
@@ -1226,6 +1234,8 @@ private:
     {
         flushPartial();
         m_approvals.clear();
+        m_questionAnswers = {};
+        m_questionEditor.setText({});
         if (!m_everReady) {
             // Claude never became ready: leave with the headless exit code.
             m_finalMessage = message.isEmpty() ? QStringLiteral("%1 stopped during startup").arg(rt()) : message;
@@ -1263,6 +1273,70 @@ private:
         render();
     }
 
+    void handleQuestionKey(const Key &k)
+    {
+        const Approval a = m_approvals.constFirst();
+        const QJsonArray questions = a.input.value(QStringLiteral("questions")).toArray();
+        if (!questionsAnswerable(a)) {
+            // Nothing to answer: only Esc skips, so typing doesn't dismiss it.
+            if (k.type == Key::Escape)
+                answerApproval(choicesFor(a).last());
+            else if (k.type == Key::Control && k.ctrl == 'c')
+                ctrlC();
+            return;
+        }
+        const QJsonObject q = questions.at(m_questionAnswers.size()).toObject();
+        if (k.type == Key::Escape) {
+            m_questionAnswers = {};
+            m_questionEditor.setText({});
+            answerApproval(choicesFor(a).last());
+        } else if (k.type == Key::Control && k.ctrl == 'c') {
+            ctrlC();
+        } else if (k.type == Key::Text || k.type == Key::Paste) {
+            m_questionEditor.insert(k.text);
+        } else if (k.type == Key::Backspace) {
+            m_questionEditor.backspace();
+        } else if (k.type == Key::Enter) {
+            const QString text = m_questionEditor.text().trimmed();
+            if (text.isEmpty() || text.size() > 32768)
+                return;
+            QJsonArray values;
+            const auto options = q.value(QStringLiteral("options")).toArray();
+            const QStringList parts = q.value(QStringLiteral("multiSelect")).toBool()
+                ? text.split(QLatin1Char(',')) : QStringList{text};
+            bool allNumbers = !options.isEmpty();
+            for (const QString &part : parts) {
+                bool ok = false;
+                const int number = part.trimmed().toInt(&ok);
+                if (!ok || number < 1 || number > options.size() || values.contains(number - 1)) {
+                    allNumbers = false;
+                    break;
+                }
+                values.append(number - 1);
+            }
+            if (!allNumbers) {
+                if (!questionAllowsCustomText(q)) {
+                    note(QStringLiteral("Enter option numbers listed for this question."));
+                    return;
+                }
+                values = QJsonArray{text};
+            }
+            m_questionAnswers.append(values);
+            m_questionEditor.setText({});
+            if (m_questionAnswers.size() == questions.size()) {
+                const QJsonArray answers = m_questionAnswers;
+                m_questionAnswers = {};
+                if (!questionAnswers(a, answers)) {
+                    note(QStringLiteral("Invalid answers. Please answer the questions again."));
+                    return;
+                }
+                m_approvals.takeFirst();
+                printRows({sgr(style::green) + QStringLiteral("  ✓ Answers submitted")});
+                m_session->answer(a.requestId, ApprovalChoice::Allow, PermissionMode::Manual, answers);
+            }
+        }
+    }
+
     void answerApproval(const Choice &c)
     {
         const ClaudeApproval a = m_approvals.takeFirst();
@@ -1276,6 +1350,10 @@ private:
     {
         for (qsizetype i = 0; i < m_approvals.size(); ++i) {
             if (m_approvals.at(i).requestId == id) {
+                if (i == 0) {
+                    m_questionAnswers = {};
+                    m_questionEditor.setText({});
+                }
                 m_approvals.removeAt(i);
                 if (reason != QLatin1String("turn_ended") && reason != QLatin1String("runtime_exited"))
                     printRows({sgr(style::dim) + QStringLiteral("  approval request cancelled")
@@ -1363,13 +1441,17 @@ private:
             block(content, style::green, QStringLiteral("+ "), 12);
         } else if (a.tool == QLatin1String("ExitPlanMode")) {
             block(s("plan"), style::reset, QString(), 200);
-        } else if (a.tool == QLatin1String("AskUserQuestion")) {
+        } else if (isQuestionRequest(a)) {
             for (const QJsonValue &q : in.value(QStringLiteral("questions")).toArray()) {
                 const QJsonObject qo = q.toObject();
                 rows << QStringLiteral("    ") + sanitizeForTerminal(qo.value(QStringLiteral("question")).toString());
-                for (const QJsonValue &o : qo.value(QStringLiteral("options")).toArray())
-                    rows << sgr(style::dim) + QStringLiteral("      - ")
-                                + sanitizeForTerminal(o.toObject().value(QStringLiteral("label")).toString());
+                int number = 0;
+                for (const QJsonValue &o : qo.value(QStringLiteral("options")).toArray()) {
+                    const QJsonObject option = o.toObject();
+                    rows << sgr(style::dim) + QStringLiteral("      %1. ").arg(++number)
+                                + sanitizeForTerminal(option.value(QStringLiteral("label")).toString())
+                                + QStringLiteral(" — ") + sanitizeForTerminal(option.value(QStringLiteral("description")).toString());
+                }
             }
         } else {
             const QString summary = toolSummary(a.tool, in);
@@ -1543,6 +1625,39 @@ private:
             live.rows << sgr(style::bold) + elide(QStringLiteral("Enter: open restricted · q: cancel"), width);
             live.cursorRow = int(live.rows.size()) - 1;
             live.cursorColumn = qMin(width, displayWidth(live.rows.constLast()));
+        } else if (!m_approvals.isEmpty() && isQuestionRequest(m_approvals.constFirst())) {
+            const Approval &first = m_approvals.constFirst();
+            const QJsonArray questions = first.input.value(QStringLiteral("questions")).toArray();
+            const bool answerable = questionsAnswerable(first);
+            const QJsonObject q = answerable ? questions.at(m_questionAnswers.size()).toObject() : QJsonObject{};
+            if (!answerable) {
+                live.rows << sgr(style::yellow) + elide(QStringLiteral("%1 sent a question Licode can't show · Esc skips").arg(rt()), width);
+                live.cursorRow = int(live.rows.size()) - 1;
+                live.cursorColumn = qMin(width, displayWidth(live.rows.constLast()));
+            } else {
+                live.rows << sgr(style::yellow) + QStringLiteral("Question %1/%2 · %3")
+                    .arg(m_questionAnswers.size() + 1).arg(questions.size()).arg(sanitizeForTerminal(q.value(QStringLiteral("header")).toString()));
+                for (const QString &row : wrapLine(sanitizeForTerminal(q.value(QStringLiteral("question")).toString()), width))
+                    live.rows << row;
+                const bool anyText = questionAllowsCustomText(q);
+                const bool hasOptions = !q.value(QStringLiteral("options")).toArray().isEmpty();
+                live.rows << elide(QStringLiteral("Enter %1 · Esc skips")
+                    .arg(!hasOptions ? QStringLiteral("your answer")
+                         : QStringLiteral("option number%1%2")
+                               .arg(q.value(QStringLiteral("multiSelect")).toBool() ? QStringLiteral("s separated by commas") : QString(),
+                                    anyText ? QStringLiteral(" or custom text") : QString())), width);
+                const int top = int(live.rows.size());
+                if (q.value(QStringLiteral("isSecret")).toBool()) {
+                    live.rows << QStringLiteral("› ") + QString(m_questionEditor.text().size(), QLatin1Char('*'));
+                    live.cursorRow = top;
+                    live.cursorColumn = qMin(width, int(live.rows.constLast().size()));
+                } else {
+                    const auto layout = m_questionEditor.layout(QStringLiteral("› "), QStringLiteral("  "), width);
+                    live.rows += layout.rows;
+                    live.cursorRow = top + layout.cursorRow;
+                    live.cursorColumn = layout.cursorColumn;
+                }
+            }
         } else {
             if (!m_approvals.isEmpty()) {
                 const ClaudeApproval &a = m_approvals.constFirst();
@@ -1605,6 +1720,8 @@ private:
     QString rt() const { return runtimeTitle(m_launch.runtime); }
     Screen m_screen;
     LineEditor m_editor;
+    LineEditor m_questionEditor;
+    QJsonArray m_questionAnswers;
     CommandCompleter m_completer;
     InputDecoder m_decoder;
     QTimer m_escTimer;

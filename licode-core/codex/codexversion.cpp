@@ -47,16 +47,13 @@ CodexModeSupport codexModeSupport(PermissionMode mode, bool interactive)
         // request (workflow overrides).
         return {true, interactive ? QStringLiteral("on-request") : QStringLiteral("never"), QStringLiteral("readOnly"), {}};
     case PermissionMode::AcceptEdits:
-        return {false, {}, {},
-                QStringLiteral("Accept edits is not available with Codex: a per-turn workspace-write sandbox also runs "
-                               "sandboxed commands without asking, which is broader than Licode's definition "
-                               "(docs/design.md, Mode mapping)")};
+        return {true, interactive ? QStringLiteral("on-request") : QStringLiteral("never"), QStringLiteral("workspaceWrite"), {}};
     case PermissionMode::Auto:
-        return {false, {}, {}, QStringLiteral("Auto is not available with Codex: its reviewer was not verified")};
+        return {true, QStringLiteral("on-request"), QStringLiteral("workspaceWrite"), {}};
     case PermissionMode::Plan:
-        return {false, {}, {}, QStringLiteral("Plan is not available with Codex: not verified")};
+        return {true, QStringLiteral("never"), QStringLiteral("readOnly"), {}};
     case PermissionMode::Bypass:
-        return {false, {}, {}, QStringLiteral("Bypass permissions is not available with Codex: not verified")};
+        return {true, QStringLiteral("never"), QStringLiteral("dangerFullAccess"), {}};
     }
     return {};
 }

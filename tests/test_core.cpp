@@ -2,6 +2,7 @@
 // SPDX-FileCopyrightText: 2026 Licode contributors
 
 #include "arguments.h"
+#include "agentsession.h"
 #include "claude/claudeoutcome.h"
 #include "claude/claudeversion.h"
 #include "runtimeversion.h"
@@ -23,6 +24,73 @@ class TestCore : public QObject
 {
     Q_OBJECT
 private Q_SLOTS:
+    void structuredQuestions()
+    {
+        Approval a;
+        a.tool = QStringLiteral("AskUserQuestion");
+        const QJsonArray options{QJsonObject{{QStringLiteral("label"), QStringLiteral("First")}},
+                                 QJsonObject{{QStringLiteral("label"), QStringLiteral("Second")}}};
+        const QJsonObject first{{QStringLiteral("id"), QStringLiteral("one")},
+                                {QStringLiteral("question"), QStringLiteral("Which?")},
+                                {QStringLiteral("options"), options}};
+        QJsonObject second{{QStringLiteral("id"), QStringLiteral("two")},
+                           {QStringLiteral("question"), QStringLiteral("Anything else?")},
+                           {QStringLiteral("multiSelect"), true},
+                           {QStringLiteral("options"), options}};
+        a.input = {{QStringLiteral("questions"), QJsonArray{first, second}}};
+        const QJsonArray answers{QJsonArray{1}, QJsonArray{0, QStringLiteral("Custom")}};
+        const auto claude = questionAnswers(a, answers);
+        QVERIFY(claude);
+        QCOMPARE(claude->value(QStringLiteral("Which?")).toString(), QStringLiteral("Second"));
+        QCOMPARE(claude->value(QStringLiteral("Anything else?")).toString(), QStringLiteral("First, Custom"));
+        QVERIFY(!questionAnswers(a, QJsonArray{QJsonArray{2}, QJsonArray{0}}));
+        QVERIFY(!questionAnswers(a, QJsonArray{QJsonArray{0, 1}, QJsonArray{0}}));
+        QVERIFY(!questionAnswers(a, QJsonArray{QJsonArray{0}}));
+
+        a.runtime = Runtime::Codex;
+        a.tool = QStringLiteral("request_user_input");
+        second.remove(QStringLiteral("multiSelect"));
+        a.input = {{QStringLiteral("questions"), QJsonArray{first, second}}};
+        const auto codex = questionAnswers(a, QJsonArray{QJsonArray{1}, QJsonArray{QStringLiteral("Custom")}});
+        QVERIFY(codex);
+        QCOMPARE(codex->value(QStringLiteral("one")).toObject().value(QStringLiteral("answers")).toArray(),
+                 QJsonArray{QStringLiteral("Second")});
+        QCOMPARE(codex->value(QStringLiteral("two")).toObject().value(QStringLiteral("answers")).toArray(),
+                 QJsonArray{QStringLiteral("Custom")});
+
+        // "isOther": false with options: listed options only.
+        second.insert(QStringLiteral("isOther"), false);
+        a.input = {{QStringLiteral("questions"), QJsonArray{first, second}}};
+        QVERIFY(questionsAnswerable(a));
+        QVERIFY(!questionAnswers(a, QJsonArray{QJsonArray{1}, QJsonArray{QStringLiteral("Custom")}}));
+        QVERIFY(questionAnswers(a, QJsonArray{QJsonArray{1}, QJsonArray{0}}));
+    }
+
+    void malformedQuestionsCanOnlyBeSkipped()
+    {
+        Approval a;
+        a.runtime = Runtime::Codex;
+        a.tool = QStringLiteral("request_user_input");
+        const QJsonObject ok{{QStringLiteral("id"), QStringLiteral("one")}, {QStringLiteral("question"), QStringLiteral("Q?")}};
+        const QList<QJsonValue> bad{
+            QJsonArray{},                                                                     // no questions
+            QJsonArray{QJsonValue::Null},                                                     // not an object
+            QJsonArray{QJsonObject{{QStringLiteral("question"), QStringLiteral("Q?")}}},      // no key
+            QJsonArray{ok, ok},                                                               // duplicate key
+            QJsonArray{QJsonObject{{QStringLiteral("id"), QStringLiteral("x")}, {QStringLiteral("options"), 3}}},
+            QJsonArray{QJsonObject{{QStringLiteral("id"), QStringLiteral("x")}, {QStringLiteral("options"), QJsonArray{1}}}},
+            QStringLiteral("not a list"),
+        };
+        for (const QJsonValue &questions : bad) {
+            a.input = {{QStringLiteral("questions"), questions}};
+            QVERIFY(!questionsAnswerable(a));
+            QVERIFY(!questionAnswers(a, QJsonArray{QJsonArray{QStringLiteral("text")}}));
+        }
+        a.input = {{QStringLiteral("questions"), QJsonArray{ok}}};
+        QVERIFY(questionsAnswerable(a)); // no options: free text
+        QVERIFY(questionAnswers(a, QJsonArray{QJsonArray{QStringLiteral("text")}}));
+    }
+
     void permissionModes()
     {
         for (const QString &name : permissionModeNames())
@@ -302,9 +370,9 @@ private Q_SLOTS:
         QCOMPARE(claudeHeadlessModeSupport(PermissionMode::Manual).reportedMode, QStringLiteral("default"));
         QVERIFY(claudeHeadlessModeSupport(PermissionMode::AcceptEdits).supported);
         QVERIFY(claudeHeadlessModeSupport(PermissionMode::Plan).supported);
-        QVERIFY(!claudeHeadlessModeSupport(PermissionMode::Auto).supported);
-        QVERIFY(!claudeHeadlessModeSupport(PermissionMode::Bypass).supported);
-        QVERIFY(!claudeHeadlessModeSupport(PermissionMode::Auto).reason.isEmpty());
+        QVERIFY(claudeHeadlessModeSupport(PermissionMode::Auto).supported);
+        QVERIFY(claudeHeadlessModeSupport(PermissionMode::Bypass).supported);
+        QVERIFY(claudeHeadlessModeSupport(PermissionMode::Auto).reason.isEmpty());
     }
 
     void outcomes_data()

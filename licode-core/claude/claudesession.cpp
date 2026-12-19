@@ -178,6 +178,7 @@ ClaudeSession::ClaudeSession(ClaudeRunOptions options, QObject *parent)
     m_options.includePartialMessages = true;
     m_mode = m_options.mode;
     m_model = m_options.model;
+    m_bypassLaunched = m_options.allowBypassPermissions;
     m_requestedModel = m_options.model;
     m_effort = m_options.effort;
     m_handshakeTimer.setSingleShot(true);
@@ -608,7 +609,8 @@ void ClaudeSession::handleApprovalRequest(const QJsonObject &message)
         const QJsonObject s = v.toObject();
         if (str(s, "type") == QLatin1String("setMode") && str(s, "destination") == QLatin1String("session")) {
             const auto mode = permissionModeFromClaude(str(s, "mode"));
-            if (mode && *mode != m_mode && claudeInteractiveModeSupport(*mode).supported) {
+            if (mode && *mode != m_mode && claudeInteractiveModeSupport(*mode).supported
+                && (*mode != PermissionMode::Bypass || m_options.allowBypassPermissions)) {
                 if (!a.modeSuggestions.contains(*mode))
                     a.modeSuggestions << *mode;
                 continue;
@@ -621,12 +623,21 @@ void ClaudeSession::handleApprovalRequest(const QJsonObject &message)
     emit approvalRequested(a);
 }
 
-void ClaudeSession::answer(const QString &requestId, ApprovalChoice choice, PermissionMode mode)
+bool ClaudeSession::answer(const QString &requestId, ApprovalChoice choice, PermissionMode mode, const QJsonArray &answers)
 {
     if (!m_open.contains(requestId) || m_state != State::Busy)
-        return; // closed already: a late answer is never sent
+        return false; // closed already: a late answer is never sent
+    ClaudeApproval raw = m_open.value(requestId);
+    raw.input = m_rawInputs.value(requestId);
+    if (isQuestionRequest(raw) && choice != ApprovalChoice::Deny) {
+        const auto decoded = questionAnswers(raw, answers);
+        if (!decoded)
+            return false;
+        raw.input.insert(QStringLiteral("answers"), *decoded);
+    }
     const ClaudeApproval a = m_open.take(requestId);
-    const QJsonObject rawInput = m_rawInputs.take(requestId);
+    m_rawInputs.remove(requestId);
+    const QJsonObject rawInput = raw.input;
     m_closed.insert(requestId);
 
     QJsonObject body;
@@ -659,6 +670,15 @@ void ClaudeSession::answer(const QString &requestId, ApprovalChoice choice, Perm
                                                    {QStringLiteral("request_id"), requestId},
                                                    {QStringLiteral("response"), body}}}});
     emit approvalClosed(requestId, choice == ApprovalChoice::Deny ? QStringLiteral("denied") : QStringLiteral("allowed"));
+    return true;
+}
+
+void ClaudeSession::setBypassPermissionsAllowed(bool allowed)
+{
+    // Claude Code takes the opt-in only at launch
+    // (--allow-dangerously-skip-permissions): it can be withdrawn here, but
+    // granting it needs a new session.
+    m_options.allowBypassPermissions = allowed && m_bypassLaunched;
 }
 
 void ClaudeSession::closeApprovals(const QString &reason)
@@ -792,6 +812,9 @@ bool ClaudeSession::requestMode(PermissionMode mode, QString *error)
     };
     if (m_state != State::Idle)
         return refuse(QStringLiteral("the permission mode can change only between turns"));
+    if (mode == PermissionMode::Bypass && !m_options.allowBypassPermissions)
+        return refuse(m_bypassLaunched ? QStringLiteral("Bypass permissions requires the settings opt-in")
+                                       : QStringLiteral("Bypass permissions was not allowed when this session started; start a new session"));
     const ClaudeModeSupport s = claudeInteractiveModeSupport(mode);
     if (!s.supported)
         return refuse(s.reason);

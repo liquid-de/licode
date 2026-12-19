@@ -6,6 +6,91 @@
 
 namespace licode {
 
+bool isQuestionRequest(const Approval &a)
+{
+    return a.tool == QLatin1String("AskUserQuestion") || a.tool == QLatin1String("request_user_input");
+}
+
+static QString questionKey(const Approval &a, const QJsonObject &q)
+{
+    return q.value(a.runtime == Runtime::Claude ? QStringLiteral("question") : QStringLiteral("id")).toString();
+}
+
+bool questionsAnswerable(const Approval &a)
+{
+    if (!isQuestionRequest(a))
+        return false;
+    const QJsonValue list = a.input.value(QStringLiteral("questions"));
+    if (!list.isArray() || list.toArray().isEmpty())
+        return false;
+    QStringList keys;
+    for (const QJsonValue &v : list.toArray()) {
+        if (!v.isObject())
+            return false;
+        const QJsonObject q = v.toObject();
+        const QString key = questionKey(a, q);
+        if (key.isEmpty() || keys.contains(key))
+            return false;
+        keys << key;
+        const QJsonValue options = q.value(QStringLiteral("options"));
+        if (!options.isUndefined() && !options.isNull() && !options.isArray())
+            return false;
+        for (const QJsonValue &o : options.toArray()) {
+            if (!o.isObject() || !o.toObject().value(QStringLiteral("label")).isString())
+                return false;
+        }
+        if (options.toArray().isEmpty() && !questionAllowsCustomText(q))
+            return false;
+    }
+    return true;
+}
+
+bool questionAllowsCustomText(const QJsonObject &q)
+{
+    const QJsonValue other = q.value(QStringLiteral("isOther"));
+    return !(other.isBool() && !other.toBool() && !q.value(QStringLiteral("options")).toArray().isEmpty());
+}
+
+std::optional<QJsonObject> questionAnswers(const Approval &a, const QJsonArray &answers)
+{
+    const QJsonArray questions = a.input.value(QStringLiteral("questions")).toArray();
+    if (!questionsAnswerable(a) || answers.size() != questions.size())
+        return std::nullopt;
+    QJsonObject result;
+    for (qsizetype i = 0; i < questions.size(); ++i) {
+        const QJsonObject q = questions.at(i).toObject();
+        const QJsonArray options = q.value(QStringLiteral("options")).toArray();
+        const QJsonArray selected = answers.at(i).toArray();
+        if (selected.isEmpty() || (!q.value(QStringLiteral("multiSelect")).toBool() && selected.size() != 1))
+            return std::nullopt;
+        QStringList values;
+        for (const QJsonValue &v : selected) {
+            QString value;
+            if (v.isString()) {
+                if (!questionAllowsCustomText(q))
+                    return std::nullopt;
+                value = v.toString();
+                if (value.trimmed().isEmpty() || value.size() > 32768)
+                    return std::nullopt;
+            } else {
+                const int index = v.toInt(-1);
+                if (index < 0 || index >= options.size())
+                    return std::nullopt;
+                value = options.at(index).toObject().value(QStringLiteral("label")).toString();
+            }
+            if (values.contains(value))
+                return std::nullopt;
+            values << value;
+        }
+        const QString key = questionKey(a, q);
+        if (a.runtime == Runtime::Claude)
+            result.insert(key, values.join(QStringLiteral(", ")));
+        else
+            result.insert(key, QJsonObject{{QStringLiteral("answers"), QJsonArray::fromStringList(values)}});
+    }
+    return result;
+}
+
 QString runtimeName(Runtime runtime)
 {
     return runtime == Runtime::Codex ? QStringLiteral("codex") : QStringLiteral("claude");

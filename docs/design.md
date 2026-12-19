@@ -81,11 +81,11 @@ The adapters drop reasoning content before it enters the record: Claude `thinkin
 | Licode mode | Claude 2.1.346 | Codex 0.177.4 (for 0.2) |
 |---|---|---|
 | Manual | `--permission-mode manual`; Claude reports it as `default`. Verified: edits ask, and a denial is recorded and recovered. | Read-only thread, `approvalPolicy: on-request`. Writes need escalation and ask. Verified with an escalated write. |
-| Accept edits | `acceptEdits`. Verified: edits and routine filesystem commands run, other commands ask. | **Open.** A per-turn `sandboxPolicy: workspaceWrite` with `on-request` lets project writes run (Verified), but sandboxed commands also run without asking, which is broader than Licode's definition. Unavailable until a check shows it meets the definition. |
-| Auto | `auto`. Verified for one allowed action. A blocked action is not yet seen. | Unavailable: Codex's reviewer was not exercised. |
-| Plan | `plan`. Verified interactively and headless. | Unavailable: not exercised. |
-| Bypass | `bypassPermissions`. Exists, not exercised. Offered only behind **Allow bypass permissions**. | Unavailable: not exercised. |
-| Unattended denial | 0.1a: host prompts (`--permission-prompts host --permission-prompt-tool stdio`), each request denied by Licode at once. `--permission-prompts none` also Verified: immediate denial, mode kept, listed in `permission_denials`. | `approvalPolicy: never`. Verified: an escalation is refused without a request. **Whether the refusal is reported as a denial is open**, so headless Codex output marks denial reporting incomplete. |
+| Accept edits | `acceptEdits`. Verified: edits and routine filesystem commands run, other commands ask. | Per-turn `workspaceWrite` with `on-request` (headless `never`). Project edits and sandboxed commands run. |
+| Auto | `auto`. Verified for one allowed action. A blocked action is not yet seen. | Per-turn `workspaceWrite`, `on-request`, and `approvalsReviewer: auto_review`. |
+| Plan | `plan`. Verified interactively and headless. | Native experimental collaboration mode `plan`, with `readOnly` and `never`. |
+| Bypass | `bypassPermissions`. Offered only behind **Allow bypass permissions**. | Per-turn `dangerFullAccess` with `never`, with the same opt-in. |
+| Unattended denial | 0.1a: host prompts (`--permission-prompts host --permission-prompt-tool stdio`), each request denied by Licode at once. `--permission-prompts none` also Verified: immediate denial, mode kept, listed in `permission_denials`. | `approvalPolicy: never` outside Auto. Auto routes escalations through its reviewer and Licode denies remaining host requests. Headless Codex marks denial reporting incomplete. |
 
 A mode marked unavailable makes the runtime reject it before launch, with exit code `6`. Licode never falls back to a weaker mode.
 
@@ -256,7 +256,7 @@ Delegation tool calls go through the parent's normal approval path: Claude `can_
 | Codex Open restricted with repository skills | Skills load untrusted with no switch | A switch, or an upstream change |
 | Claude Trust project for projects with executable or routing entries | No selective loading. Project settings reload live and can redirect credentials. | The instruction-delivery check |
 | Claude `--bare` | Fails with a subscription sign-in | API-key sign-in only, if ever needed |
-| Codex Accept edits, Auto, Plan, Bypass | Not shown to meet Licode's definitions; refused with exit `6` | Open check 2 |
+| Codex Accept edits, Auto, Plan, Bypass | Implemented as described in Mode mapping | Verified with a local mock model; live reviewer decisions pending |
 | Licode-managed `CODEX_HOME` | Only needed for Licode's own ChatGPT sign-in, which is blocked; 0.2 uses the user's home with a per-thread trust pin | With Sign in with ChatGPT |
 | Importing "environments" | The term is ambiguous (Claude Code desktop environments, Codex cloud environments, environment settings) | The user's answer |
 | Codex `dynamicTools` | Experimental API | Stable release |
@@ -357,7 +357,7 @@ Decided 2026-12-19:
 
 **Verified live** with Claude 2.1.346 and Haiku (scratch project): two turns in one session; a Write approved with `y` (file created) and one denied with `n` (Claude reported the denial); Ctrl+C mid-stream (aborted result, next prompt works); `/diff`, `/diff 1`, `/diff tree`; `/model` listing Claude's models. In Plan mode, `ExitPlanMode` approved with `a`: Claude reported `default`, continued and asked before a Bash command, and Licode set Accept edits when the turn ended. In Plan mode Claude also wrote its plan to `~/.claude/plans/` with Write **without** an approval request: plan text reaches disk outside Licode's control.
 
-**Still needs live checks:** `AskUserQuestion` (Licode only declines it), the Claude-side effect of `set_model` beyond the acknowledgement, a mode change requested mid-turn, Ctrl+C with an approval open against the real runtime (covered by synthetic fixtures only), and terminals other than the one the pty tests emulate (reflow on resize, synchronized output support).
+**Still needs live checks:** structured question responses in Claude and Codex, the Claude-side effect of `set_model` beyond the acknowledgement, a mode change requested mid-turn, Ctrl+C with an approval open against the real runtime (covered by synthetic fixtures only), and terminals other than the one the pty tests emulate (reflow on resize, synchronized output support).
 
 ### 0.1c implementation notes
 
@@ -379,8 +379,8 @@ Decided 2026-12-19:
 
 - **Versions:** `codex --version` from `/` with the clean environment; 0.177.4 and 0.178.0 are verified; newer patches in either minor run marked not verified, and other versions exit `5` (`unverified_version`), as for Claude. Method and field names come from `codexprotocol.h`, which the tests check against both pinned schemas.
 - **Start:** `initialize` (client `licode`) → `initialized` → `model/list` → `skills/extraRoots/set` → `thread/start` (or `thread/fork`) → `turn/start`, all handshakes 30 s (exit `5`). `thread/start` always sends `cwd`, `sandbox: "read-only"`, `approvalsReviewer: "user"`, `ephemeral: true` and `config: {shell_environment_policy.exclude: ["ACCESS_TOKEN"], project_doc_max_bytes: 0, projects.<root>.trust_level: "untrusted"}`. A reply that is not ephemeral (exit `5`) or whose sandbox is not `readOnly` (exit `6`) stops the runtime before any turn. Writes are granted per turn only, never at `thread/start`.
-- **Modes:** only **Manual** is exposed (`on-request`, read-only; headless `never`). Accept edits, Auto, Plan and Bypass are refused with exit `6` (`mode_unsupported`) until open check 2 maps them.
-- **Approvals:** command and file-change requests and MCP tool elicitations (`_meta.codex_approval_kind: mcp_tool_call`) become approval cards offering only Allow and Deny. Every other server request (user input, dynamic tools, permissions, token refresh, attestation) is declined or answered "method not found". Headless runs and requests outside a turn are declined at once. Interrupt closes the open approvals itself (Codex sends no `serverRequest/resolved`) and sends `turn/interrupt`; no answer within 10 s stops the runtime.
+- **Modes:** all five modes are exposed using per-turn overrides. All five completed turns with the local mock model on 0.178.0. Project writes succeeded in Accept edits, Auto and Bypass and were blocked in Plan. Live reviewer decisions remain unverified.
+- **Approvals:** command and file-change requests and MCP tool elicitations (`_meta.codex_approval_kind: mcp_tool_call`) become approval cards offering only Allow and Deny. User input requests (`item/tool/requestUserInput`) become question cards, as Claude's `AskUserQuestion` does; options with `isOther: false` accept only the listed options, and a malformed request can only be skipped. Every other server request (dynamic tools, permissions, token refresh, attestation) is declined or answered "method not found". Headless runs and requests outside a turn are declined at once. Interrupt closes the open approvals itself (Codex sends no `serverRequest/resolved`) and sends `turn/interrupt`; no answer within 10 s stops the runtime.
 - **Events:** agent messages → `text`/`text_delta` (through the stream redactor); commands, file changes, MCP calls and web searches → `tool_call`/`tool_result` (output capped at 64 KiB); reasoning and the echoed user message are dropped; usage at turn end with `cost_source: "not reported by Codex"`.
 - **Models and effort** are checked against `model/list` (hidden models and unknown efforts dropped) and apply from the next `turn/start`. `--model codex:<id>` and `--runtime codex` choose the runtime; in the desktop, picking the other runtime's model starts a new chat, because a session has one runtime.
 - **Repository skills** (`.codex/skills`, `.agents/skills` from the launch folder up to the Git root) load in untrusted folders with no switch, so a Codex launch in such a project is refused with exit `7` (`restricted_unavailable`). Project hooks stay off (E06 still fails on 0.178.0).
@@ -422,7 +422,7 @@ Every Claude version besides 2.1.346, the headless Auto and Bypass guarantees, a
 Status after the 0.2 adapter (2026-12-19):
 
 1. **Live config change mid-session** (E03). Open.
-2. **Accept edits mapping** against Licode's definition; Plan, Auto and Bypass mappings. Open: 0.2 exposes Manual only and refuses the rest (exit `6`).
+2. **Permission mode verification:** exercise new Accept edits, Plan, Auto and Bypass mappings against a live model, including denial and transitions between modes.
 3. **Denial reporting under `approvalPolicy: never`.** Open: headless Codex output keeps `denials_complete: false`.
 4. ~~**The provider and auth error classification field**~~: closed. `turn.error.codexErrorInfo` (0.178.0 schema) maps `unauthorized` to `4` and provider-side kinds to `8`. `4` is not yet observed.
 5. **File-change approvals** (`apply_patch`). Open: the adapter handles `item/fileChange/requestApproval`, but no run produced one.
