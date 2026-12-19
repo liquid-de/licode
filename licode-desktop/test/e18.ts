@@ -83,6 +83,9 @@ function alive(pid: number | undefined): boolean {
 
 // Built before the app is ready, as src/main/index.ts does.
 app.commandLine.appendSwitch('use-fake-device-for-media-stream');
+// An optional real transcription check uses whisper.cpp's samples/jfk.wav.
+const realDictationAudio = process.env.E18_DICTATION_AUDIO;
+if (realDictationAudio) app.commandLine.appendSwitch('use-file-for-fake-audio-capture', realDictationAudio);
 const opened: string[] = [];
 const desktop = new Desktop({
   rendererDir: path.join(appDir, 'renderer'),
@@ -450,26 +453,31 @@ async function main(): Promise<void> {
              offset: box ? Math.round((box.top + box.height / 2 - (main.top + main.height / 2)) / main.height * 100) : 999 };
   })()`);
   check('empty-chat-centred', empty.empty && empty.composer && empty.transcript === 'none' && Math.abs(empty.offset) < 20, empty);
-  // Use Chromium's fake microphone and a deterministic transcription result.
+  // Use Chromium's fake microphone; ordinary CI needs neither a model nor Whisper.
   let capturedAudio = false;
   let prepared = false;
-  ipcMain.removeHandler('licode:prepareDictation');
-  ipcMain.handle('licode:prepareDictation', () => { prepared = true; });
-  ipcMain.removeHandler('licode:transcribeAudio');
-  ipcMain.handle('licode:transcribeAudio', (_event, audio: unknown) => {
-    capturedAudio = audio instanceof Uint8Array && audio.byteLength > 0;
-    return 'dictated words';
-  });
+  if (!realDictationAudio) {
+    ipcMain.removeHandler('licode:prepareDictation');
+    ipcMain.handle('licode:prepareDictation', () => { prepared = true; });
+    ipcMain.removeHandler('licode:transcribeAudio');
+    ipcMain.handle('licode:transcribeAudio', (_event, audio: unknown) => {
+      capturedAudio = audio instanceof Uint8Array && audio.byteLength > 0;
+      return 'dictated words';
+    });
+  }
   await js(`document.getElementById('composer-input').value = 'Existing draft';
     document.getElementById('composer-input').setSelectionRange(14, 14);
     document.querySelector('#composer .dictation').click()`);
   const recording = await waitFor(() => js<boolean>(`document.querySelector('#composer .dictation')?.getAttribute('aria-pressed') === 'true'`), 5000);
-  check('dictation-recording', recording && prepared);
+  check('dictation-recording', recording && (!!realDictationAudio || prepared));
   if (recording) {
-    await sleep(350);
+    await sleep(realDictationAudio ? 12_000 : 350);
     await js(`document.querySelector('#composer .dictation').click()`);
-    const inserted = await waitFor(() => js<boolean>(`document.getElementById('composer-input').value === 'Existing draft dictated words'`), 5000);
-    check('dictation-inserts-editable-text', inserted && capturedAudio);
+    const expected = realDictationAudio
+      ? `document.getElementById('composer-input').value.startsWith('Existing draft') && /ask not/i.test(document.getElementById('composer-input').value)`
+      : `document.getElementById('composer-input').value === 'Existing draft dictated words'`;
+    const inserted = await waitFor(() => js<boolean>(expected), realDictationAudio ? 60_000 : 5000);
+    check('dictation-inserts-editable-text', inserted && (!!realDictationAudio || capturedAudio), realDictationAudio ? await js(`({ draft: document.getElementById('composer-input').value, status: document.querySelector('#composer .dictation-status').textContent })`) : undefined);
   }
   const completion = await js<{ offered: boolean; completed: boolean; highlighted: boolean; closed: boolean }>(`(() => {
     const input = document.getElementById('composer-input');
