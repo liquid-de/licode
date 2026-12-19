@@ -1903,6 +1903,48 @@ private Q_SLOTS:
         QCOMPARE(errorCode(s.call(QStringLiteral("context/enable"), {{QStringLiteral("session_id"), sid}})), -32601);
     }
 
+    void slowRuntimeCheckDoesNotBlockSavedList()
+    {
+        Server s;
+        QVERIFY(s.initialize());
+        const QString slow = s.sb.root.path() + QStringLiteral("/slow-claude");
+        writeFile(slow,
+                  "#!/bin/sh\n"
+                  "sleep 0.5\n"
+                  "if [ \"$1\" = \"--version\" ]; then echo '2.1.346 (Claude Code)'; exit 0; fi\n"
+                  "echo '{\"loggedIn\":true,\"authMethod\":\"oauth\",\"apiProvider\":\"firstParty\"}'\n");
+        QVERIFY(QFile::setPermissions(slow, QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner));
+
+        const int checkId = s.nextId++;
+        const int savedId = s.nextId++;
+        s.sendRaw(QJsonDocument(QJsonObject{{QStringLiteral("jsonrpc"), QStringLiteral("2.0")},
+                                            {QStringLiteral("id"), checkId},
+                                            {QStringLiteral("method"), QStringLiteral("runtime/check")},
+                                            {QStringLiteral("params"), QJsonObject{{QStringLiteral("claude_path"), slow}}}})
+                      .toJson(QJsonDocument::Compact));
+        s.sendRaw(QJsonDocument(QJsonObject{{QStringLiteral("jsonrpc"), QStringLiteral("2.0")},
+                                            {QStringLiteral("id"), savedId},
+                                            {QStringLiteral("method"), QStringLiteral("saved/list")},
+                                            {QStringLiteral("params"), QJsonObject{}}})
+                      .toJson(QJsonDocument::Compact));
+
+        QElapsedTimer t;
+        t.start();
+        while (!s.responses.contains(savedId) && t.elapsed() < 5000)
+            s.pump();
+        QVERIFY(s.responses.contains(savedId));
+        QVERIFY2(!s.responses.contains(checkId), "saved/list should finish before the slow runtime/check");
+        QVERIFY(s.responses.value(savedId).value(QStringLiteral("result")).toObject().contains(QStringLiteral("sessions")));
+
+        while (!s.responses.contains(checkId) && t.elapsed() < 10000)
+            s.pump();
+        QVERIFY(s.responses.contains(checkId));
+        const QJsonObject check = s.responses.value(checkId).value(QStringLiteral("result")).toObject();
+        QVERIFY(check.value(QStringLiteral("found")).toBool());
+        QCOMPARE(check.value(QStringLiteral("version")).toString(), QStringLiteral("2.1.346"));
+        QCOMPARE(check.value(QStringLiteral("auth")).toObject().value(QStringLiteral("logged_in")).toBool(), true);
+    }
+
     void argumentParsing()
     {
         Sandbox sb;
