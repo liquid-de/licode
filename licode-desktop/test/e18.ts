@@ -16,7 +16,7 @@
 // (a project folder with the fake claude configured) and LICODE_APP_SERVER.
 // Prints one JSON line per check; exits 0 when all pass.
 
-import { app, BrowserWindow, webContents } from 'electron';
+import { app, BrowserWindow, clipboard, webContents } from 'electron';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 
@@ -111,7 +111,7 @@ async function main(): Promise<void> {
     `[typeof require, typeof process, typeof module, typeof Buffer, typeof window.licode, Object.keys(window.licode).sort().join(',')]`,
   );
   check('renderer-has-no-node', globals[0] === 'undefined' && globals[1] === 'undefined' && globals[2] === 'undefined' && globals[3] === 'undefined', globals);
-  check('bridge-is-fixed-list', globals[4] === 'object' && globals[5] === 'chooseDirectory,decoration,initialDirectory,onNotification,openExternal,reconnect,request,windowControl,windowState', globals[5]);
+  check('bridge-is-fixed-list', globals[4] === 'object' && globals[5] === 'chooseDirectory,copyText,decoration,initialDirectory,onNotification,openExternal,reconnect,request,windowControl,windowState', globals[5]);
   const frozen = await js<boolean>(`(() => { try { window.licode.request = () => 1; } catch {} return Object.isFrozen(window.licode); })()`);
   check('bridge-is-frozen', frozen);
 
@@ -299,6 +299,43 @@ async function main(): Promise<void> {
   const runtimeUp = await waitFor(() => processesIn(project).length > 0, 10000);
   const serverPid = desktop.server?.pid;
   check('runtime-running', runtimeUp && alive(serverPid), { server: serverPid, runtime: processesIn(project) });
+  // The layout: an empty chat puts the composer in the middle of the
+  // conversation area, and the Controls panel starts hidden.
+  await waitFor(async () => js<boolean>(`document.querySelector('.composer-status')?.textContent.includes('Ready') ?? false`), 10000);
+  const empty = await js<{ empty: boolean; transcript: string; offset: number; composer: boolean }>(`(() => {
+    const main = document.getElementById('main').getBoundingClientRect();
+    const box = document.querySelector('#composer .composer-box')?.getBoundingClientRect();
+    return { empty: document.body.classList.contains('empty-chat'), composer: !!box,
+             transcript: getComputedStyle(document.querySelector('.transcript')).display,
+             offset: box ? Math.round((box.top + box.height / 2 - (main.top + main.height / 2)) / main.height * 100) : 999 };
+  })()`);
+  check('empty-chat-centred', empty.empty && empty.composer && empty.transcript === 'none' && Math.abs(empty.offset) < 20, empty);
+  const panel = async () => js<{ shown: boolean; visibility: string; pressed: string | null }>(`({ shown: document.body.classList.contains('show-details'),
+    visibility: getComputedStyle(document.getElementById('details')).visibility, pressed: document.getElementById('toggle-details').getAttribute('aria-pressed') })`);
+  const panelBefore = await panel();
+  await js(`document.getElementById('toggle-details').click()`);
+  const panelOpen = await panel();
+  await js(`document.getElementById('toggle-details').click()`);
+  check('controls-hidden-by-default', !panelBefore.shown && panelBefore.visibility === 'hidden' && panelBefore.pressed === 'false' &&
+    panelOpen.shown && panelOpen.visibility === 'visible' && panelOpen.pressed === 'true', { panelBefore, panelOpen });
+  // The model picker in the title bar: a menu of the models Claude Code
+  // offers, the one in use checked; model icons are images, never markup.
+  const picker = await js<{ open: boolean; heading: string; items: number; checked: number; icon: string; svgs: number }>(`(() => {
+    document.querySelector('#titlebar .model-button').click();
+    const menu = document.getElementById('menu');
+    return { open: !menu.hidden, heading: menu.querySelector('.menu-heading')?.textContent ?? '',
+             items: menu.querySelectorAll('[role="menuitemcheckbox"]').length, checked: menu.querySelectorAll('[aria-checked="true"]').length,
+             icon: (document.querySelector('#titlebar .model-button img.model-icon')?.getAttribute('src') ?? '').slice(0, 18),
+             svgs: document.querySelectorAll('svg:not(.icon)').length };
+  })()`);
+  await js(`document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }))`);
+  check('model-picker-menu', picker.open && picker.heading === 'Model' && picker.items >= 2 && picker.checked >= 1 &&
+    picker.icon === 'data:image/svg+xml' && picker.svgs === 0, picker);
+  // Copy goes through the bridge, with a size limit.
+  const tooLong = await js<boolean>(`window.licode.copyText('x'.repeat(1024 * 1024 + 1))`);
+  const copied = await js<boolean>(`window.licode.copyText('licode-e18-copy')`);
+  const clip = await clipboard.readText();
+  check('copy-to-clipboard', copied && !tooLong && clip === 'licode-e18-copy', { copied, tooLong, clip: clip.slice(0, 40) });
   const t0 = Date.now();
   await desktop.stopServer();
   const stopped = await waitFor(() => !alive(serverPid) && processesIn(project).length === 0, 8000);

@@ -51,7 +51,7 @@ add_custom_command(
     COMMAND ${NODE_EXECUTABLE} scripts/build.mjs --out ${LICODE_DESKTOP_BUILD_APP_DIR} --test-out ${LICODE_DESKTOP_E18_DIR}
     WORKING_DIRECTORY ${DESKTOP_SRC}
     DEPENDS ${npm_stamp} ${desktop_sources} ${DESKTOP_SRC}/scripts/build.mjs ${DESKTOP_SRC}/tsconfig.json
-            ${CMAKE_SOURCE_DIR}/LICENSE
+            ${CMAKE_SOURCE_DIR}/LICENSE ${DESKTOP_SRC}/third-party/lobe-icons.LICENSE
     COMMENT "licode-desktop: type check and bundle"
     VERBATIM)
 

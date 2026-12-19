@@ -8,8 +8,25 @@
 // the person's browser, through the bridge, for http and https).
 
 import { h, visibleText } from './dom';
+import { icon } from './icons';
 
 export type LinkOpener = (url: string) => void;
+// Copies a code block's text; resolves true when it reached the clipboard.
+export type Copier = (text: string) => Promise<boolean>;
+
+// A Copy button that says "Copied" for a moment after it worked.
+export function copyButton(className: string, text: () => string, copy: Copier, withLabel = true): HTMLButtonElement {
+  const label = withLabel ? h('span', null, 'Copy') : null;
+  const b = h('button', { class: className, type: 'button', title: 'Copy', 'aria-label': 'Copy' }, icon('copy'), label);
+  let timer = 0;
+  b.addEventListener('click', async () => {
+    if (!(await copy(text()))) return;
+    b.replaceChildren(icon('check'), ...(withLabel ? [h('span', null, 'Copied')] : []));
+    window.clearTimeout(timer);
+    timer = window.setTimeout(() => b.replaceChildren(icon('copy'), ...(label ? [label] : [])), 1500);
+  });
+  return b;
+}
 
 function inline(text: string, openLink: LinkOpener): Node[] {
   const out: Node[] = [];
@@ -52,7 +69,7 @@ function link(label: string, url: string, openLink: LinkOpener): Node {
   return a;
 }
 
-export function renderMarkdown(source: string, openLink: LinkOpener): DocumentFragment {
+export function renderMarkdown(source: string, openLink: LinkOpener, copy?: Copier): DocumentFragment {
   const frag = document.createDocumentFragment();
   const lines = source.replace(/\r\n?/g, '\n').split('\n');
   let i = 0;
@@ -78,9 +95,19 @@ export function renderMarkdown(source: string, openLink: LinkOpener): DocumentFr
       i++;
       while (i < lines.length && !lines[i]!.trim().startsWith(marker)) body.push(lines[i++]!);
       i++; // closing fence
-      const code = h('code', null, visibleText(body.join('\n')));
+      const text = body.join('\n');
+      const code = h('code', null, visibleText(text));
       if (fence[2]) code.dataset.lang = fence[2];
-      frag.appendChild(h('pre', { class: 'md-code' }, code));
+      const pre = h('pre', { class: 'md-code' }, code);
+      // Open WebUI's code block: the language and Copy above the code.
+      frag.appendChild(
+        h(
+          'div',
+          { class: 'code-block' },
+          h('div', { class: 'code-head' }, h('span', { class: 'code-lang' }, visibleText(fence[2] ?? '')), copy ? copyButton('code-copy', () => text, copy) : null),
+          pre,
+        ),
+      );
       continue;
     }
     const heading = /^(#{1,6})\s+(.*)$/.exec(line);
@@ -104,7 +131,7 @@ export function renderMarkdown(source: string, openLink: LinkOpener): DocumentFr
       const quoted: string[] = [];
       while (i < lines.length && /^\s*>/.test(lines[i]!)) quoted.push(lines[i++]!.replace(/^\s*>\s?/, ''));
       const bq = h('blockquote');
-      bq.appendChild(renderMarkdown(quoted.join('\n'), openLink));
+      bq.appendChild(renderMarkdown(quoted.join('\n'), openLink, copy));
       frag.appendChild(bq);
       continue;
     }

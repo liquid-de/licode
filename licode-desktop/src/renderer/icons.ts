@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // SPDX-FileCopyrightText: 2026 Licode contributors
 
-// Small line icons, drawn in the text colour (24-unit grid, 1.6 stroke).
+// Small line icons, drawn in the text colour (24-unit grid, 1.5 stroke,
+// round caps).
 
 const SVG_NS = 'http://www.w3.org/2000/svg';
 
@@ -27,6 +28,14 @@ const PATHS: Record<string, string[]> = {
   events: ['M5 7h14', 'M5 12h14', 'M5 17h9'],
   refresh: ['M18.5 9A7 7 0 1 0 19 13', 'M19 4.5V9h-4.5'],
   state: ['M12 8v4l2.5 2.5', 'M12 4.5a7.5 7.5 0 1 1 0 15 7.5 7.5 0 0 1 0-15z'],
+  compose: ['M11 4.5H6.5a2 2 0 0 0-2 2v11a2 2 0 0 0 2 2h11a2 2 0 0 0 2-2V13', 'M17.6 4.4a1.9 1.9 0 0 1 2.7 2.7L12.5 15l-3.5.9.9-3.5z'],
+  search: ['M10.5 4.5a6 6 0 1 1 0 12 6 6 0 0 1 0-12z', 'M15 15l4.5 4.5'],
+  sliders: ['M5 7h9', 'M18 7h1', 'M16 5v4', 'M5 12h3', 'M12 12h7', 'M10 10v4', 'M5 17h9', 'M18 17h1', 'M16 15v4'],
+  copy: ['M9 9h10v10H9z', 'M15 9V5H5v10h4'],
+  check: ['M5.5 12.5l4 4 9-9'],
+  user: ['M12 12a3.5 3.5 0 1 0 0-7 3.5 3.5 0 0 0 0 7z', 'M5.5 19.5c.8-3.2 3.4-5 6.5-5s5.7 1.8 6.5 5'],
+  sparkle: ['M12 3.5c.6 4.4 3.6 7.6 8 8.5-4.4.9-7.4 4.1-8 8.5-.6-4.4-3.6-7.6-8-8.5 4.4-.9 7.4-4.1 8-8.5z'],
+  'chevron-right': ['M10 8l4 4-4 4'],
 };
 
 export function icon(name: keyof typeof PATHS | string, label?: string): SVGSVGElement {
@@ -35,7 +44,7 @@ export function icon(name: keyof typeof PATHS | string, label?: string): SVGSVGE
   svg.setAttribute('class', `icon icon-${name}`);
   svg.setAttribute('fill', 'none');
   svg.setAttribute('stroke', 'currentColor');
-  svg.setAttribute('stroke-width', name === 'more' ? '2.6' : '1.6');
+  svg.setAttribute('stroke-width', name === 'more' ? '2.6' : '1.5');
   svg.setAttribute('stroke-linecap', 'round');
   svg.setAttribute('stroke-linejoin', 'round');
   if (label) {

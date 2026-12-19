@@ -10,6 +10,7 @@
     "build": "node scripts/build.mjs --out ../build/licode-desktop/app"
   },
   "devDependencies": {
+    "@lobehub/icons-static-svg": "1.107.0",
     "@types/node": "^24.0.0",
     "electron": "^44.0.0",
     "esbuild": "^0.28.0",

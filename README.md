@@ -90,16 +90,31 @@ How `licode` reads its arguments, in order:
 
 ### Desktop app
 
-`licode-desktop` (or `licode --desktop`) opens a window with three columns:
-a sidebar with the sessions grouped by project folder (chats last, each named
-after its first prompt), the conversation in a centred column with approval
-cards above the composer (Mode, Model and Effort pickers sit inside it), and a
-details panel with the session's folder, runtime, launch, state, the Session
-and Working tree diffs and usage limits. The title bar shows the session's
-title with a menu of its actions, and buttons that show or hide the sidebar
-(`Ctrl+B`) and the details panel (`Ctrl+Shift+B`; hidden by default in a
-window narrower than 1100 px).
-**Open project…** opens a folder; **New chat** starts a chat in an empty
+`licode-desktop` (or `licode --desktop`) opens a window laid out like Open
+WebUI's chat (the look only: no Open WebUI code is used), in your KDE colours
+and under your KDE title bar buttons:
+
+- **Sidebar**: New chat, Open project… and Search (`Ctrl+K`), then the
+  sessions grouped by project folder (chats last, each named after its first
+  prompt), and a Settings menu at the bottom (Settings, Usage limits,
+  Developer mode). Drag its edge to resize it (220 to 480 px); `Ctrl+B` hides
+  it.
+- **Conversation**: a centred column. Your messages are bubbles on the right;
+  each answer shows the model's icon and name, its text and tool calls (one
+  line each, opening to the input and result), and Copy with the time and
+  tokens. Code blocks show their language and a Copy button. An empty chat
+  shows a greeting with the composer in the middle.
+- **Composer**: a rounded box with the permission mode as a pill and a round
+  send button (stop while a turn runs; `Esc` interrupts). Approval cards
+  appear above it.
+- **Title bar**: the traffic lights, the sidebar button, the **model picker**
+  (model and reasoning effort), and on the right the session's actions, New
+  chat and **Controls** (`Ctrl+Shift+B`), a panel with the session's folder,
+  runtime, launch, state, the Session and Working tree diffs and usage
+  limits. It starts hidden.
+
+The welcome screen has the same composer: sending starts a private chat with
+that prompt. **Open project…** opens a folder; **New chat** starts a chat in an empty
 temporary folder that is removed when the chat closes. Folders given on the
 command line open as projects; a second `licode-desktop FOLDER` hands the
 folder to the window that is already open.
@@ -109,8 +124,8 @@ The app runs the same checks as `licode -p` and the terminal (they come from
 folder has configuration Claude Code would load, the app lists it and offers
 **Open restricted**; **Trust project** stays disabled, as in the terminal.
 Approval cards answer with the mouse or `y`, `n` and `a`. **Developer mode**
-in the sidebar adds an Events view with the redacted event stream, including
-raw runtime lines.
+(in the sidebar's Settings menu, or Settings → General) adds an Events view
+with the redacted event stream, including raw runtime lines.
 
 The window draws its own title bar the way KDE's Aurorae decoration draws
 other windows' title bars: the theme's height, background, title colours and
@@ -370,3 +385,9 @@ code `7` in this case.
 ## License
 
 GPL-3.0-or-later. See [LICENSE](LICENSE).
+
+The desktop app's model icons come from [Lobe Icons](https://github.com/lobehub/lobe-icons)
+(`@lobehub/icons-static-svg`, MIT, © LobeHub); the notice ships as
+`lobe-icons.LICENSE` next to the app
+([`licode-desktop/third-party/lobe-icons.LICENSE`](licode-desktop/third-party/lobe-icons.LICENSE)).
+The logos are their owners' trademarks and only identify the models.

@@ -62,9 +62,12 @@ await build({
   outfile: join(out, 'renderer/app.js'),
   platform: 'browser',
   format: 'iife',
+  // Model icons (src/renderer/modelicons.ts), shown through <img> only.
+  loader: { '.svg': 'dataurl' },
 });
 for (const f of ['index.html', 'style.css']) copyFileSync(join(root, 'src/renderer', f), join(out, 'renderer', f));
 copyFileSync(join(root, '..', 'LICENSE'), join(out, 'LICENSE'));
+copyFileSync(join(root, 'third-party', 'lobe-icons.LICENSE'), join(out, 'lobe-icons.LICENSE'));
 writeFileSync(
   join(out, 'package.json'),
   JSON.stringify(

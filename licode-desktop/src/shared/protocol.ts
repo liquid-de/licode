@@ -213,7 +213,11 @@ export interface LicodeBridge {
   decoration(): Promise<DecorationInfo>;
   windowState(): Promise<WindowState>;
   windowControl(action: WindowAction): Promise<boolean>;
+  // Puts text on the clipboard (at most MAX_COPY_CHARS characters).
+  copyText(text: string): Promise<boolean>;
 }
+
+export const MAX_COPY_CHARS = 1024 * 1024;
 
 // The KDE title bar the window copies (src/main/decoration.ts).
 export interface DecorationVariant {

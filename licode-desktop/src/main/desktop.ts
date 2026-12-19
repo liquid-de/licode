@@ -18,6 +18,7 @@
 import {
   app,
   BrowserWindow,
+  clipboard,
   dialog,
   ipcMain,
   IpcMainInvokeEvent,
@@ -36,6 +37,7 @@ import {
   BridgeResult,
   DecorationInfo,
   FORWARDED_NOTIFICATIONS,
+  MAX_COPY_CHARS,
   Notification,
   WINDOW_ACTIONS,
   WindowState,
@@ -275,6 +277,11 @@ export class Desktop {
     ipcMain.handle('licode:openExternal', (event, url: unknown) => {
       if (!this.senderAllowed(event) || typeof url !== 'string' || !isSafeExternalUrl(url)) return false;
       this.openExternal(url);
+      return true;
+    });
+    ipcMain.handle('licode:copyText', (event, text: unknown) => {
+      if (!this.senderAllowed(event) || typeof text !== 'string' || text.length > MAX_COPY_CHARS) return false;
+      clipboard.writeText(text);
       return true;
     });
     ipcMain.handle('licode:decoration', (event) => {

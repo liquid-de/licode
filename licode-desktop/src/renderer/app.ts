@@ -24,8 +24,9 @@ import type {
   UserConfig,
 } from '../shared/protocol';
 import { $, append, Child, clear, h, visibleText } from './dom';
-import { renderMarkdown } from './markdown';
+import { copyButton, renderMarkdown } from './markdown';
 import { icon } from './icons';
+import { modelIcon, runtimeIcon } from './modelicons';
 import { TitleBar } from './titlebar';
 
 declare global {
@@ -49,6 +50,11 @@ interface SessionUI {
   // The first prompt's first line: the session's name in the sidebar.
   title: string;
   changes: { added: number; removed: number; files: number } | null;
+  // The current turn's answer: one message holding its text and tool calls.
+  response: HTMLElement | null;
+  responseText: string[];
+  // A prompt typed before the session was ready, sent once it is.
+  pending: string | null;
 }
 
 const sessions = new Map<string, SessionUI>();
@@ -106,6 +112,36 @@ function errorText(e: RpcError): string {
   return e.data?.message ?? e.message;
 }
 
+// Through the bridge: the renderer itself may not write to the clipboard.
+async function copyText(text: string): Promise<boolean> {
+  try {
+    return await bridge.copyText(text);
+  } catch {
+    return false;
+  }
+}
+
+function greeting(): string {
+  const hour = new Date().getHours();
+  if (hour >= 5 && hour < 12) return 'Good morning';
+  if (hour >= 12 && hour < 18) return 'Good afternoon';
+  if (hour >= 18 && hour < 23) return 'Good evening';
+  return 'Hello';
+}
+
+// The offered model in use: by its value or resolved name, else by an
+// alias inside the full name ("haiku" in "claude-haiku-5-5").
+function currentModelOf(s: SessionSnapshot): SessionSnapshot['models'][number] | undefined {
+  return (
+    s.models.find((x) => x.value === s.model || x.resolved_model === s.model) ??
+    s.models.find((x) => x.value !== 'default' && x.value.length > 2 && s.model.toLowerCase().includes(x.value.toLowerCase()))
+  );
+}
+
+function modelLabel(s: SessionSnapshot): string {
+  return currentModelOf(s)?.display_name || s.model || 'Default model';
+}
+
 function isNearBottom(el: HTMLElement): boolean {
   return el.scrollHeight - el.scrollTop - el.clientHeight < 80;
 }
@@ -119,12 +155,12 @@ function showDialog<T>(
   title: string,
   build: (body: HTMLElement, close: (v: T) => void) => Child[] | void,
   fallback: T,
-  wide = false,
+  kind: boolean | 'settings' | 'search' = false,
 ): Promise<T> {
   return new Promise<T>((resolve) => {
     if (dialogEl.open) dialogEl.close();
     clear(dialogEl);
-    dialogEl.className = wide ? 'wide' : '';
+    dialogEl.className = typeof kind === 'string' ? kind : kind ? 'wide' : '';
     let value = fallback;
     let done = false;
     const close = (v: T) => {
@@ -138,7 +174,7 @@ function showDialog<T>(
       'header',
       { class: 'dialog-header' },
       h('h2', { id: titleId }, title),
-      h('button', { class: 'icon', title: 'Close', 'aria-label': 'Close', onclick: () => close(fallback) }, '✕'),
+      h('button', { class: 'tool-button', title: 'Close', 'aria-label': 'Close', onclick: () => close(fallback) }, icon('close')),
     );
     append(dialogEl, header, body);
     const extra = build(body, close);
@@ -230,7 +266,7 @@ function trustPrompt(directory: string, sources: ProjectSource[], trust: TrustIn
 
 // ------------------------------------------------------------------ sessions
 
-async function openProject(directory?: string | null): Promise<void> {
+async function openProject(directory?: string | null, prompt?: string): Promise<void> {
   if (serverDown) return;
   const dir = directory ?? (await bridge.chooseDirectory());
   if (!dir) return;
@@ -250,15 +286,15 @@ async function openProject(directory?: string | null): Promise<void> {
     if (!decision) return;
     params.trust = decision;
   }
-  await startSession(params);
+  await startSession(params, prompt);
 }
 
-async function newChat(): Promise<void> {
+async function newChat(prompt?: string): Promise<void> {
   if (serverDown) return;
-  await startSession({ scratch: true });
+  await startSession({ scratch: true }, prompt);
 }
 
-async function startSession(params: Record<string, unknown>): Promise<void> {
+async function startSession(params: Record<string, unknown>, prompt?: string): Promise<void> {
   setBusyCursor(true);
   const r = await call<{ session: SessionSnapshot }>('session/start', params);
   setBusyCursor(false);
@@ -266,7 +302,7 @@ async function startSession(params: Record<string, unknown>): Promise<void> {
     if (r.error.data?.kind === 'trust_required' && r.error.data.sources && r.error.data.trust) {
       // The folder changed since it was inspected: ask again.
       const decision = await trustPrompt(String(params.directory), r.error.data.sources, r.error.data.trust);
-      if (decision) await startSession({ ...params, trust: decision });
+      if (decision) await startSession({ ...params, trust: decision }, prompt);
       return;
     }
     await showLaunchError(r.error);
@@ -285,12 +321,38 @@ async function startSession(params: Record<string, unknown>): Promise<void> {
       usage: null,
       title: '',
       changes: null,
+      response: null,
+      responseText: [],
+      pending: null,
     });
     const ui = sessions.get(snap.session_id)!;
     for (const note of snap.capture_notes) notice(ui, 'info', `Diff baseline: ${note}`);
     void refreshChanges(ui);
   }
+  const ui = sessions.get(snap.session_id)!;
+  if (prompt?.trim()) {
+    ui.pending = prompt;
+    ui.draft = prompt;
+  }
   selectSession(snap.session_id);
+  sendPending(ui);
+}
+
+// Sends the prompt typed on the welcome screen once Claude Code is ready.
+function sendPending(ui: SessionUI): void {
+  if (!ui.pending || ui.snap.state !== 'idle') return;
+  const text = ui.pending;
+  ui.pending = null;
+  ui.draft = '';
+  const input = ui.snap.session_id === current ? document.querySelector<HTMLTextAreaElement>('#composer-input') : null;
+  if (input) input.value = '';
+  void call('turn/start', { session_id: ui.snap.session_id, text }).then((r) => {
+    if (!r.ok) {
+      ui.draft = text;
+      if (input) input.value = text;
+      notice(ui, 'error', errorText(r.error));
+    }
+  });
 }
 
 function setBusyCursor(on: boolean): void {
@@ -419,38 +481,128 @@ function renderMain(): void {
   const ui = current ? sessions.get(current) : undefined;
   // Names the window in the task manager.
   document.title = ui ? `${visibleText(sessionTitle(ui))} — Licode` : 'Licode';
-  renderCaption(ui);
+  renderTitlebar(ui);
   welcome.hidden = !!ui;
   view.hidden = !ui;
   document.body.classList.toggle('no-session', !ui);
   clear(view);
   renderDetails(ui);
-  if (!ui) return;
-  view.append(ui.transcript, h('div', { id: 'approval-area' }), h('div', { id: 'composer' }));
+  if (!ui) {
+    document.body.classList.remove('empty-chat');
+    renderWelcome();
+    return;
+  }
+  const s = ui.snap;
+  const hero = h(
+    'div',
+    { class: 'empty-hero' },
+    h('div', { class: 'hero' }, h('span', { class: 'hero-avatar' }, modelIcon(`${s.model} ${modelLabel(s)}`)), h('h1', null, greeting())),
+    h(
+      'p',
+      { class: 'lead' },
+      visibleText(s.scratch ? 'A private chat in an empty folder' : folderName(s.project.launch_dir)),
+      ` · Claude Code ${s.runtime.version} · restricted launch`,
+    ),
+  );
+  view.append(hero, ui.transcript, h('div', { id: 'approval-area' }), h('div', { id: 'composer', class: 'composer' }));
   renderApproval(ui);
   renderComposer(ui);
+  updateEmpty(ui);
   ui.transcript.scrollTop = ui.transcript.scrollHeight;
 }
 
-// The title bar's caption: the session's title and a menu of its actions.
-function renderCaption(ui: SessionUI | undefined): void {
-  const caption = $('#titlebar .caption');
+// An empty chat shows a greeting with the composer in the middle, as Open
+// WebUI does, until the first message.
+function updateEmpty(ui: SessionUI): void {
+  if (ui.snap.session_id !== current) return;
+  const empty = !ui.approvals.length && !ui.transcript.querySelector('.msg, .tool, .notice.warn, .notice.error');
+  document.body.classList.toggle('empty-chat', empty);
+}
+
+// The title bar: the model picker where the conversation starts, and the
+// session's actions on the right.
+function renderTitlebar(ui: SessionUI | undefined): void {
+  const title = $('#titlebar .titlebar-title');
   const menuBox = $('#titlebar .caption-menu');
-  caption.textContent = ui ? visibleText(sessionTitle(ui)) : 'Licode';
-  caption.title = ui ? (ui.snap.scratch ? 'Private chat folder' : ui.snap.project.launch_dir) : '';
+  clear(title);
   clear(menuBox);
-  if (!ui) return;
+  if (!ui) {
+    title.appendChild(h('button', { class: 'model-button', disabled: true, title: 'Open a project or start a chat to choose a model' }, runtimeIcon('claude-code'), h('span', { class: 'model-name' }, 'Claude Code')));
+    return;
+  }
+  const s = ui.snap;
+  const between = s.state === 'idle';
+  const picker = h(
+    'button',
+    {
+      class: 'model-button',
+      'aria-haspopup': 'menu',
+      title: between ? 'Model and reasoning effort' : 'Model and reasoning effort: change between turns',
+    },
+    modelIcon(`${s.model} ${modelLabel(s)}`),
+    h('span', { class: 'model-name' }, visibleText(modelLabel(s))),
+    s.effort ? h('span', { class: 'muted' }, ` · ${s.effort}`) : null,
+    icon('chevron'),
+  );
+  picker.addEventListener('click', () => showMenu(picker, modelMenu(ui)));
+  title.appendChild(picker);
   const button = h('button', { class: 'tool-button', title: 'Session actions', 'aria-label': 'Session actions', 'aria-haspopup': 'menu' }, icon('more'));
-  button.addEventListener('click', () => showMenu(button, sessionActions(ui)));
+  button.addEventListener('click', () => showMenu(button, sessionActions(ui), 'end'));
   menuBox.appendChild(button);
+}
+
+function modelMenu(ui: SessionUI): MenuItem[] {
+  const s = ui.snap;
+  const id = s.session_id;
+  const between = s.state === 'idle';
+  const items: MenuItem[] = [{ heading: true, label: 'Model' }];
+  const currentModel = currentModelOf(s);
+  if (s.models_reported && s.models.length) {
+    for (const m of s.models) {
+      items.push({
+        label: m.display_name || m.value,
+        image: modelIcon(`${m.value} ${m.display_name}`),
+        detail: m.description,
+        checked: m === currentModel,
+        disabled: !between,
+        run: async () => {
+          const r = await call('session/setModel', { session_id: id, model: m.value });
+          if (!r.ok) notice(ui, 'error', `Model: ${errorText(r.error)}`);
+        },
+      });
+    }
+  } else {
+    items.push({ label: s.model || 'Default model', checked: true, disabled: true, detail: 'Claude Code did not report which models it offers, so the model cannot change in this session.' });
+  }
+  items.push({ separator: true, label: '' }, { heading: true, label: 'Reasoning effort' });
+  const efforts = ['', ...s.supported_efforts];
+  for (const e of efforts) {
+    items.push({
+      label: e ? e[0]!.toUpperCase() + e.slice(1) : 'Default',
+      checked: (s.effort ?? '') === e,
+      disabled: !between || s.supported_efforts.length === 0,
+      run: async () => {
+        const r = await call('session/setEffort', { session_id: id, effort: e === '' ? null : e });
+        if (!r.ok) notice(ui, 'error', `Reasoning effort: ${errorText(r.error)}`);
+      },
+    });
+  }
+  return items;
 }
 
 interface MenuItem {
   label: string;
   icon?: string;
+  // An image instead of a line icon (a model's).
+  image?: Element;
+  detail?: string;
   disabled?: boolean;
   danger?: boolean;
-  run: () => void;
+  // A check item; true when it is on.
+  checked?: boolean;
+  heading?: boolean;
+  separator?: boolean;
+  run?: () => void;
 }
 
 function sessionActions(ui: SessionUI): MenuItem[] {
@@ -461,6 +613,7 @@ function sessionActions(ui: SessionUI): MenuItem[] {
   ];
   if (developerMode) items.push({ label: 'Events…', icon: 'events', run: () => openDebug(ui) });
   items.push(
+    { separator: true, label: '' },
     { label: 'New conversation', icon: 'refresh', disabled: s.state === 'busy' || s.state === 'interrupting', run: () => void clearConversation(ui) },
     { label: 'Close session', icon: 'close', danger: true, run: () => void closeSession(s.session_id) },
   );
@@ -477,21 +630,48 @@ function hideMenu(): void {
   menuCleanup = null;
 }
 
-function showMenu(anchor: HTMLElement, items: MenuItem[]): void {
+// A menu under (or above) its button; `align` 'end' lines up right edges.
+function showMenu(anchor: HTMLElement, items: MenuItem[], align: 'start' | 'end' = 'start'): void {
   hideMenu();
+  const hasChecks = items.some((i) => i.checked !== undefined);
   for (const item of items) {
-    const b = h('button', { role: 'menuitem', class: item.danger ? 'menu-item danger-text' : 'menu-item', disabled: item.disabled }, item.icon ? icon(item.icon) : null, item.label);
+    if (item.separator) {
+      menuEl.appendChild(h('div', { class: 'menu-separator', role: 'separator' }));
+      continue;
+    }
+    if (item.heading) {
+      menuEl.appendChild(h('div', { class: 'menu-heading', role: 'presentation' }, item.label));
+      continue;
+    }
+    const check = item.checked === undefined ? (hasChecks ? h('span', { class: 'icon' }) : null) : item.checked ? icon('check') : h('span', { class: 'icon' });
+    if (check instanceof Element) check.classList.add('menu-check');
+    const b = h(
+      'button',
+      {
+        role: item.checked === undefined ? 'menuitem' : 'menuitemcheckbox',
+        'aria-checked': item.checked === undefined ? undefined : String(item.checked),
+        class: item.danger ? 'menu-item danger-text' : 'menu-item',
+        disabled: item.disabled || !item.run,
+        title: item.detail,
+      },
+      item.image ?? (item.icon ? icon(item.icon) : null),
+      h('span', { class: 'menu-label' }, visibleText(item.label), item.detail && !item.run ? h('span', { class: 'menu-detail' }, visibleText(item.detail)) : null),
+      check,
+    );
     b.addEventListener('click', () => {
       hideMenu();
-      item.run();
+      item.run?.();
     });
     menuEl.appendChild(b);
   }
-  const r = anchor.getBoundingClientRect();
-  menuEl.style.left = `${Math.min(r.left, window.innerWidth - 230)}px`;
-  menuEl.style.top = `${r.bottom + 4}px`;
   menuEl.hidden = false;
-  (menuEl.querySelector('button:not(:disabled)') as HTMLElement | null)?.focus();
+  const r = anchor.getBoundingClientRect();
+  const m = menuEl.getBoundingClientRect();
+  const left = align === 'end' ? r.right - m.width : r.left;
+  menuEl.style.left = `${Math.max(6, Math.min(left, window.innerWidth - m.width - 6))}px`;
+  const below = r.bottom + 4;
+  menuEl.style.top = `${below + m.height > window.innerHeight - 6 ? Math.max(6, r.top - m.height - 4) : below}px`;
+  (menuEl.querySelector<HTMLElement>('button[aria-checked="true"]:not(:disabled)') ?? menuEl.querySelector<HTMLElement>('button:not(:disabled)'))?.focus();
   const onDown = (e: MouseEvent) => {
     if (!menuEl.contains(e.target as Node)) hideMenu();
   };
@@ -517,89 +697,49 @@ function showMenu(anchor: HTMLElement, items: MenuItem[]): void {
   };
 }
 
-function select(label: string, options: { value: string; label: string; disabled?: boolean; title?: string }[], value: string,
-                disabled: boolean, onChange: (v: string) => void, title = ''): HTMLElement {
-  const sel = h('select', { disabled, title: title || label, 'aria-label': label, class: 'pill-select' });
-  for (const o of options) {
-    const opt = h('option', { value: o.value, disabled: o.disabled, title: o.title }, o.label);
-    sel.appendChild(opt);
-  }
-  sel.value = value;
-  sel.addEventListener('change', () => onChange(sel.value));
-  return sel;
-}
-
-// Mode, model and effort: in the composer, as Claude Code applies them
-// between turns.
+// The permission mode: a pill in the composer, as Claude Code applies it
+// between turns. The model and effort are in the title bar.
 function renderControls(ui: SessionUI): void {
+  if (ui.snap.session_id !== current) return;
+  renderTitlebar(ui);
   const box = document.getElementById('session-controls');
-  if (!box || ui.snap.session_id !== current) return;
+  if (!box) return;
   clear(box);
   const s = ui.snap;
-  const between = s.state === 'idle';
-  const ended = s.state === 'ended';
-  const id = s.session_id;
-
-  box.append(
-    select(
-      'Permission mode',
-      s.modes.map((m) => ({
-        value: m.mode,
-        label: m.available ? m.title : `${m.title} (unavailable)`,
-        disabled: !m.available,
-        title: m.reason,
+  const changeable = s.state === 'idle' || s.state === 'ended';
+  const currentMode = s.modes.find((m) => m.mode === s.mode);
+  const pill = h(
+    'button',
+    {
+      class: 'pill',
+      'aria-haspopup': 'menu',
+      'aria-label': `Permission mode: ${currentMode?.title ?? s.mode}`,
+      title: changeable ? 'Permission mode: changes apply between turns' : 'Permission mode: change between turns',
+    },
+    icon('shield'),
+    h('span', null, visibleText(currentMode?.title ?? s.mode)),
+    icon('chevron'),
+  );
+  pill.addEventListener('click', () =>
+    showMenu(pill, [
+      { heading: true, label: 'Permission mode' },
+      ...s.modes.map((m) => ({
+        label: m.title,
+        detail: m.available ? undefined : m.reason,
+        checked: m.mode === s.mode,
+        disabled: !changeable || !m.available,
+        run: async () => {
+          const r = await call('session/setMode', { session_id: s.session_id, mode: m.mode });
+          if (!r.ok) notice(ui, 'error', `Permission mode: ${errorText(r.error)}`);
+          else if (r.result.applies === 'next_conversation') notice(ui, 'info', `Permission mode for the next conversation: ${m.mode}`);
+        },
       })),
-      s.mode,
-      !(between || ended),
-      async (v) => {
-        const r = await call('session/setMode', { session_id: id, mode: v });
-        if (!r.ok) {
-          notice(ui, 'error', `Permission mode: ${errorText(r.error)}`);
-          renderControls(ui);
-        } else if (r.result.applies === 'next_conversation') {
-          notice(ui, 'info', `Permission mode for the next conversation: ${v}`);
-        }
-      },
-      between || ended ? 'Permission mode: changes apply between turns' : 'Permission mode: change between turns',
-    ),
+    ]),
   );
-
-  const models = s.models_reported && s.models.length
-    ? s.models.map((m) => ({ value: m.value, label: m.display_name || m.value, title: m.description }))
-    : [];
-  const currentModel = s.models.find((m) => m.value === s.model || m.resolved_model === s.model);
-  if (!currentModel) models.unshift({ value: s.model, label: s.model || 'Default', title: '' });
-  box.append(h('span', { class: 'spacer' }));
-  box.append(
-    select(
-      'Model',
-      models,
-      currentModel ? currentModel.value : s.model,
-      !between || !s.models_reported || s.models.length === 0,
-      async (v) => {
-        const r = await call('session/setModel', { session_id: id, model: v });
-        if (!r.ok) {
-          notice(ui, 'error', `Model: ${errorText(r.error)}`);
-          renderControls(ui);
-        }
-      },
-      s.models_reported ? 'Model' : 'Claude Code did not report which models it offers, so the model cannot change in this session.',
-    ),
-  );
-
-  const efforts = [{ value: '', label: 'Default effort' }, ...s.supported_efforts.map((e) => ({ value: e, label: e[0]!.toUpperCase() + e.slice(1) }))];
-  box.append(
-    select('Reasoning effort', efforts, s.effort ?? '', !between || s.supported_efforts.length === 0, async (v) => {
-      const r = await call('session/setEffort', { session_id: id, effort: v === '' ? null : v });
-      if (!r.ok) {
-        notice(ui, 'error', `Reasoning effort: ${errorText(r.error)}`);
-        renderControls(ui);
-      }
-    }),
-  );
+  box.append(pill);
 }
 
-// ------------------------------------------------------------------ details panel
+// ------------------------------------------------------------------ controls panel
 
 function detailRow(iconName: string, main: Child, extra?: Child, action?: Child): HTMLElement {
   return h('div', { class: 'detail-row' }, icon(iconName), h('div', { class: 'detail-text' }, h('div', { class: 'detail-main' }, main), extra ? h('div', { class: 'detail-extra' }, extra) : null), action ?? null);
@@ -611,31 +751,42 @@ function renderDetails(ui: SessionUI | undefined): void {
   if (!ui) return;
   const s = ui.snap;
   const restricted = s.sources.length ? `${plural(s.sources.length, 'project item')} kept inactive` : 'No project configuration to load';
+  const group = (...rows: Child[]) => h('div', { class: 'controls-group' }, ...rows);
   append(
     box,
-    h('h2', { class: 'details-heading' }, 'Session'),
-    detailRow('folder', visibleText(s.scratch ? 'Private chat folder' : folderName(s.project.launch_dir)), visibleText(s.scratch ? 'Removed when the chat closes' : s.project.launch_dir)),
-    detailRow('runtime', `Claude Code ${s.runtime.version}`, `${s.model || 'default model'}${s.effort ? ` · ${s.effort} effort` : ''}`),
-    detailRow('shield', 'Restricted launch', restricted),
-    detailRow('state', h('span', null, h('span', { class: `dot inline state-${ui.approvals.length ? 'waiting' : s.state}` }), stateLabel(s, ui)), plural(s.turn_count, 'turn')),
-    h('h2', { class: 'details-heading' }, 'Changes'),
-    detailRow(
-      'diff',
-      ui.changes
-        ? ui.changes.files === 0
-          ? 'No changes yet'
-          : h('span', null, h('span', { class: 'plus' }, `+${ui.changes.added}`), ' ', h('span', { class: 'minus' }, `−${ui.changes.removed}`), ' ', h('span', { class: 'muted' }, `in ${plural(ui.changes.files, 'file')}`))
-        : 'Session diff',
-      'Since this session started',
-      h('button', { class: 'small', onclick: () => void openDiff(ui, 'session') }, 'View'),
+    h(
+      'div',
+      { class: 'details-top' },
+      h('h2', null, 'Controls'),
+      h('button', { class: 'tool-button', title: 'Close (Ctrl+Shift+B)', 'aria-label': 'Close controls', onclick: () => togglePanel('details') }, icon('close')),
     ),
-    s.working_tree_available
-      ? detailRow('folder', 'Working tree', 'All current Git changes', h('button', { class: 'small', onclick: () => void openDiff(ui, 'working_tree') }, 'View'))
-      : null,
-    h('h2', { class: 'details-heading' }, 'Account'),
-    detailRow('gauge', 'Usage limits', 'From Claude Code', h('button', { class: 'small', disabled: s.state === 'ended', onclick: () => void openUsage(ui) }, 'View')),
-    developerMode ? h('h2', { class: 'details-heading' }, 'Developer') : null,
-    developerMode ? detailRow('events', 'Runtime events', `${ui.events.length} in memory`, h('button', { class: 'small', onclick: () => openDebug(ui) }, 'View')) : null,
+    h('h3', { class: 'details-heading' }, 'Session'),
+    group(
+      detailRow('folder', visibleText(s.scratch ? 'Private chat folder' : folderName(s.project.launch_dir)), visibleText(s.scratch ? 'Removed when the chat closes' : s.project.launch_dir)),
+      detailRow('runtime', `Claude Code ${s.runtime.version}`, `${modelLabel(s)}${s.effort ? ` · ${s.effort} effort` : ''}`),
+      detailRow('shield', 'Restricted launch', restricted),
+      detailRow('state', h('span', null, h('span', { class: `dot inline state-${ui.approvals.length ? 'waiting' : s.state}` }), stateLabel(s, ui)), plural(s.turn_count, 'turn')),
+    ),
+    h('h3', { class: 'details-heading' }, 'Changes'),
+    group(
+      detailRow(
+        'diff',
+        ui.changes
+          ? ui.changes.files === 0
+            ? 'No changes yet'
+            : h('span', null, h('span', { class: 'plus' }, `+${ui.changes.added}`), ' ', h('span', { class: 'minus' }, `−${ui.changes.removed}`), ' ', h('span', { class: 'muted' }, `in ${plural(ui.changes.files, 'file')}`))
+          : 'Session diff',
+        'Since this session started',
+        h('button', { class: 'small', onclick: () => void openDiff(ui, 'session') }, 'View'),
+      ),
+      s.working_tree_available
+        ? detailRow('folder', 'Working tree', 'All current Git changes', h('button', { class: 'small', onclick: () => void openDiff(ui, 'working_tree') }, 'View'))
+        : null,
+    ),
+    h('h3', { class: 'details-heading' }, 'Account'),
+    group(detailRow('gauge', 'Usage limits', 'From Claude Code', h('button', { class: 'small', disabled: s.state === 'ended', onclick: () => void openUsage(ui) }, 'View'))),
+    developerMode ? h('h3', { class: 'details-heading' }, 'Developer') : null,
+    developerMode ? group(detailRow('events', 'Runtime events', `${ui.events.length} in memory`, h('button', { class: 'small', onclick: () => openDebug(ui) }, 'View'))) : null,
     h(
       'div',
       { class: 'details-actions' },
@@ -658,6 +809,24 @@ async function clearConversation(ui: SessionUI): Promise<void> {
   if (!r.ok) notice(ui, 'error', errorText(r.error));
 }
 
+// The rounded composer box: a growing text field over a row with the
+// controls on the left and the send or stop button on the right.
+function composerBox(input: HTMLTextAreaElement, controls: HTMLElement, button: HTMLElement): HTMLElement {
+  input.rows = 1;
+  // Grows with its text, up to a third of the window.
+  const fit = () => {
+    input.style.height = 'auto';
+    input.style.height = `${Math.min(input.scrollHeight, window.innerHeight / 3)}px`;
+  };
+  input.addEventListener('input', fit);
+  requestAnimationFrame(fit);
+  return h('div', { class: 'composer-box' }, input, h('div', { class: 'composer-tools' }, controls, button));
+}
+
+function sendButton(disabled: boolean, send: () => void): HTMLElement {
+  return h('button', { class: 'round-button send', title: 'Send (Enter; Shift+Enter for a new line)', 'aria-label': 'Send', disabled, onclick: () => void send() }, icon('send'));
+}
+
 function renderComposer(ui: SessionUI): void {
   const box = document.getElementById('composer');
   if (!box || ui.snap.session_id !== current) return;
@@ -672,15 +841,8 @@ function renderComposer(ui: SessionUI): void {
     'aria-label': 'Message to Claude Code',
     disabled: s.state === 'ended',
   }) as HTMLTextAreaElement;
-  input.rows = 1;
-  input.placeholder = s.state === 'ended' ? 'Claude Code has stopped. Start a new conversation to continue.' : 'Ask Claude Code…';
+  input.placeholder = s.state === 'ended' ? 'Claude Code has stopped. Start a new conversation to continue.' : 'How can I help you today?';
   input.value = draft;
-  // Grows with its text, up to a third of the window.
-  const fit = () => {
-    input.style.height = 'auto';
-    input.style.height = `${Math.min(input.scrollHeight, window.innerHeight / 3)}px`;
-  };
-  input.addEventListener('input', fit);
   const send = async () => {
     const text = input.value;
     if (!text.trim() || ui.snap.state !== 'idle') return;
@@ -688,7 +850,7 @@ function renderComposer(ui: SessionUI): void {
     if (r.ok) {
       input.value = '';
       ui.draft = '';
-      fit();
+      input.dispatchEvent(new Event('input'));
     } else {
       notice(ui, 'error', errorText(r.error));
     }
@@ -708,19 +870,14 @@ function renderComposer(ui: SessionUI): void {
   });
   const button = busy
     ? h('button', { class: 'round-button stop', title: 'Interrupt the turn (Esc)', 'aria-label': 'Interrupt', disabled: s.state === 'interrupting', onclick: () => void interrupt() }, icon('stop'))
-    : h('button', { class: 'round-button send', title: 'Send (Enter; Shift+Enter for a new line)', 'aria-label': 'Send', disabled: s.state !== 'idle', onclick: () => void send() }, icon('send'));
+    : sendButton(s.state !== 'idle', () => void send());
   box.append(
-    h(
-      'div',
-      { class: 'composer-box' },
-      input,
-      h('div', { class: 'composer-tools' }, h('div', { id: 'session-controls', class: 'session-controls' }), button),
-    ),
+    composerBox(input, h('div', { id: 'session-controls', class: 'session-controls' }), button),
     h(
       'div',
       { class: 'composer-status', 'aria-live': 'polite' },
       h('span', { class: `dot inline state-${ui.approvals.length ? 'waiting' : s.state}` }),
-      stateLabel(s, ui),
+      ui.pending ? 'Starting Claude Code…' : stateLabel(s, ui),
       h('span', { class: 'sep' }, '·'),
       visibleText(s.scratch ? 'Private chat' : folderName(s.project.launch_dir)),
       h('span', { class: 'sep' }, '·'),
@@ -729,8 +886,42 @@ function renderComposer(ui: SessionUI): void {
     ),
   );
   renderControls(ui);
-  requestAnimationFrame(fit);
-  if (hadFocus || (s.state === 'idle' && !ui.approvals.length && !dialogEl.open)) input.focus();
+  if (hadFocus || (s.state !== 'ended' && !ui.approvals.length && !dialogEl.open)) input.focus();
+}
+
+// Where a chat started from the welcome screen runs: a private folder, or
+// a project picked with Open project….
+function renderWelcome(): void {
+  $('#welcome-title').textContent = greeting();
+  const box = $('#welcome-composer');
+  const existing = document.getElementById('welcome-input') as HTMLTextAreaElement | null;
+  const draft = existing?.value ?? '';
+  clear(box);
+  const input = h('textarea', { id: 'welcome-input', 'aria-label': 'Message to Claude Code', disabled: serverDown }) as HTMLTextAreaElement;
+  input.placeholder = 'How can I help you today?';
+  input.value = draft;
+  const send = () => {
+    const text = input.value;
+    if (!text.trim() || serverDown) return;
+    input.value = '';
+    void newChat(text);
+  };
+  input.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
+      e.preventDefault();
+      send();
+    }
+  });
+  const place = h('div', { class: 'session-controls' }, h('span', { class: 'pill', title: 'Sending starts a chat in a private, empty folder' }, icon('chat'), h('span', null, 'Private chat')));
+  box.append(composerBox(input, place, sendButton(serverDown, send)));
+  if (!dialogEl.open) input.focus();
+}
+
+function welcomeDraft(): string {
+  const input = document.getElementById('welcome-input') as HTMLTextAreaElement | null;
+  const text = input?.value ?? '';
+  if (input) input.value = '';
+  return text;
 }
 
 // ------------------------------------------------------------------ transcript
@@ -745,6 +936,7 @@ function notice(ui: SessionUI, level: 'info' | 'warn' | 'error', text: string, .
   stickToBottom(ui, () => {
     ui.transcript.appendChild(h('div', { class: `notice ${level}`, role: level === 'error' ? 'alert' : undefined }, visibleText(text), ...extra));
   });
+  updateEmpty(ui);
 }
 
 function toolSummary(ui: SessionUI, tool: string, input: Record<string, unknown>): string {
@@ -768,6 +960,26 @@ function finishStream(ui: SessionUI): void {
   ui.stream = null;
 }
 
+// The current turn's answer, created at its first text or tool call: the
+// model's avatar and name, then everything it did, then Copy and the time.
+function responseBody(ui: SessionUI): HTMLElement {
+  if (!ui.response || !ui.response.isConnected) {
+    ui.transcript.querySelectorAll('.msg.latest').forEach((el) => el.classList.remove('latest'));
+    const texts: string[] = [];
+    ui.responseText = texts;
+    ui.response = h(
+      'div',
+      { class: 'msg assistant latest' },
+      h('div', { class: 'msg-head' }, h('span', { class: 'msg-avatar' }, modelIcon(`${ui.snap.model} ${modelLabel(ui.snap)}`)), h('span', { class: 'msg-model' }, visibleText(modelLabel(ui.snap)))),
+      h('div', { class: 'response-body' }),
+      h('div', { class: 'msg-actions' }, copyButton('tool-button', () => texts.join('\n\n'), copyText, false), h('span', { class: 'msg-meta' })),
+    );
+    ui.transcript.appendChild(ui.response);
+    updateEmpty(ui);
+  }
+  return ui.response.querySelector('.response-body') as HTMLElement;
+}
+
 function onEvent(ui: SessionUI, e: SessionEvent): void {
   ui.events.push(e);
   if (ui.events.length > MAX_DEBUG_EVENTS) ui.events.splice(0, ui.events.length - MAX_DEBUG_EVENTS);
@@ -777,39 +989,49 @@ function onEvent(ui: SessionUI, e: SessionEvent): void {
     case 'session_started':
       notice(ui, 'info', `Claude Code ${String(e.runtime_version ?? '')} started · model ${String(e.model ?? '')}`);
       break;
-    case 'turn_started':
+    case 'turn_started': {
       finishStream(ui);
+      ui.response = null;
       if (!ui.title) {
         const first = String(e.text ?? '').trim().split('\n')[0] ?? '';
         ui.title = first.length > 80 ? `${first.slice(0, 79)}…` : first;
         renderSidebar();
-        if (ui.snap.session_id === current) renderMain();
+        if (ui.snap.session_id === current) document.title = `${visibleText(sessionTitle(ui))} — Licode`;
       }
-      stickToBottom(ui, () => t.appendChild(h('div', { class: 'msg user' }, h('div', { class: 'msg-body' }, visibleText(String(e.text ?? ''))))));
+      const text = String(e.text ?? '');
+      stickToBottom(ui, () =>
+        t.appendChild(
+          h(
+            'div',
+            { class: 'msg user' },
+            h('div', { class: 'msg-body' }, visibleText(text)),
+            h('div', { class: 'msg-actions' }, copyButton('tool-button', () => text, copyText, false)),
+          ),
+        ),
+      );
       t.scrollTop = t.scrollHeight;
       break;
+    }
     case 'text_delta': {
       stickToBottom(ui, () => {
         if (!ui.stream) {
-          const el = h('div', { class: 'msg assistant streaming' }, h('div', { class: 'msg-body plain' }));
-          t.appendChild(el);
+          const el = h('div', { class: 'msg-body plain streaming' });
+          responseBody(ui).appendChild(el);
           ui.stream = { el, text: '' };
         }
         ui.stream.text += String(e.text ?? '');
-        (ui.stream.el.firstChild as HTMLElement).textContent = visibleText(ui.stream.text);
+        ui.stream.el.textContent = visibleText(ui.stream.text);
       });
       break;
     }
     case 'text': {
       stickToBottom(ui, () => {
+        const text = String(e.text ?? '');
         const body = h('div', { class: 'msg-body' });
-        body.appendChild(renderMarkdown(String(e.text ?? ''), openLink));
-        if (e.streamed && ui.stream) {
-          ui.stream.el.classList.remove('streaming');
-          ui.stream.el.replaceChildren(body);
-        } else {
-          t.appendChild(h('div', { class: 'msg assistant' }, body));
-        }
+        body.appendChild(renderMarkdown(text, openLink, copyText));
+        if (e.streamed && ui.stream) ui.stream.el.replaceWith(body);
+        else responseBody(ui).appendChild(body);
+        ui.responseText.push(text);
         ui.stream = null;
       });
       break;
@@ -818,28 +1040,46 @@ function onEvent(ui: SessionUI, e: SessionEvent): void {
       finishStream(ui);
       const tool = String(e.tool ?? '');
       const input = (e.input ?? {}) as Record<string, unknown>;
+      // Open WebUI's tool line: a quiet summary that opens to its details.
       const card = h(
         'div',
         { class: 'tool' },
-        h('div', { class: 'tool-head' }, h('span', { class: 'tool-name' }, visibleText(tool)), h('span', { class: 'tool-summary' }, visibleText(toolSummary(ui, tool, input)))),
-        h('details', { class: 'tool-input' }, h('summary', null, 'Input'), jsonBlock(input)),
+        h(
+          'details',
+          null,
+          h(
+            'summary',
+            null,
+            icon('chevron-right'),
+            h('span', { class: 'tool-name' }, visibleText(tool)),
+            h('span', { class: 'tool-summary' }, visibleText(toolSummary(ui, tool, input))),
+            h('span', { class: 'tool-state' }),
+          ),
+          h('div', { class: 'tool-panel' }, h('div', { class: 'tool-label' }, 'Input'), jsonBlock(input)),
+        ),
       );
       ui.tools.set(String(e.tool_use_id ?? ''), card);
-      stickToBottom(ui, () => t.appendChild(card));
+      stickToBottom(ui, () => responseBody(ui).appendChild(card));
       break;
     }
     case 'tool_result': {
       const card = ui.tools.get(String(e.tool_use_id ?? ''));
       const content = String(e.content ?? '');
       const lines = content.split('\n');
-      const result = h(
-        'details',
-        { class: `tool-result${e.is_error ? ' error' : ''}` },
-        h('summary', null, e.is_error ? 'Error' : 'Result', h('span', { class: 'muted' }, ` · ${plural(lines.length, 'line')}${e.truncated ? ' · truncated' : ''}`)),
-        h('pre', null, visibleText(content)),
-      );
-      if (lines.length <= 6 || e.is_error) result.open = true;
-      stickToBottom(ui, () => (card ?? t).appendChild(result));
+      const label = `${e.is_error ? 'Error' : 'Result'} · ${plural(lines.length, 'line')}${e.truncated ? ' · truncated' : ''}`;
+      const result = [h('div', { class: 'tool-label' }, label), h('pre', { class: e.is_error ? 'tool-error' : '' }, visibleText(content))];
+      stickToBottom(ui, () => {
+        if (!card) {
+          responseBody(ui).appendChild(h('div', { class: `tool${e.is_error ? ' error' : ''}` }, ...result));
+          return;
+        }
+        card.querySelector('.tool-panel')!.append(...result);
+        card.querySelector('.tool-state')!.textContent = e.is_error ? '· error' : `· ${plural(lines.length, 'line')}`;
+        if (e.is_error) {
+          card.classList.add('error');
+          (card.querySelector('details') as HTMLDetailsElement).open = true;
+        }
+      });
       break;
     }
     case 'approval_allowed': {
@@ -873,7 +1113,14 @@ function onEvent(ui: SessionUI, e: SessionEvent): void {
       const tokens = (e.tokens ?? {}) as Record<string, number>;
       const parts = [`${formatTokens(tokens.input_tokens ?? 0)} in`, `${formatTokens(tokens.output_tokens ?? 0)} out`];
       if (typeof e.cost_usd === 'number') parts.push(`$${e.cost_usd.toFixed(4)} (estimated by Claude Code)`);
-      stickToBottom(ui, () => t.appendChild(h('div', { class: 'turn-meta' }, parts.join(' · '))));
+      stickToBottom(ui, () => {
+        // The model Claude Code reported for the turn, now known.
+        const name = ui.response?.querySelector('.msg-model');
+        if (name) name.textContent = visibleText(modelLabel(ui.snap));
+        const meta = ui.response?.querySelector('.msg-meta');
+        if (meta) meta.textContent = [new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }), ...parts].join(' · ');
+        else t.appendChild(h('div', { class: 'turn-meta' }, parts.join(' · ')));
+      });
       break;
     }
     case 'error':
@@ -885,6 +1132,7 @@ function onEvent(ui: SessionUI, e: SessionEvent): void {
     default:
       break; // turn_completed is reported by turn/finished; raw only in the Events view
   }
+  updateEmpty(ui);
 }
 
 // ------------------------------------------------------------------ approvals
@@ -923,6 +1171,7 @@ function renderApproval(ui: SessionUI): void {
   const area = document.getElementById('approval-area');
   if (!area || ui.snap.session_id !== current) return;
   clear(area);
+  updateEmpty(ui);
   const a = ui.approvals[0];
   if (!a) return;
   const answer = async (o: ApprovalOption) => {
@@ -948,7 +1197,7 @@ function renderApproval(ui: SessionUI): void {
   const card = h(
     'section',
     { class: 'approval', role: 'alertdialog', 'aria-label': `Claude Code asks to use ${a.tool}`, tabindex: -1 },
-    h('div', { class: 'approval-title' }, 'Claude Code asks to use ', h('strong', null, visibleText(a.tool)), a.description ? h('span', { class: 'muted' }, visibleText(` · ${a.description}`)) : null),
+    h('div', { class: 'approval-title' }, icon('shield'), h('span', null, 'Claude Code asks to use ', h('strong', null, visibleText(a.tool))), a.description ? h('span', { class: 'muted' }, visibleText(a.description)) : null),
     h(
       'div',
       { class: 'approval-body' },
@@ -1214,28 +1463,90 @@ async function openSettings(): Promise<void> {
         });
         appearance.appendChild(b);
       }
+      // Developer mode, like Appearance, applies at once.
+      const dev = h('input', { type: 'checkbox', class: 'switch', id: 'developer-mode', 'aria-label': 'Developer mode' }) as HTMLInputElement;
+      dev.checked = developerMode;
+      dev.addEventListener('change', async () => {
+        dev.checked = await setDeveloperMode(dev.checked);
+      });
+      const sections: [string, string, string, Child[]][] = [
+        [
+          'general',
+          'General',
+          'gear',
+          [
+            h('h3', null, 'Appearance'),
+            appearance,
+            h('p', { class: 'muted small' }, 'System follows the desktop’s light or dark colours. Colours, fonts and the title bar come from your KDE colour scheme and window decoration.'),
+            h('h3', null, 'Developer'),
+            h(
+              'label',
+              { class: 'setting-row', for: 'developer-mode' },
+              h('span', null, 'Developer mode', h('span', { class: 'setting-detail' }, 'Show sanitized runtime events, including unknown ones, in memory')),
+              dev,
+            ),
+          ],
+        ],
+        [
+          'claude',
+          'Claude Code',
+          'runtime',
+          [
+            h('h3', null, 'Executable'),
+            h('label', { for: 'claude-path' }, 'Path (optional)'),
+            h('div', { class: 'row' }, path, h('button', { onclick: () => void check() }, 'Check')),
+            status,
+          ],
+        ],
+        [
+          'permissions',
+          'Permissions',
+          'shield',
+          [
+            h('h3', null, 'Permission modes'),
+            h('label', { class: 'toggle' }, bypass, ' Allow Bypass permissions'),
+            h('p', { class: 'muted small' }, 'Bypass permissions also needs a runtime that supports it; Claude Code 2.1.346 has not been verified with it.'),
+          ],
+        ],
+        [
+          'diffs',
+          'Diffs',
+          'diff',
+          [
+            h('h3', null, 'Limits'),
+            h('div', { class: 'row' }, h('label', { for: 'diff-file' }, 'Largest file compared (MiB)'), maxFile),
+            h('div', { class: 'row' }, h('label', { for: 'diff-total' }, 'Snapshot memory budget (MiB)'), maxTotal),
+          ],
+        ],
+      ];
+      const tabs = h('div', { class: 'settings-tabs', role: 'tablist', 'aria-orientation': 'vertical' });
+      const panes = h('div', { class: 'settings-pane-box' });
+      const show = (id: string) => {
+        tabs.querySelectorAll<HTMLElement>('[role="tab"]').forEach((t) => t.setAttribute('aria-selected', String(t.dataset.tab === id)));
+        panes.querySelectorAll<HTMLElement>('[role="tabpanel"]').forEach((p) => (p.hidden = p.dataset.tab !== id));
+      };
+      for (const [id, label, iconName, content] of sections) {
+        tabs.appendChild(h('button', { class: 'settings-tab', role: 'tab', 'data-tab': id, onclick: () => show(id) }, icon(iconName), label));
+        panes.appendChild(h('div', { class: 'settings-pane', role: 'tabpanel', 'data-tab': id, 'aria-label': label }, ...content));
+      }
+      show('general');
+      panes.classList.add('settings-pane');
       return [
-        h('h3', null, 'Appearance'),
-        appearance,
-        h('p', { class: 'muted small' }, 'System follows the desktop’s light or dark colours. Colours, fonts and the title bar come from your KDE colour scheme and window decoration.'),
-        h('h3', null, 'Claude Code'),
-        h('label', { for: 'claude-path' }, 'Executable path (optional)'),
-        h('div', { class: 'row' }, path, h('button', { onclick: () => void check() }, 'Check')),
-        status,
-        h('h3', null, 'Permissions'),
-        h('label', { class: 'toggle' }, bypass, ' Allow Bypass permissions'),
-        h('p', { class: 'muted small' }, 'Bypass permissions also needs a runtime that supports it; Claude Code 2.1.346 has not been verified with it.'),
-        h('h3', null, 'Diffs'),
-        h('div', { class: 'row' }, h('label', { for: 'diff-file' }, 'Largest file compared (MiB)'), maxFile),
-        h('div', { class: 'row' }, h('label', { for: 'diff-total' }, 'Snapshot memory budget (MiB)'), maxTotal),
+        h('div', { class: 'settings-layout' }, tabs, panes),
         c.problems.length ? h('div', { class: 'notice error' }, ...c.problems.map((p) => h('div', null, visibleText(`${p.file}: ${p.message}`)))) : null,
         c.warnings.length ? h('div', { class: 'notice warn' }, ...c.warnings.map((w) => h('div', null, visibleText(w)))) : null,
-        h('p', { class: 'muted small' }, visibleText(`Stored privately in ${c.directory}`)),
         message,
-        buttonRow(h('button', { onclick: () => close(undefined) }, 'Cancel'), h('button', { class: 'primary', onclick: () => void save() }, 'Save')),
+        h(
+          'div',
+          { class: 'button-row' },
+          h('span', { class: 'muted small settings-where' }, visibleText(`Stored privately in ${c.directory}`)),
+          h('button', { onclick: () => close(undefined) }, 'Cancel'),
+          h('button', { class: 'primary', onclick: () => void save() }, 'Save'),
+        ),
       ];
     },
     undefined,
+    'settings',
   );
 }
 
@@ -1307,6 +1618,7 @@ function onNotification(n: Notification): void {
     case 'session/updated':
       ui.snap = p.session as SessionSnapshot;
       ui.approvals = ui.snap.open_approvals.slice();
+      sendPending(ui);
       renderSidebar();
       if (ui.snap.session_id === current) {
         renderApproval(ui);
@@ -1334,12 +1646,14 @@ function onNotification(n: Notification): void {
       break;
     case 'turn/finished':
       finishStream(ui);
+      ui.response?.classList.add('done');
       void refreshChanges(ui);
       if (p.status === 'interrupted') notice(ui, 'warn', 'Interrupted.');
       else if (p.status !== 'success') notice(ui, 'error', p.error_message || 'The turn ended with an error.');
       break;
     case 'session/ended': {
       ui.approvals = [];
+      ui.response?.classList.add('done');
       const tail: string[] = Array.isArray(p.stderr_tail) ? p.stderr_tail : [];
       const restart = h('button', { class: 'small', onclick: () => void clearConversation(ui) }, 'Start a new conversation');
       notice(
@@ -1358,6 +1672,8 @@ function onNotification(n: Notification): void {
       clear(ui.transcript);
       ui.tools.clear();
       ui.stream = null;
+      ui.response = null;
+      ui.responseText = [];
       ui.approvals = [];
       ui.events = [];
       notice(ui, 'info', 'New conversation. The Session diff still compares with the start of this session.');
@@ -1395,53 +1711,158 @@ async function openPending(): Promise<void> {
 
 const titleBar = new TitleBar($('#titlebar'), bridge);
 
-// The side panels: shown or hidden for this run of the app. Until toggled,
-// the details panel follows the window's width (style.css).
+// The side panels, for this run of the app: the sidebar starts shown and
+// the Controls panel hidden, as in Open WebUI.
 function panelShown(which: 'sidebar' | 'details'): boolean {
-  if (document.body.classList.contains(`hide-${which}`)) return false;
-  if (document.body.classList.contains(`show-${which}`)) return true;
-  return which === 'sidebar' || !narrow.matches;
+  return which === 'sidebar' ? !document.body.classList.contains('hide-sidebar') : document.body.classList.contains('show-details');
 }
 
 function togglePanel(which: 'sidebar' | 'details'): void {
-  const show = !panelShown(which);
-  document.body.classList.toggle(`hide-${which}`, !show);
-  document.body.classList.toggle(`show-${which}`, show);
+  if (which === 'sidebar') document.body.classList.toggle('hide-sidebar');
+  else document.body.classList.toggle('show-details');
   updatePanelButtons();
 }
 
-const narrow = window.matchMedia('(max-width: 1099px)');
-
 function updatePanelButtons(): void {
   for (const which of ['sidebar', 'details'] as const) $(`#toggle-${which}`).setAttribute('aria-pressed', String(panelShown(which)));
+}
+
+async function setDeveloperMode(enabled: boolean): Promise<boolean> {
+  const r = await call('developer/setEnabled', { enabled });
+  if (r.ok) developerMode = enabled;
+  const ui = current ? sessions.get(current) : undefined;
+  if (ui) renderDetails(ui);
+  return developerMode;
+}
+
+// Search: the open sessions, by title and folder.
+function openSearch(): void {
+  void showDialog<string | null>(
+    'Search',
+    (_body, close) => {
+      const field = h('input', { type: 'search', class: 'search-field', 'aria-label': 'Search sessions' }) as HTMLInputElement;
+      field.placeholder = 'Search sessions';
+      const results = h('div', { class: 'search-results', role: 'listbox' });
+      let matches: string[] = [];
+      const fill = () => {
+        clear(results);
+        const q = field.value.trim().toLowerCase();
+        matches = [];
+        for (const [id, ui] of sessions) {
+          const where = ui.snap.scratch ? 'Private chat' : ui.snap.project.launch_dir;
+          if (q && !`${sessionTitle(ui)} ${where}`.toLowerCase().includes(q)) continue;
+          matches.push(id);
+          results.appendChild(
+            h(
+              'button',
+              { class: `search-result${matches.length === 1 ? ' current' : ''}`, role: 'option', onclick: () => close(id) },
+              h('span', null, visibleText(sessionTitle(ui))),
+              h('span', { class: 'muted' }, visibleText(where)),
+            ),
+          );
+        }
+        if (!matches.length) results.appendChild(h('p', { class: 'muted small' }, sessions.size ? 'No session matches.' : 'No sessions yet.'));
+      };
+      field.addEventListener('input', fill);
+      field.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter' && matches[0]) {
+          e.preventDefault();
+          close(matches[0]);
+        }
+      });
+      fill();
+      queueMicrotask(() => field.focus());
+      return [field, results];
+    },
+    null,
+    'search',
+  ).then((id) => {
+    if (id && sessions.has(id)) selectSession(id);
+  });
+}
+
+function userMenu(anchor: HTMLElement): void {
+  const ui = current ? sessions.get(current) : undefined;
+  showMenu(anchor, [
+    { label: 'Settings…', icon: 'gear', run: () => void openSettings() },
+    { label: 'Usage limits…', icon: 'gauge', disabled: !ui || ui.snap.state === 'ended', run: () => ui && void openUsage(ui) },
+    { separator: true, label: '' },
+    { label: 'Developer mode', checked: developerMode, run: () => void setDeveloperMode(!developerMode) },
+  ]);
+}
+
+// The sidebar's width: dragged from its edge, kept between runs.
+const SIDEBAR_MIN = 220;
+const SIDEBAR_MAX = 480;
+
+function setSidebarWidth(px: number): void {
+  const w = Math.round(Math.max(SIDEBAR_MIN, Math.min(SIDEBAR_MAX, px)));
+  document.documentElement.style.setProperty('--sidebar-width', `${w}px`);
+  try {
+    localStorage.setItem('licode.sidebarWidth', String(w));
+  } catch {
+    // Storage may be unavailable; the width still applies for this run.
+  }
+}
+
+function initSidebarResize(): void {
+  try {
+    const saved = Number(localStorage.getItem('licode.sidebarWidth'));
+    if (saved) setSidebarWidth(saved);
+  } catch {
+    // Keep the default width.
+  }
+  const handle = $('#sidebar-resizer');
+  handle.addEventListener('pointerdown', (e) => {
+    if (e.button !== 0) return;
+    e.preventDefault();
+    handle.setPointerCapture(e.pointerId);
+    document.body.classList.add('resizing');
+    const left = $('#sidebar').getBoundingClientRect().left;
+    const move = (ev: PointerEvent) => setSidebarWidth(ev.clientX - left);
+    const up = () => {
+      document.body.classList.remove('resizing');
+      handle.removeEventListener('pointermove', move);
+      handle.removeEventListener('pointerup', up);
+      handle.removeEventListener('pointercancel', up);
+    };
+    handle.addEventListener('pointermove', move);
+    handle.addEventListener('pointerup', up);
+    handle.addEventListener('pointercancel', up);
+  });
+  handle.addEventListener('keydown', (e) => {
+    const now = $('#sidebar').getBoundingClientRect().width;
+    if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
+      e.preventDefault();
+      setSidebarWidth(now + (e.key === 'ArrowLeft' ? -16 : 16));
+    }
+  });
 }
 
 function init(): void {
   bridge.onNotification(onNotification);
   void titleBar.start();
   $('#toggle-sidebar').append(icon('sidebar'));
-  $('#toggle-details').append(icon('panel'));
+  $('#toggle-details').append(icon('sliders'));
+  $('#titlebar-new-chat').append(icon('compose'));
   $('#toggle-sidebar').addEventListener('click', () => togglePanel('sidebar'));
   $('#toggle-details').addEventListener('click', () => togglePanel('details'));
-  $('#new-chat').append(icon('chat'), h('span', null, 'New chat'));
+  $('#titlebar-new-chat').addEventListener('click', () => void newChat());
+  $('#new-chat').append(icon('compose'), h('span', null, 'New chat'));
   $('#open-project').append(icon('folder'), h('span', null, 'Open project…'));
-  $('#open-settings').append(icon('gear'), h('span', null, 'Settings'));
-  narrow.addEventListener('change', updatePanelButtons);
+  $('#search-sessions').append(icon('search'), h('span', null, 'Search'));
+  $('#user-menu').append(h('span', { class: 'avatar' }, icon('user')), h('span', null, 'Settings'));
+  $('#welcome-avatar').append(runtimeIcon('claude-code'));
+  $('#welcome-place').append(icon('folder'), h('span', null, 'Open project…'));
+  $('#welcome-settings').append(icon('gear'), h('span', null, 'Settings…'));
   updatePanelButtons();
+  initSidebarResize();
   $('#open-project').addEventListener('click', () => void openProject());
-  $('#welcome-open').addEventListener('click', () => void openProject());
+  $('#welcome-place').addEventListener('click', () => void openProject(undefined, welcomeDraft()));
   $('#new-chat').addEventListener('click', () => void newChat());
-  $('#welcome-chat').addEventListener('click', () => void newChat());
-  $('#open-settings').addEventListener('click', () => void openSettings());
+  $('#search-sessions').addEventListener('click', () => openSearch());
+  $('#user-menu').addEventListener('click', (e) => userMenu(e.currentTarget as HTMLElement));
   $('#welcome-settings').addEventListener('click', () => void openSettings());
-  const dev = $('#developer-mode') as HTMLInputElement;
-  dev.addEventListener('change', async () => {
-    const r = await call('developer/setEnabled', { enabled: dev.checked });
-    if (r.ok) developerMode = dev.checked;
-    else dev.checked = developerMode;
-    const ui = current ? sessions.get(current) : undefined;
-    if (ui) renderDetails(ui);
-  });
   document.addEventListener('keydown', (e) => {
     if (e.ctrlKey && !e.altKey && e.key.toLowerCase() === 'b') {
       e.preventDefault();
@@ -1455,6 +1876,9 @@ function init(): void {
     } else if (e.key === 'n') {
       e.preventDefault();
       void newChat();
+    } else if (e.key === 'k') {
+      e.preventDefault();
+      openSearch();
     }
   });
   renderSidebar();
