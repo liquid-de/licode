@@ -10,6 +10,10 @@
 //    browser (a stub here), permissions denied;
 //  - the preload bridge: a fixed list of calls, unknown methods and
 //    parameters refused, project folders only when chosen;
+//  - the session panel: Environment with the branch, Instructions with
+//    their status and Add, Memory edit and delete behind a confirmation,
+//    Connectors shown inactive and view-only, Outputs with Show more, and
+//    saves that show a diff first;
 //  - the app-server and its runtime stop with the app.
 //
 // Run by tests/run-e18.sh with E18_APP_DIR (the built app), E18_PROJECT
@@ -331,6 +335,115 @@ async function main(): Promise<void> {
   await js(`document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' }))`);
   check('model-picker-menu', picker.open && picker.heading === 'Model' && picker.items >= 2 && picker.checked >= 1 &&
     picker.icon === 'data:image/svg+xml' && picker.svgs === 0, picker);
+
+  // --- the session panel
+  const home = process.env.E18_HOME ?? '';
+  const memoryDir = process.env.E18_MEMORY ?? '';
+  const q = (code: string) => js<any>(code);
+  await js(`document.getElementById('toggle-details').click()`);
+  const sectionsOk = await waitFor(async () => q(`(() => {
+    const t = (s) => document.querySelector('#details [data-section="' + s + '"]')?.textContent ?? '';
+    return t('environment').includes('main') && t('instructions').includes('commits.md') && t('memory').includes('tabs');
+  })()`), 10000);
+  const panelText = await q(`(() => {
+    const t = (s) => document.querySelector('#details [data-section="' + s + '"]')?.textContent ?? '';
+    return { sections: [...document.querySelectorAll('#details [data-section]')].map((e) => e.dataset.section),
+             environment: t('environment'), instructions: t('instructions'), memory: t('memory'),
+             title: document.querySelector('#details h2')?.textContent,
+             add: !!document.querySelector('#details [data-section="instructions"] .heading-action') };
+  })()`);
+  check('panel-sections', sectionsOk && panelText.title === 'Session' &&
+    panelText.sections.join() === 'environment,instructions,memory,connectors,outputs' &&
+    panelText.environment.includes('Claude Code') && panelText.environment.includes('Restricted launch'), panelText);
+  check('panel-instruction-status', panelText.instructions.includes('~/.claude/rules/commits.md') && panelText.instructions.includes('Unverified') && panelText.add, panelText.instructions);
+
+  // Branch: a checkout elsewhere shows up without a reload.
+  fs.writeFileSync(path.join(project, '.git', 'HEAD.new'), 'ref: refs/heads/topic/e18\n');
+  fs.renameSync(path.join(project, '.git', 'HEAD.new'), path.join(project, '.git', 'HEAD'));
+  const branchFollows = await waitFor(async () => q(`document.querySelector('#details [data-section="environment"]').textContent.includes('topic/e18')`), 8000);
+  check('panel-branch-follows', branchFollows, await q(`document.querySelector('#details [data-section="environment"]').textContent`));
+
+  // Screenshots of the panel in both modes, when asked for.
+  const shots = process.env.E18_SCREENSHOTS ?? '';
+  if (shots) win.setContentSize(1180, 1400);
+  const screenshot = async (name: string) => {
+    if (!shots) return;
+    await sleep(300);
+    const img = await wc.capturePage();
+    fs.mkdirSync(shots, { recursive: true });
+    fs.writeFileSync(path.join(shots, name), img.toPNG());
+  };
+
+  // Add: a new ~/.claude/CLAUDE.md, saved only after the diff was shown.
+  const userFile = path.join(home, '.claude', 'CLAUDE.md');
+  await js(`document.querySelector('#details [data-section="instructions"] .heading-action').click()`);
+  await waitFor(async () => q(`document.getElementById('dialog').open && !!document.querySelector('#dialog .ctx-editor')`), 5000);
+  await js(`(() => { const t = document.querySelector('#dialog .ctx-editor'); t.value = 'Answer briefly.\\n'; t.dispatchEvent(new Event('input')); })()`);
+  await js(`[...document.querySelectorAll('#dialog .ctx-footer button')].find((b) => b.textContent.startsWith('Review')).click()`);
+  const reviewed = await waitFor(async () => q(`!!document.querySelector('#dialog .diff-file .add')`), 5000);
+  const notYet = !fs.existsSync(userFile);
+  await screenshot('session-panel-review-light.png');
+  await js(`document.querySelector('#dialog .ctx-save').click()`);
+  const created = await waitFor(() => fs.existsSync(userFile) && fs.readFileSync(userFile, 'utf8') === 'Answer briefly.\n', 5000);
+  const addGone = await waitFor(async () => q(`!document.querySelector('#details [data-section="instructions"] .heading-action') && !document.getElementById('dialog').open`), 5000);
+  check('panel-add-user-instructions', reviewed && notYet && created && addGone, { reviewed, notYet, created, addGone, mode: created ? (fs.statSync(userFile).mode & 0o777).toString(8) : '' });
+
+  // Memory: delete only after a confirmation.
+  const oldNote = path.join(memoryDir, 'old.md');
+  await js(`[...document.querySelectorAll('#details [data-section="memory"] .detail-button')].find((b) => b.textContent.includes('old-note')).click()`);
+  await waitFor(async () => q(`!!document.querySelector('#dialog .ctx-delete')`), 5000);
+  const editorText = await q(`document.querySelector('#dialog .ctx-editor').value`);
+  await js(`document.querySelector('#dialog .ctx-delete').click()`);
+  const askedFirst = fs.existsSync(oldNote) && (await q(`!!document.querySelector('#dialog .ctx-confirm-delete')`));
+  await js(`document.querySelector('#dialog .ctx-confirm-delete').click()`);
+  const deleted = await waitFor(() => !fs.existsSync(oldNote), 5000);
+  const listGone = await waitFor(async () => q(`!document.querySelector('#details [data-section="memory"]').textContent.includes('old-note')`), 5000);
+  check('panel-memory-delete-confirmed', editorText.includes('Old.') && askedFirst && deleted && listGone && fs.existsSync(path.join(memoryDir, 'tabs.md')), { editorText, askedFirst, deleted, listGone });
+
+  // Connectors: shown inactive with the reason, nothing to switch on.
+  await js(`document.querySelector('#details [data-section="connectors"] .detail-button').click()`);
+  const connectors = await q(`(() => { const s = document.querySelector('#details [data-section="connectors"]');
+    return { text: s.textContent, buttons: s.querySelectorAll('button').length, inputs: s.querySelectorAll('input').length }; })()`);
+  check('panel-connectors-view-only', connectors.text.includes('tracker') && connectors.text.includes('Inactive') &&
+    connectors.text.includes('strict-mcp-config') && connectors.buttons === 1 && connectors.inputs === 0 &&
+    !connectors.text.includes('e18secret') && !connectors.text.includes('example.invalid'), connectors);
+
+  // Outputs: files this session changed, five at first, each opening its diff.
+  for (let i = 1; i <= 7; i++) fs.writeFileSync(path.join(project, `out-${i}.txt`), `line ${i}\n`);
+  await js(`document.getElementById('toggle-details').click(); document.getElementById('toggle-details').click()`);
+  await waitFor(async () => q(`document.querySelectorAll('#details [data-section="outputs"] .detail-button[title^="Open the diff"]').length === 5`), 8000);
+  const before5 = await q(`[document.querySelectorAll('#details [data-section="outputs"] .detail-button[title^="Open the diff"]').length, document.querySelector('#details .show-more')?.textContent ?? '']`);
+  await screenshot('session-panel-light.png');
+  await js(`document.querySelector('#details .show-more').click()`);
+  const after = await q(`document.querySelectorAll('#details [data-section="outputs"] .detail-button[title^="Open the diff"]').length`);
+  await js(`document.querySelector('#details [data-section="outputs"] .detail-button[title="Open the diff of out-3.txt"]').click()`);
+  const diffOpen = await waitFor(async () => q(`document.querySelector('#dialog details.diff-file[data-path="out-3.txt"]')?.open === true`), 5000);
+  await js(`document.getElementById('dialog').close()`);
+  check('panel-outputs-show-more', before5[0] === 5 && before5[1] === 'Show more (2)' && after === 7 && diffOpen, { before5, after, diffOpen });
+
+  if (shots) {
+    await req('config/write', { appearance: 'dark' });
+    await sleep(500);
+    await screenshot('session-panel-dark.png');
+    await js(`[...document.querySelectorAll('#details [data-section="memory"] .detail-button')].find((b) => b.textContent.includes('tabs')).click()`);
+    await waitFor(async () => q(`!!document.querySelector('#dialog .ctx-editor')`), 5000);
+    await screenshot('session-panel-editor-dark.png');
+    await js(`document.getElementById('dialog').close()`);
+    await req('config/write', { appearance: 'system' });
+  }
+
+  // The bridge: files by id only, a save needs the hash it was read with.
+  const sid = (await req('session/list', {})).result.sessions[0].session_id;
+  const panelRefused = await Promise.all([
+    req('context/write', { session_id: sid, id: 'memory/tabs.md', content: 'x' }),
+    req('context/write', { session_id: sid, id: 'memory/tabs.md', content: 'x', base_sha256: '', path: '/etc/passwd' }),
+    req('context/read', { session_id: sid, path: path.join(home, '.claude.json') }),
+    req('context/delete', { session_id: sid, id: 'memory/tabs.md', base_sha256: 'x'.repeat(65) }),
+  ]);
+  const unlisted = await req('context/read', { session_id: sid, id: 'user/.credentials.json' });
+  check('panel-bridge-validated', panelRefused.every((r) => !r.ok && r.error?.code === -32602) && !unlisted.ok && unlisted.error?.code === -32003,
+    [...panelRefused, unlisted].map((r) => r.error?.message));
+
   // Copy goes through the bridge, with a size limit.
   const tooLong = await js<boolean>(`window.licode.copyText('x'.repeat(1024 * 1024 + 1))`);
   const copied = await js<boolean>(`window.licode.copyText('licode-e18-copy')`);

@@ -10,6 +10,10 @@ import type {
   Approval,
   ApprovalOption,
   BridgeResult,
+  ContextFile,
+  ContextFileContent,
+  ContextPreview,
+  ContextStatus,
   DiffFile,
   DiffView,
   LicodeBridge,
@@ -17,6 +21,7 @@ import type {
   ProjectSource,
   RpcError,
   RuntimeCheck,
+  SessionContextInfo,
   SessionEvent,
   SessionSnapshot,
   TrustInfo,
@@ -50,6 +55,13 @@ interface SessionUI {
   // The first prompt's first line: the session's name in the sidebar.
   title: string;
   changes: { added: number; removed: number; files: number } | null;
+  // The session panel: what context/get last said, the Session diff's
+  // files (Outputs) and which parts are expanded.
+  context: SessionContextInfo | null;
+  contextError: string;
+  outputs: DiffFile[] | null;
+  showAllOutputs: boolean;
+  connectorsOpen: boolean;
   // The current turn's answer: one message holding its text and tool calls.
   response: HTMLElement | null;
   responseText: string[];
@@ -155,7 +167,7 @@ function showDialog<T>(
   title: string,
   build: (body: HTMLElement, close: (v: T) => void) => Child[] | void,
   fallback: T,
-  kind: boolean | 'settings' | 'search' = false,
+  kind: boolean | 'settings' | 'search' | 'editor' = false,
 ): Promise<T> {
   return new Promise<T>((resolve) => {
     if (dialogEl.open) dialogEl.close();
@@ -321,6 +333,11 @@ async function startSession(params: Record<string, unknown>, prompt?: string): P
       usage: null,
       title: '',
       changes: null,
+      context: null,
+      contextError: '',
+      outputs: null,
+      showAllOutputs: false,
+      connectorsOpen: false,
       response: null,
       responseText: [],
       pending: null,
@@ -328,6 +345,7 @@ async function startSession(params: Record<string, unknown>, prompt?: string): P
     const ui = sessions.get(snap.session_id)!;
     for (const note of snap.capture_notes) notice(ui, 'info', `Diff baseline: ${note}`);
     void refreshChanges(ui);
+    void refreshContext(ui);
   }
   const ui = sessions.get(snap.session_id)!;
   if (prompt?.trim()) {
@@ -739,50 +757,187 @@ function renderControls(ui: SessionUI): void {
   box.append(pill);
 }
 
-// ------------------------------------------------------------------ controls panel
+// ------------------------------------------------------------------ session panel
+
+// The right-hand panel: what this session works with (Environment,
+// Instructions, Memory, Connectors, Outputs) and its controls. Everything
+// comes from licode app-server; file text is shown as text only.
+
+const OUTPUTS_SHOWN = 5;
 
 function detailRow(iconName: string, main: Child, extra?: Child, action?: Child): HTMLElement {
   return h('div', { class: 'detail-row' }, icon(iconName), h('div', { class: 'detail-text' }, h('div', { class: 'detail-main' }, main), extra ? h('div', { class: 'detail-extra' }, extra) : null), action ?? null);
 }
 
+// A row that opens something: the whole row is the button.
+function detailButton(iconName: string, main: Child, extra: Child, onclick: () => void, trailing?: Child, title?: string): HTMLElement {
+  return h(
+    'button',
+    { class: 'detail-row detail-button', title, onclick: () => onclick() },
+    icon(iconName),
+    h('span', { class: 'detail-text' }, h('span', { class: 'detail-main' }, main), extra ? h('span', { class: 'detail-extra' }, extra) : null),
+    trailing ?? null,
+  );
+}
+
+const STATUS_LABELS: Record<ContextStatus, string> = {
+  active: 'Active',
+  inactive: 'Inactive',
+  unverified: 'Unverified',
+  missing: 'Not created',
+};
+
+function statusBadge(status: ContextStatus | string): HTMLElement {
+  const known = status in STATUS_LABELS ? (status as ContextStatus) : 'inactive';
+  return h('span', { class: `ctx-badge ctx-${known}` }, STATUS_LABELS[known]);
+}
+
+function scopeLabel(f: ContextFile): string {
+  const where = f.scope === 'user' ? 'You' : 'Project';
+  const what = f.kind === 'rules' ? 'rule' : f.kind === 'memory' ? 'memory' : 'instructions';
+  return `${where} · ${what}${f.runtime === 'codex' ? ' · Codex' : ''}`;
+}
+
+function sectionHeading(title: string, action?: Child): HTMLElement {
+  return h('div', { class: 'details-heading-row' }, h('h3', { class: 'details-heading' }, title), action ?? null);
+}
+
+async function refreshContext(ui: SessionUI): Promise<void> {
+  const r = await call<SessionContextInfo>('context/get', { session_id: ui.snap.session_id });
+  if (!sessions.has(ui.snap.session_id)) return;
+  ui.context = r.ok ? r.result : ui.context;
+  ui.contextError = r.ok ? '' : errorText(r.error);
+  if (ui.snap.session_id === current) renderDetails(ui);
+}
+
 function renderDetails(ui: SessionUI | undefined): void {
   const box = $('#details');
+  const scroll = box.scrollTop;
   clear(box);
   if (!ui) return;
   const s = ui.snap;
-  const restricted = s.sources.length ? `${plural(s.sources.length, 'project item')} kept inactive` : 'No project configuration to load';
+  const ctx = ui.context;
   const group = (...rows: Child[]) => h('div', { class: 'controls-group' }, ...rows);
+  const restricted = s.sources.length ? `${plural(s.sources.length, 'project item')} kept inactive` : 'No project configuration to load';
+
+  // ---- Environment
+  const env = ctx?.environment;
+  const git = env?.git;
+  const branch = !ctx
+    ? null
+    : git
+      ? detailRow('branch', visibleText(git.state === 'branch' ? git.branch : git.state === 'detached' ? `Detached at ${git.detached_at}` : 'Branch unknown'), visibleText(`Git · ${git.root_display}`))
+      : detailRow('branch', h('span', { class: 'muted' }, 'No branch'), s.scratch ? 'A private chat folder' : 'Not a Git folder');
+  const environment = group(
+    detailRow('runtime', `${env?.runtime.title ?? 'Claude Code'} ${s.runtime.version}`, `${modelLabel(s)}${s.effort ? ` · ${s.effort} effort` : ''}`),
+    env?.profile ? detailRow('layers', visibleText(env.profile), 'Environment profile') : null,
+    detailRow(
+      'folder',
+      visibleText(s.scratch ? 'Private chat folder' : folderName(s.project.launch_dir)),
+      visibleText(s.scratch ? 'Removed when the chat closes' : (env?.folder_display ?? s.project.launch_dir)),
+    ),
+    branch,
+    detailRow('shield', 'Restricted launch', restricted),
+    detailRow('state', h('span', null, h('span', { class: `dot inline state-${ui.approvals.length ? 'waiting' : s.state}` }), stateLabel(s, ui)), plural(s.turn_count, 'turn')),
+  );
+
+  // ---- Instructions
+  const userFile = ctx?.instructions.find((f) => f.id === 'user/CLAUDE.md');
+  const addButton =
+    ctx?.can_add_user_instructions && userFile && !userFile.exists
+      ? h('button', { class: 'small heading-action', title: 'Create ~/.claude/CLAUDE.md: instructions Claude Code reads in every project', onclick: () => void openContextFile(ui, userFile) }, icon('plus'), 'Add')
+      : null;
+  const instructionFiles = ctx?.instructions.filter((f) => f.exists) ?? [];
+  const instructions = group(
+    ...(ctx
+      ? instructionFiles.length
+        ? instructionFiles.map((f) => detailButton('note', visibleText(f.display), scopeLabel(f), () => void openContextFile(ui, f), statusBadge(f.status), f.reason))
+        : [detailRow('note', h('span', { class: 'muted' }, 'No instruction files'), 'Add gives Claude Code instructions for every project')]
+      : [detailRow('note', h('span', { class: 'muted' }, ui.contextError ? visibleText(ui.contextError) : 'Looking…'))]),
+  );
+
+  // ---- Memory
+  const mem = ctx?.memory;
+  const memory = group(
+    ...(mem?.entries.length
+      ? mem.entries.map((f) => detailButton('memory', visibleText(f.title || f.display), visibleText(f.description || (f.display === 'MEMORY.md' ? 'The index Claude Code reads first' : 'Memory entry')), () => void openContextFile(ui, f), null, f.reason))
+      : [detailRow('memory', h('span', { class: 'muted' }, 'No memory for this folder'), mem ? visibleText(mem.folder_display) : null)]),
+  );
+
+  // ---- Connectors: viewing only
+  const servers = ctx?.connectors.servers ?? [];
+  const activeCount = servers.filter((k) => k.status === 'active').length;
+  const connectorsToggle = detailButton(
+    'plug',
+    'Connectors',
+    servers.length ? `${plural(servers.length, 'MCP server')} configured · ${activeCount ? `${activeCount} active` : 'none active here'}` : 'No MCP servers configured',
+    () => {
+      ui.connectorsOpen = !ui.connectorsOpen;
+      renderDetails(ui);
+    },
+    icon(ui.connectorsOpen ? 'chevron' : 'chevron-right'),
+  );
+  connectorsToggle.setAttribute('aria-expanded', String(ui.connectorsOpen));
+  const connectors = group(
+    connectorsToggle,
+    ...(ui.connectorsOpen
+      ? [
+          ...servers.map((k) =>
+            h(
+              'div',
+              { class: 'detail-row sub', title: k.reason },
+              h('div', { class: 'detail-text' }, h('div', { class: 'detail-main' }, visibleText(k.name)), h('div', { class: 'detail-extra' }, visibleText(`${k.scope === 'local' ? 'You, this folder' : k.scope === 'user' ? 'You' : 'Project'} · ${k.transport} · ${k.source}`))),
+              statusBadge(k.status),
+            ),
+          ),
+          h('p', { class: 'detail-note' }, servers.length ? visibleText(servers[0]!.reason) : 'Licode starts Claude Code with --strict-mcp-config.'),
+          ...(ctx?.connectors.notes ?? []).map((n) => h('p', { class: 'detail-note' }, visibleText(n))),
+        ]
+      : []),
+  );
+
+  // ---- Outputs: the Session diff's files
+  const outputs = ui.outputs ?? [];
+  const shown = ui.showAllOutputs ? outputs : outputs.slice(0, OUTPUTS_SHOWN);
+  const outputRows = shown.map((f) => {
+    const slash = f.path.lastIndexOf('/');
+    const counts = f.complete ? h('span', { class: 'output-counts' }, h('span', { class: 'plus' }, `+${f.added}`), ' ', h('span', { class: 'minus' }, `−${f.removed}`)) : h('span', { class: 'output-counts muted' }, f.binary ? 'binary' : '');
+    return detailButton('output', visibleText(slash >= 0 ? f.path.slice(slash + 1) : f.path), visibleText(`${f.status}${slash >= 0 ? ` · ${f.path.slice(0, slash)}` : ''}`), () => void openDiff(ui, 'session', f.path), counts, `Open the diff of ${f.path}`);
+  });
+  const more =
+    outputs.length > OUTPUTS_SHOWN
+      ? h(
+          'button',
+          {
+            class: 'show-more',
+            onclick: () => {
+              ui.showAllOutputs = !ui.showAllOutputs;
+              renderDetails(ui);
+            },
+          },
+          ui.showAllOutputs ? 'Show less' : `Show more (${outputs.length - OUTPUTS_SHOWN})`,
+        )
+      : null;
+  const totals = ui.changes && ui.changes.files ? h('span', { class: 'heading-counts' }, h('span', { class: 'plus' }, `+${ui.changes.added}`), ' ', h('span', { class: 'minus' }, `−${ui.changes.removed}`)) : null;
+  const outputsGroup = group(
+    ...(outputRows.length ? outputRows : [detailRow('output', h('span', { class: 'muted' }, ui.outputs ? 'No files changed yet' : 'Comparing…'), 'Files this session created or changed')]),
+    more,
+    s.working_tree_available ? detailButton('diff', 'Working tree', 'All current Git changes', () => void openDiff(ui, 'working_tree')) : null,
+  );
+
   append(
     box,
     h(
       'div',
       { class: 'details-top' },
-      h('h2', null, 'Controls'),
-      h('button', { class: 'tool-button', title: 'Close (Ctrl+Shift+B)', 'aria-label': 'Close controls', onclick: () => togglePanel('details') }, icon('close')),
+      h('h2', null, 'Session'),
+      h('button', { class: 'tool-button', title: 'Close (Ctrl+Shift+B)', 'aria-label': 'Close the session panel', onclick: () => togglePanel('details') }, icon('close')),
     ),
-    h('h3', { class: 'details-heading' }, 'Session'),
-    group(
-      detailRow('folder', visibleText(s.scratch ? 'Private chat folder' : folderName(s.project.launch_dir)), visibleText(s.scratch ? 'Removed when the chat closes' : s.project.launch_dir)),
-      detailRow('runtime', `Claude Code ${s.runtime.version}`, `${modelLabel(s)}${s.effort ? ` · ${s.effort} effort` : ''}`),
-      detailRow('shield', 'Restricted launch', restricted),
-      detailRow('state', h('span', null, h('span', { class: `dot inline state-${ui.approvals.length ? 'waiting' : s.state}` }), stateLabel(s, ui)), plural(s.turn_count, 'turn')),
-    ),
-    h('h3', { class: 'details-heading' }, 'Changes'),
-    group(
-      detailRow(
-        'diff',
-        ui.changes
-          ? ui.changes.files === 0
-            ? 'No changes yet'
-            : h('span', null, h('span', { class: 'plus' }, `+${ui.changes.added}`), ' ', h('span', { class: 'minus' }, `−${ui.changes.removed}`), ' ', h('span', { class: 'muted' }, `in ${plural(ui.changes.files, 'file')}`))
-          : 'Session diff',
-        'Since this session started',
-        h('button', { class: 'small', onclick: () => void openDiff(ui, 'session') }, 'View'),
-      ),
-      s.working_tree_available
-        ? detailRow('folder', 'Working tree', 'All current Git changes', h('button', { class: 'small', onclick: () => void openDiff(ui, 'working_tree') }, 'View'))
-        : null,
-    ),
+    h('section', { class: 'panel-section', 'data-section': 'environment' }, sectionHeading('Environment'), environment),
+    h('section', { class: 'panel-section', 'data-section': 'instructions' }, sectionHeading('Instructions', addButton), instructions),
+    h('section', { class: 'panel-section', 'data-section': 'memory' }, sectionHeading('Memory'), memory),
+    h('section', { class: 'panel-section', 'data-section': 'connectors' }, sectionHeading('Connectors'), connectors),
+    h('section', { class: 'panel-section', 'data-section': 'outputs' }, sectionHeading('Outputs', totals), outputsGroup),
     h('h3', { class: 'details-heading' }, 'Account'),
     group(detailRow('gauge', 'Usage limits', 'From Claude Code', h('button', { class: 'small', disabled: s.state === 'ended', onclick: () => void openUsage(ui) }, 'View'))),
     developerMode ? h('h3', { class: 'details-heading' }, 'Developer') : null,
@@ -794,14 +949,159 @@ function renderDetails(ui: SessionUI | undefined): void {
       h('button', { class: 'danger-outline', onclick: () => void closeSession(s.session_id) }, 'Close session'),
     ),
   );
+  box.scrollTop = scroll;
 }
 
-// Counts for the details panel, from the Session diff.
+// Counts and Outputs for the panel, from the Session diff.
 async function refreshChanges(ui: SessionUI): Promise<void> {
   const r = await call<DiffView>('diff/get', { session_id: ui.snap.session_id, view: 'session' });
   if (!r.ok || !r.result.available) return;
   ui.changes = { added: r.result.added ?? 0, removed: r.result.removed ?? 0, files: r.result.files.length };
+  ui.outputs = r.result.files;
   if (ui.snap.session_id === current) renderDetails(ui);
+}
+
+// ------------------------------------------------------------------ instruction and memory files
+
+// Opens an instruction file or memory entry: read it, edit it, and save
+// only after the diff of the change was shown. A memory entry can be
+// deleted after a confirmation. The server decides what is editable.
+async function openContextFile(ui: SessionUI, file: ContextFile): Promise<void> {
+  const sid = ui.snap.session_id;
+  const r = await call<ContextFileContent>('context/read', { session_id: sid, id: file.id });
+  if (!r.ok) {
+    await showDialog<void>(visibleText(file.display), (_b, close) => [h('p', { class: 'notice error' }, visibleText(errorText(r.error))), buttonRow(h('button', { class: 'primary', onclick: () => close() }, 'Close'))], undefined);
+    return;
+  }
+  const c = r.result;
+  const creating = !file.exists;
+  let changed = false;
+  await showDialog<void>(
+    creating ? 'New user instructions' : visibleText(file.display),
+    (body, close) => {
+      body.classList.add('editor-body');
+      const status = h(
+        'div',
+        { class: 'ctx-status' },
+        statusBadge(file.status),
+        h('span', null, visibleText(creating ? `Creates ${file.display}. Claude Code reads it in every project.` : file.reason)),
+      );
+      const text = h('textarea', { class: 'ctx-editor', 'aria-label': `Contents of ${file.display}` }) as HTMLTextAreaElement;
+      text.value = c.content;
+      text.readOnly = !c.editable;
+      text.spellcheck = false;
+      if (creating) text.placeholder = 'Instructions for Claude Code in every project, in Markdown.';
+      const message = h('div', { class: 'ctx-message' });
+      if (!c.editable && c.not_editable_reason) message.append(h('p', { class: 'notice warn' }, visibleText(c.not_editable_reason)));
+      const content = h('div', { class: 'ctx-content' }, text);
+      const footer = h('div', { class: 'button-row ctx-footer' });
+      const say = (level: 'error' | 'warn' | 'info', t: string) => {
+        clear(message);
+        message.append(h('p', { class: `notice ${level}` }, visibleText(t)));
+      };
+
+      const editMode = () => {
+        clear(content);
+        content.append(text);
+        clear(footer);
+        const review = h('button', { class: 'primary', disabled: !c.editable || !changed, onclick: () => void reviewMode() }, creating ? 'Review and create…' : 'Review changes…');
+        text.oninput = () => {
+          changed = text.value !== c.content;
+          (review as HTMLButtonElement).disabled = !c.editable || !changed;
+        };
+        append(footer,
+          file.deletable ? h('button', { class: 'danger-outline ctx-delete', onclick: () => deleteMode() }, icon('trash'), 'Delete…') : h('span', { class: 'spacer' }),
+          h('button', { onclick: () => close() }, c.editable ? 'Cancel' : 'Close'),
+          c.editable ? review : null,
+        );
+        queueMicrotask(() => text.focus());
+      };
+
+      const reviewMode = async () => {
+        const p = await call<ContextPreview>('context/preview', { session_id: sid, id: file.id, content: text.value, base_sha256: c.sha256 });
+        if (!p.ok) {
+          say('error', errorText(p.error));
+          return;
+        }
+        if (p.result.unchanged) {
+          say('info', 'Nothing changed.');
+          return;
+        }
+        clear(message);
+        clear(content);
+        const d = p.result;
+        const asFile: DiffFile = {
+          path: file.display,
+          status: d.creates ? 'added' : 'modified',
+          section: 'session',
+          old_size: -1,
+          new_size: -1,
+          binary: false,
+          note: d.complete ? '' : 'The change is too large to compare line by line.',
+          complete: d.complete,
+          added: d.added,
+          removed: d.removed,
+          old_missing_newline: false,
+          new_missing_newline: false,
+          hunks: d.hunks,
+        };
+        const diff = renderDiffFile(asFile);
+        (diff as HTMLDetailsElement).open = true;
+        content.append(
+          h('p', { class: 'muted small' }, d.trust_unchanged ? 'Saving changes the file only. The project stays restricted: this file remains inactive.' : 'Check the change, then save.'),
+          diff,
+        );
+        clear(footer);
+        footer.append(
+          h('span', { class: 'spacer' }),
+          h('button', { onclick: () => editMode() }, 'Back to editing'),
+          h('button', { class: 'primary ctx-save', onclick: () => void save() }, d.creates ? 'Create file' : 'Save'),
+        );
+      };
+
+      const save = async () => {
+        const w = await call('context/write', { session_id: sid, id: file.id, content: text.value, base_sha256: c.sha256 });
+        if (!w.ok) {
+          editMode();
+          say('error', `${errorText(w.error)}${w.error.data?.kind === 'changed_on_disk' ? ' Close this and open the file again.' : ''}`);
+          return;
+        }
+        close();
+        void refreshContext(ui);
+      };
+
+      const deleteMode = () => {
+        clear(footer);
+        say('warn', `Delete ${file.display}? Claude Code forgets what it holds. The file is removed from ${ui.context?.memory.folder_display ?? 'the memory folder'} and cannot be restored by Licode.`);
+        footer.append(
+          h('span', { class: 'spacer' }),
+          h('button', { onclick: () => { clear(message); editMode(); } }, 'Keep it'),
+          h(
+            'button',
+            {
+              class: 'danger ctx-confirm-delete',
+              onclick: async () => {
+                const d = await call('context/delete', { session_id: sid, id: file.id, base_sha256: c.sha256 });
+                if (!d.ok) {
+                  editMode();
+                  say('error', errorText(d.error));
+                  return;
+                }
+                close();
+                void refreshContext(ui);
+              },
+            },
+            'Delete',
+          ),
+        );
+      };
+
+      editMode();
+      return [status, message, content, footer];
+    },
+    undefined,
+    'editor',
+  );
 }
 
 async function clearConversation(ui: SessionUI): Promise<void> {
@@ -1226,7 +1526,7 @@ document.addEventListener('keydown', (e) => {
 
 // ------------------------------------------------------------------ diff
 
-async function openDiff(ui: SessionUI, view: 'session' | 'working_tree'): Promise<void> {
+async function openDiff(ui: SessionUI, view: 'session' | 'working_tree', focusPath?: string): Promise<void> {
   let active = view;
   await showDialog<void>(
     'Changes',
@@ -1265,6 +1565,15 @@ async function openDiff(ui: SessionUI, view: 'session' | 'working_tree'): Promis
           return;
         }
         renderDiffView(content, r.result);
+        // From Outputs: that file's diff, open and in view.
+        if (focusPath && active === 'session') {
+          for (const d of content.querySelectorAll<HTMLDetailsElement>('details.diff-file')) {
+            if (d.dataset.path === focusPath) {
+              d.open = true;
+              requestAnimationFrame(() => d.scrollIntoView({ block: 'start' }));
+            }
+          }
+        }
       };
       void load();
       return [tabs, content];
@@ -1317,7 +1626,7 @@ function renderDiffFile(f: DiffFile): HTMLElement {
     body.appendChild(pre);
   }
   if (f.old_missing_newline || f.new_missing_newline) body.appendChild(h('p', { class: 'muted small' }, 'No newline at end of file'));
-  return h('details', { class: 'diff-file' }, h('summary', null, h('span', { class: `status ${f.status.replace(/\s/g, '-')}` }, f.status), ' ', h('code', null, visibleText(f.path)), ' ', counts), body);
+  return h('details', { class: 'diff-file', 'data-path': f.path }, h('summary', null, h('span', { class: `status ${f.status.replace(/\s/g, '-')}` }, f.status), ' ', h('code', null, visibleText(f.path)), ' ', counts), body);
 }
 
 // ------------------------------------------------------------------ usage
@@ -1648,6 +1957,7 @@ function onNotification(n: Notification): void {
       finishStream(ui);
       ui.response?.classList.add('done');
       void refreshChanges(ui);
+      void refreshContext(ui);
       if (p.status === 'interrupted') notice(ui, 'warn', 'Interrupted.');
       else if (p.status !== 'success') notice(ui, 'error', p.error_message || 'The turn ended with an error.');
       break;
@@ -1677,6 +1987,10 @@ function onNotification(n: Notification): void {
       ui.approvals = [];
       ui.events = [];
       notice(ui, 'info', 'New conversation. The Session diff still compares with the start of this session.');
+      break;
+    case 'session/contextChanged':
+      // The branch or the memory folder changed.
+      void refreshContext(ui);
       break;
     case 'session/controlFailed':
       notice(ui, 'error', `Claude Code refused: ${String(p.message ?? '')}`);
@@ -1712,7 +2026,7 @@ async function openPending(): Promise<void> {
 const titleBar = new TitleBar($('#titlebar'), bridge);
 
 // The side panels, for this run of the app: the sidebar starts shown and
-// the Controls panel hidden, as in Open WebUI.
+// the Session panel hidden, as in Open WebUI.
 function panelShown(which: 'sidebar' | 'details'): boolean {
   return which === 'sidebar' ? !document.body.classList.contains('hide-sidebar') : document.body.classList.contains('show-details');
 }
@@ -1721,6 +2035,12 @@ function togglePanel(which: 'sidebar' | 'details'): void {
   if (which === 'sidebar') document.body.classList.toggle('hide-sidebar');
   else document.body.classList.toggle('show-details');
   updatePanelButtons();
+  // Files may have changed outside Licode while the panel was closed.
+  const ui = current ? sessions.get(current) : undefined;
+  if (which === 'details' && panelShown('details') && ui) {
+    void refreshContext(ui);
+    void refreshChanges(ui);
+  }
 }
 
 function updatePanelButtons(): void {

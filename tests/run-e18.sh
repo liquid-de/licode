@@ -38,6 +38,20 @@ mkdir -p "$home/.local/share/color-schemes"
 cp "$(dirname "$fixture")/kde/LicodeTestLight.colors" "$(dirname "$fixture")/kde/LicodeTestDark.colors" "$home/.local/share/color-schemes/"
 printf '[General]\nColorScheme=LicodeTestLight\n' >"$home/.config/kdeglobals"
 
+# The session panel: a branch, a user rule (no ~/.claude/CLAUDE.md, so Add is
+# offered), Claude Code's memory for the project and configured MCP servers.
+# All synthetic.
+printf 'ref: refs/heads/main\n' >"$project/.git/HEAD"
+mkdir -p "$home/.claude/rules"
+printf 'Prefer small commits.\n' >"$home/.claude/rules/commits.md"
+key=$(realpath "$project" | sed 's/[^A-Za-z0-9]/-/g')
+memory=$home/.claude/projects/$key/memory
+mkdir -p "$memory"
+printf -- '- [Tabs](tabs.md)\n' >"$memory/MEMORY.md"
+printf -- '---\nname: tabs\ndescription: The user prefers tabs\n---\n\nTabs.\n' >"$memory/tabs.md"
+printf -- '---\nname: old-note\ndescription: An outdated note\n---\n\nOld.\n' >"$memory/old.md"
+printf '{"mcpServers":{"tracker":{"type":"http","url":"https://mcp.example.invalid/e18","headers":{"Authorization":"Bearer e18secret"}}}}\n' >"$home/.claude.json"
+
 unset ELECTRON_RUN_AS_NODE
 status=0
 env -i \
@@ -52,6 +66,9 @@ env -i \
     E18_APP_DIR="$app_dir" \
     E18_PROJECT="$project" \
     E18_SCRATCH="$scratch" \
+    E18_HOME="$home" \
+    E18_MEMORY="$memory" \
+    E18_SCREENSHOTS="${E18_SCREENSHOTS:-}" \
     LICODE_APP_SERVER="$licode" \
     "$electron" --ozone-platform=headless --disable-gpu "$e18_dir" || status=$?
 exit "$status"

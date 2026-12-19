@@ -49,7 +49,9 @@ sudo cmake --install build
 The tests use a fake `claude` and the recorded protocol fixtures in
 [`protocol/claude/2.1.346`](protocol/claude/2.1.346); they never start the
 real runtime. `test_desktop_e18` starts the Electron app headless
-(`--ozone-platform=headless`) and checks its hardening.
+(`--ozone-platform=headless`) and checks its hardening and the session panel
+against synthetic files in a throwaway home folder. Set `E18_SCREENSHOTS=DIR`
+to also save light and dark screenshots of the panel there.
 
 `sudo cmake --install build` installs `licode`, the `licode-desktop` launcher,
 the app to `/usr/lib/licode-desktop` and the `.desktop` file. A
@@ -109,9 +111,42 @@ and under your KDE title bar buttons:
   appear above it.
 - **Title bar**: the traffic lights, the sidebar button, the **model picker**
   (model and reasoning effort), and on the right the session's actions, New
-  chat and **Controls** (`Ctrl+Shift+B`), a panel with the session's folder,
-  runtime, launch, state, the Session and Working tree diffs and usage
-  limits. It starts hidden.
+  chat and the **Session panel** (`Ctrl+Shift+B`), described below. It
+  starts hidden.
+
+The **Session panel** shows what the session works with:
+
+- **Environment**: the runtime and its version, the model and effort (and
+  the environment profile, once there are profiles), the folder (with `~`),
+  the restricted launch, and the Git branch, which follows a checkout made
+  elsewhere. A folder outside Git shows no branch.
+- **Instructions**: every instruction file that applies, with its status.
+  Yours (`~/.claude/CLAUDE.md`, `~/.claude/rules/`, and Codex's
+  `~/.codex/AGENTS.md`, inactive for Claude) are *Unverified*: Claude Code
+  reads them, but Licode has not yet checked that they reach the model under
+  its restricted launch. The project's (`CLAUDE.md`, `CLAUDE.local.md`,
+  `AGENTS.md`, `.claude/rules/`, also from parent folders) are *Inactive*
+  until Trust project exists. Click one to read or edit it; **Add** creates
+  `~/.claude/CLAUDE.md` when you have none.
+- **Memory**: Claude Code's memory for this folder
+  (`~/.claude/projects/<folder>/memory/*.md`, `MEMORY.md` first). Click an
+  entry to read, edit or delete it.
+- **Connectors**: the MCP servers in `~/.claude.json` and the project's
+  `.mcp.json`, by name and transport only. All are inactive, with the
+  reason: Licode starts Claude Code with `--strict-mcp-config`, and project
+  servers also wait for trust. There is nothing to switch on here.
+- **Outputs**: the files this session created or changed (the Session
+  diff), five at first and **Show more** for the rest; each opens its diff.
+
+Edits are saved only when you ask: **Review changes…** shows the diff, and
+**Save** writes it. A memory entry is deleted only after you confirm. A file
+that changed on disk since you opened it is not overwritten. A file in which
+Licode hid something that looks like a secret is shown read-only, so a save
+can never write over the secret. Editing a project file does not activate
+it. Licode writes only the instruction and memory files listed in the panel:
+never your credentials, settings or other files in `~/.claude` or
+`~/.codex`. All file access happens in `licode app-server`, not in the
+window.
 
 The welcome screen has the same composer: sending starts a private chat with
 that prompt. **Open project…** opens a folder; **New chat** starts a chat in an empty
@@ -155,8 +190,8 @@ your browser.
 `licode app-server` speaks newline-delimited JSON-RPC 2.0 on stdin and stdout
 for graphical clients; `licode-desktop` starts one per window. It carries
 the stream-json events with a session ID on each and covers sessions, turns,
-approvals, interrupt, model, mode and effort changes, both diffs, trust and
-settings. It exits when its input closes or its parent dies, and stops every
+approvals, interrupt, model, mode and effort changes, both diffs, trust,
+settings, and the session panel's context and file edits. It exits when its input closes or its parent dies, and stops every
 runtime it started. The protocol is in
 [`docs/app-server.md`](docs/app-server.md).
 

@@ -61,6 +61,11 @@ Every request except `initialize` needs an initialized connection.
 | `turn/interrupt` | `session_id` | `{}`; open approvals close, `turn/finished` follows |
 | `approval/answer` | `session_id`, `request_id`, `decision` (`allow`, `deny`, `allow_and_switch_mode`), `mode?` | `{}`; only the options listed in the approval are accepted |
 | `diff/get` | `session_id`, `view` (`session` or `working_tree`) | a diff view: `available`, `files` with hunks, counts, notes |
+| `context/get` | `session_id` | the session panel: `environment`, `instructions`, `can_add_user_instructions`, `memory`, `connectors` (see below) |
+| `context/read` | `session_id`, `id` | `{file, content, sha256, redacted, editable, not_editable_reason}` |
+| `context/preview` | `session_id`, `id`, `content`, `base_sha256?` | the diff a save would make: `{file, creates, unchanged, complete, added, removed, hunks, trust_unchanged}`; writes nothing |
+| `context/write` | `session_id`, `id`, `content` (at most 512 KiB), `base_sha256` (`""` creates) | `{file, sha256}` |
+| `context/delete` | `session_id`, `id` (a memory entry), `base_sha256` | `{deleted}` |
 
 `session/start` with a folder that has project configuration Claude Code
 would load is refused with `trust_required` (exit `7`) unless `trust` is
@@ -71,6 +76,57 @@ closes. The model must match `^[A-Za-z0-9][A-Za-z0-9._:/\[\]@-]*$`.
 
 The server answers `session/start` before the runtime starts; start-up
 failures arrive as `session/ended` with `during_startup: true`.
+
+## Session panel (`context/*`)
+
+`context/get` describes what a session works with. Everything in it is
+redacted, and file text is the runtime's or the person's, never markup.
+
+- `environment`: `runtime {name, title, version}` (the model and effort are
+  in the session snapshot), `profile` (`null` until environment profiles exist), `launch`
+  (`restricted`), `scratch`, `folder`, `folder_display` (with `~`) and
+  `git`: `null` outside Git, else `{root_display, state, branch,
+  detached_at}` with `state` `branch`, `detached` or `unknown`. The branch is
+  read from `HEAD` without running git.
+- `instructions`: every instruction file that applies. User level:
+  `~/.claude/CLAUDE.md` (listed as `missing` when absent),
+  `~/.claude/rules/**/*.md` and, for Codex, `~/.codex/AGENTS.md`. Project
+  level: `CLAUDE.md`, `CLAUDE.local.md`, `AGENTS.md` and `.claude/rules/**/*.md`
+  in the folder and its ancestors, as the trust inspection finds them.
+- `memory`: `{folder_display, exists, status, reason, entries}`: the `*.md`
+  files in `~/.claude/projects/<key>/memory/`, `MEMORY.md` first, where
+  `<key>` is the project path with every character other than `A-Za-z0-9`
+  replaced by `-` (a linked Git worktree uses its main work tree).
+  Entries carry the front matter's `title` and `description`.
+- `connectors`: `{servers, notes}`: MCP servers from `~/.claude.json`
+  (`user`, and `local` for this folder's entry) and the project's
+  `.mcp.json` (`project`), with `name`, `transport`, `scope`, `source`,
+  `status` and `reason`. Commands, URLs, headers and environment values are
+  never read out. All are `inactive`: Licode starts Claude Code with
+  `--strict-mcp-config`, and project servers also wait for Trust project.
+  Nothing in the protocol turns one on.
+
+A file entry has `id`, `section`, `scope` (`user` or `project`), `runtime`,
+`kind` (`instructions`, `rules` or `memory`), `display`, `exists`, `size`,
+`deletable` and `status` with a `reason`: `active`, `inactive` (project
+files under the restricted launch; Codex files in a Claude session),
+`unverified` (user files and memory, which Claude Code reads with its user
+settings but Licode has not verified under the restricted launch) or
+`missing`.
+
+Requests name files only by `id`, and the server looks each `id` up in a
+fresh listing: a path, or any file not listed (settings, credentials, other
+files in `~/.claude` or `~/.codex`), is refused with `-32003`
+`unknown_file`. Symbolic links are never listed, and a file whose folder
+resolves elsewhere is not written. `context/write` and `context/delete`
+need the `sha256` that `context/read` returned; if the file changed since,
+they fail with `changed_on_disk`. A file whose text Licode redacted, that
+is not UTF-8 or that is over 512 KiB is shown but `editable: false`, so a
+save never writes `[REDACTED]` over a secret (`not_editable`). Only
+`user/CLAUDE.md` can be created (with `base_sha256: ""`, mode `0600`, and
+`~/.claude` `0700` if missing); only memory entries can be deleted.
+Writing a project file changes nothing about trust: it stays `inactive`
+and the runtime keeps its restricted launch.
 
 ## Notifications
 
@@ -85,6 +141,7 @@ failures arrive as `session/ended` with `during_startup: true`.
 | `session/controlFailed` | a model, mode or effort change the runtime refused |
 | `session/usage` | the `/usage` report (limits, extra usage), or why it is unavailable |
 | `session/cleared` | `{session}` after `session/clear` |
+| `session/contextChanged` | `{session_id, sections}`: `environment` when the Git branch changed, `memory` when the memory folder did; call `context/get` again |
 
 Everything the server sends has passed through Licode's redaction, as in
 the terminal and `licode -p`.
