@@ -453,7 +453,8 @@ async function main(): Promise<void> {
              offset: box ? Math.round((box.top + box.height / 2 - (main.top + main.height / 2)) / main.height * 100) : 999 };
   })()`);
   check('empty-chat-centred', empty.empty && empty.composer && empty.transcript === 'none' && Math.abs(empty.offset) < 20, empty);
-  // Use Chromium's fake microphone; ordinary CI needs neither a model nor Whisper.
+  // Use a synthetic OscillatorNode audio stream in ordinary CI so the live
+  // waveform, Stop button and mic release are verified without a real mic.
   let capturedAudio = false;
   let prepared = false;
   if (!realDictationAudio) {
@@ -464,6 +465,30 @@ async function main(): Promise<void> {
       capturedAudio = audio instanceof Uint8Array && audio.byteLength > 0;
       return 'dictated words';
     });
+    await js(`(() => {
+      window.__e18OrigGetUserMedia = navigator.mediaDevices.getUserMedia.bind(navigator.mediaDevices);
+      navigator.mediaDevices.getUserMedia = async () => {
+        const ctx = new AudioContext();
+        const osc = ctx.createOscillator();
+        const gain = ctx.createGain();
+        const lfo = ctx.createOscillator();
+        const lfoGain = ctx.createGain();
+        osc.frequency.value = 440;
+        gain.gain.value = 0.25;
+        lfo.frequency.value = 2.5;
+        lfoGain.gain.value = 0.22;
+        lfo.connect(lfoGain);
+        lfoGain.connect(gain.gain);
+        osc.connect(gain);
+        const dest = ctx.createMediaStreamDestination();
+        gain.connect(dest);
+        osc.start();
+        lfo.start();
+        window.__e18MicCtx = ctx;
+        window.__e18MicStream = dest.stream;
+        return dest.stream;
+      };
+    })()`);
   }
   await js(`document.getElementById('composer-input').value = 'Existing draft';
     document.getElementById('composer-input').setSelectionRange(14, 14);
@@ -471,13 +496,51 @@ async function main(): Promise<void> {
   const recording = await waitFor(() => js<boolean>(`document.querySelector('#composer .dictation')?.getAttribute('aria-pressed') === 'true'`), 5000);
   check('dictation-recording', recording && (!!realDictationAudio || prepared));
   if (recording) {
-    await sleep(realDictationAudio ? 12_000 : 350);
+    await sleep(realDictationAudio ? 12_000 : 500);
+    const wave = await js<{ dictating: boolean; stopBtn: boolean; sendBtn: boolean; w: number; h: number; lit: number; span: number }>(`(() => {
+      const box = document.querySelector('#composer .composer-box');
+      const canvas = document.querySelector('#composer .dictation-waveform');
+      const stopBtn = !!document.querySelector('#composer .round-button.dictation.stop');
+      const sendBtn = !!document.querySelector('#composer .round-button.send');
+      if (!canvas) return { dictating: !!box?.classList.contains('dictating'), stopBtn, sendBtn, w: 0, h: 0, lit: 0, span: 0 };
+      const ctx = canvas.getContext('2d');
+      const data = ctx.getImageData(0, 0, canvas.width, canvas.height).data;
+      let lit = 0, minY = canvas.height, maxY = -1;
+      for (let y = 0; y < canvas.height; y++) {
+        for (let x = 0; x < canvas.width; x++) {
+          if (data[(y * canvas.width + x) * 4 + 3] > 20) {
+            lit++;
+            if (y < minY) minY = y;
+            if (y > maxY) maxY = y;
+          }
+        }
+      }
+      return { dictating: !!box?.classList.contains('dictating'), stopBtn, sendBtn, w: canvas.width, h: canvas.height, lit, span: maxY >= minY ? maxY - minY + 1 : 0 };
+    })()`);
+    check('dictation-waveform-draws', wave.dictating && wave.stopBtn && wave.sendBtn && wave.w > 0 && wave.h > 0 && wave.lit > 20 && (!!realDictationAudio || wave.span > 4), wave);
+    if (process.env.E18_SCREENSHOTS) {
+      const shotsDir = process.env.E18_SCREENSHOTS;
+      fs.mkdirSync(shotsDir, { recursive: true });
+      await req('config/write', { appearance: 'light' });
+      await sleep(400);
+      fs.writeFileSync(path.join(shotsDir, 'dictation-waveform-light.png'), (await wc.capturePage()).toPNG());
+      await req('config/write', { appearance: 'dark' });
+      await sleep(400);
+      fs.writeFileSync(path.join(shotsDir, 'dictation-waveform-dark.png'), (await wc.capturePage()).toPNG());
+      await req('config/write', { appearance: 'system' });
+      await sleep(250);
+    }
     await js(`document.querySelector('#composer .dictation').click()`);
+    const released = await waitFor(() => js<boolean>(`!document.querySelector('#composer .composer-box')?.classList.contains('dictating') && (!window.__e18MicStream || window.__e18MicStream.getTracks().every((t) => t.readyState === 'ended'))`), 5000);
+    check('dictation-stop-releases-mic', released);
     const expected = realDictationAudio
       ? `document.getElementById('composer-input').value.startsWith('Existing draft') && /ask not/i.test(document.getElementById('composer-input').value)`
       : `document.getElementById('composer-input').value === 'Existing draft dictated words'`;
     const inserted = await waitFor(() => js<boolean>(expected), realDictationAudio ? 60_000 : 5000);
     check('dictation-inserts-editable-text', inserted && (!!realDictationAudio || capturedAudio), realDictationAudio ? await js(`({ draft: document.getElementById('composer-input').value, status: document.querySelector('#composer .dictation-status').textContent })`) : undefined);
+    if (!realDictationAudio) {
+      await js(`(() => { if (window.__e18OrigGetUserMedia) navigator.mediaDevices.getUserMedia = window.__e18OrigGetUserMedia; void window.__e18MicCtx?.close(); })()`);
+    }
   }
   const completion = await js<{ offered: boolean; completed: boolean; highlighted: boolean; closed: boolean }>(`(() => {
     const input = document.getElementById('composer-input');

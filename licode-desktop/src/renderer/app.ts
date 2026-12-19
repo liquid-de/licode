@@ -1694,7 +1694,14 @@ function composerBox(input: HTMLTextAreaElement, controls: HTMLElement, button: 
   };
   input.addEventListener('input', fit);
   requestAnimationFrame(fit);
-  return h('div', { class: 'composer-box' }, tray ?? null, commandInput(input, commands), h('div', { class: 'composer-tools' }, controls, launch ?? null, h('div', { class: 'composer-right' }, pickers, dictationControl(input), button)));
+  const dictation = dictationControl(input);
+  return h(
+    'div',
+    { class: 'composer-box' },
+    tray ?? null,
+    commandInput(input, commands),
+    h('div', { class: 'composer-tools' }, dictation.bar, controls, launch ?? null, h('div', { class: 'composer-right' }, pickers, dictation.control, button)),
+  );
 }
 
 function sendButton(disabled: boolean, send: () => void): HTMLElement {

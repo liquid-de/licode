@@ -132,13 +132,18 @@ and under your KDE title bar buttons:
   shows a greeting with the composer in the middle.
 - **Composer**: a rounded box with the permission mode as a pill and a round
   send button (stop while a turn runs; `Esc` interrupts). Approval cards
-  appear above it. Click the microphone, speak, then click it again to
-  transcribe into the editable prompt. On first use, Licode automatically
-  downloads the multilingual Whisper base model (148 MB), checks its checksum
-  and caches it in `$XDG_DATA_HOME/licode/` (defaults to `~/.local/share/licode/`).
-  Subsequent dictation works offline. The Pacman package installs `ffmpeg` and
-  `whisper-cli` (whisper.cpp). For source builds these must be on PATH.
-  Set `LICODE_WHISPER_MODEL` to use an existing local model instead.
+  appear above it. Click the microphone to dictate: while the mic is live,
+  the toolbar shows a live scrolling audio waveform (or a simple level meter
+  when `prefers-reduced-motion` is set), a **Stop** button to finish and
+  transcribe into the editable prompt, and **Send** to stop, transcribe and
+  send directly. Audio stays on this machine: on first use, Licode
+  automatically downloads the multilingual Whisper base model (148 MB),
+  checks its checksum and caches it in `$XDG_DATA_HOME/licode/` (defaults to
+  `~/.local/share/licode/`), and subsequent dictation works offline. The
+  microphone stream is released as soon as dictation stops, errors, or the
+  window closes. The Pacman package installs `ffmpeg` and `whisper-cli`
+  (whisper.cpp). For source builds these must be on PATH. Set
+  `LICODE_WHISPER_MODEL` to use an existing local model instead.
 - **Title bar**: the traffic lights, the sidebar button and the session name, with session actions, New chat and the **Session panel**
   (`Ctrl+Shift+B`), described below. It starts hidden. The composer has model
   and reasoning effort selectors; switching runtimes starts a new chat.
