@@ -572,6 +572,7 @@ export const FORWARDED_NOTIFICATIONS: readonly string[] = [
   'session/event',
   'session/updated',
   'session/ended',
+  'session/closed',
   'session/cleared',
   'session/controlFailed',
   'session/usage',
@@ -579,6 +580,7 @@ export const FORWARDED_NOTIFICATIONS: readonly string[] = [
   'approval/requested',
   'approval/closed',
   'turn/finished',
+  'saved/changed',
   'localModels/pullProgress',
   // Sent by the main process itself: the server stopped unexpectedly, or a
   // second `licode-desktop DIR` asked to open folders.

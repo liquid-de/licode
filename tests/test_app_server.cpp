@@ -574,10 +574,13 @@ private Q_SLOTS:
             }
         }
         QVERIFY(env.contains(QStringLiteral("LICODE_SESSION_CAPABILITY")));
-        auto command = [&](const QJsonObject &request) {
-            QProcess client;
+        auto startCommand = [&](QProcess &client, const QJsonObject &request) {
             client.setProcessEnvironment(env);
             client.start(testutil::licode(), {QStringLiteral("session"), QString::fromUtf8(QJsonDocument(request).toJson(QJsonDocument::Compact))});
+        };
+        auto command = [&](const QJsonObject &request) {
+            QProcess client;
+            startCommand(client, request);
             if (!client.waitForFinished(20000))
                 return QJsonObject();
             return QJsonDocument::fromJson(client.readAllStandardOutput()).object();
@@ -747,6 +750,56 @@ private Q_SLOTS:
             QVERIFY(request.value(QStringLiteral("method")) != QLatin1String("turn/start"));
         }
         QCOMPARE(threadStarts, 1);
+
+        const auto started = s.start({{QStringLiteral("directory"), otherProject}, {QStringLiteral("save"), true}});
+        const auto saved = started.value(QStringLiteral("result")).toObject().value(QStringLiteral("session")).toObject();
+        const QString savedId = saved.value(QStringLiteral("saved_id")).toString();
+        const QString liveId = saved.value(QStringLiteral("session_id")).toString();
+        QVERIFY(!savedId.isEmpty());
+        const QJsonObject listSaved{{QStringLiteral("action"), QStringLiteral("list_saved")},
+                                    {QStringLiteral("directory"), otherProject}};
+        const auto savedEntries = command(listSaved).value(QStringLiteral("result")).toArray();
+        QCOMPARE(savedEntries.size(), 1);
+        QCOMPARE(savedEntries.first().toObject().value(QStringLiteral("id")).toString(), savedId);
+        const auto filtered = command({{QStringLiteral("action"), QStringLiteral("list")},
+                                       {QStringLiteral("directory"), otherProject}}).value(QStringLiteral("result")).toArray();
+        QCOMPARE(filtered.size(), 2);
+        QCOMPARE(filtered.last().toObject().value(QStringLiteral("saved_id")).toString(), savedId);
+
+        const QJsonObject close{{QStringLiteral("action"), QStringLiteral("close")}, {QStringLiteral("session_id"), liveId}};
+        const QJsonObject remove{{QStringLiteral("action"), QStringLiteral("delete")}, {QStringLiteral("id"), savedId}};
+        auto confirm = [&](const QJsonObject &request, bool approve) {
+            QProcess client;
+            const qsizetype from = s.notes.size();
+            startCommand(client, request);
+            const auto note = s.waitMethod("session/confirmationRequested", 5000, from);
+            if (!note)
+                return QJsonObject{};
+            const auto requestId = note->value(QStringLiteral("params")).toObject().value(QStringLiteral("request_id"));
+            s.result(QStringLiteral("session/answerConfirmation"), {{QStringLiteral("request_id"), requestId},
+                                                                   {QStringLiteral("approved"), approve}});
+            if (!client.waitForFinished(5000))
+                return QJsonObject{};
+            return QJsonDocument::fromJson(client.readAllStandardOutput()).object().value(QStringLiteral("result")).toObject();
+        };
+        QCOMPARE(confirm(close, false).value(QStringLiteral("approved")), QJsonValue(false));
+        QCOMPARE(s.result(QStringLiteral("session/list")).value(QStringLiteral("sessions")).toArray().size(), 5);
+        QCOMPARE(confirm(close, true).value(QStringLiteral("closed")), QJsonValue(true));
+        const auto closed = s.waitMethod("session/closed");
+        QVERIFY(closed);
+        QCOMPARE(closed->value(QStringLiteral("params")).toObject().value(QStringLiteral("session_id")).toString(), liveId);
+        QCOMPARE(command(listSaved).value(QStringLiteral("result")).toArray().size(), 1);
+
+        const QString resume = QStringLiteral("saved:") + savedId;
+        const auto resumed = s.start({{QStringLiteral("directory"), otherProject}, {QStringLiteral("resume"), resume}});
+        const QString resumedId = resumed.value(QStringLiteral("result")).toObject().value(QStringLiteral("session"))
+                                      .toObject().value(QStringLiteral("session_id")).toString();
+        QVERIFY(!resumedId.isEmpty());
+        const auto result = confirm(remove, true);
+        QCOMPARE(result.value(QStringLiteral("deleted")), QJsonValue(true));
+        QCOMPARE(result.value(QStringLiteral("closed")).toArray(), QJsonArray{resumedId});
+        QVERIFY(s.waitMethod("saved/changed"));
+        QCOMPARE(command(listSaved).value(QStringLiteral("result")).toArray().size(), 0);
     }
 
     void turnApprovalModelAndMode()

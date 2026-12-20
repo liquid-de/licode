@@ -651,6 +651,13 @@ async function closeSession(id: string): Promise<void> {
   }
   const closed = await call('session/close', { session_id: id });
   if (!closed.ok) { await showLaunchError(closed.error); return; }
+  forgetClosedSession(id);
+}
+
+function forgetClosedSession(id: string): void {
+  const ui = sessions.get(id);
+  if (!ui) return;
+  finishActivity(ui);
   sessions.delete(id);
   void refreshSaved();
   void refreshRecent();
@@ -838,8 +845,7 @@ async function deleteSaved(saved: Pick<SavedSession, 'id' | 'title' | 'directory
     return;
   }
   for (const id of r.result.closed ?? []) {
-    sessions.delete(id);
-    if (current === id) current = sessions.keys().next().value ?? null;
+    forgetClosedSession(id);
   }
   if (r.result.runtime_copy_removed === false && r.result.error) {
     await showDialog<void>(
@@ -4655,6 +4661,14 @@ function onNotification(n: Notification): void {
   }
   if (n.method === 'app/openPending') {
     void openPending();
+    return;
+  }
+  if (n.method === 'session/closed') {
+    forgetClosedSession(p.session_id);
+    return;
+  }
+  if (n.method === 'saved/changed') {
+    void refreshSaved();
     return;
   }
   if (n.method === 'localModels/pullProgress') {

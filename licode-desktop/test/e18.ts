@@ -20,11 +20,13 @@
 // (a project folder with the fake claude configured) and LICODE_APP_SERVER.
 // Prints one JSON line per check; exits 0 when all pass.
 
-import { app, BrowserWindow, clipboard, ClipboardItem, ipcMain, webContents } from 'electron';
+import { app, BrowserWindow, clipboard, ClipboardItem, dialog, ipcMain, webContents } from 'electron';
+import { execFile } from 'node:child_process';
 import * as fs from 'node:fs';
 import { createHash } from 'node:crypto';
 import * as path from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { promisify } from 'node:util';
 
 import { Desktop, prepareApp } from '../src/main/desktop';
 import { cacheWhisperModel } from '../src/main/whispermodel';
@@ -231,6 +233,7 @@ async function main(): Promise<void> {
     req('session/start', {}),
     req('turn/start', { session_id: 's1', text: 5 }),
     req('approval/answer', { session_id: 's1', request_id: 'x', decision: 'always' }),
+    req('session/answerConfirmation', { request_id: 'x', approved: true }),
     req('config/write', { claude_path: { toString: 1 } }),
     // Attachments: data only, never a path; known picture types; a limit.
     req('turn/start', { session_id: 's1', text: 'x', attachments: [{ type: 'text', name: 'a', text: 'x', path: '/etc/passwd' }] }),
@@ -696,6 +699,44 @@ async function main(): Promise<void> {
   const activeSessions = await req('session/list', {});
   const sessionId = activeSessions.result.sessions.find((s: any) => s.project.launch_dir === real).session_id;
   const followupTurn = await req('turn/start', { session_id: sessionId, text: 'Edit hello.txt' });
+  const approvalPending = followupTurn.ok && await waitFor(() => js<boolean>(
+    `!!document.querySelector('#approval-area button[data-key]')`), 5000);
+  if (approvalPending) {
+    const log: { cwd: string; env: NodeJS.ProcessEnv }[] = fs.readFileSync(path.join(process.env.E18_SCRATCH!, 'fake-claude.log'), 'utf8')
+      .trim().split('\n').map((line) => JSON.parse(line));
+    // The trust checks above restart the runtime and replace its session connection.
+    const runtimeEnv = log.findLast(({ cwd, env }) => cwd === real && env.LICODE_SESSION_CAPABILITY)?.env;
+    if (!runtimeEnv) throw new Error('Missing fake runtime session connection');
+    const command = async (request: Record<string, unknown>) => {
+      const { stdout } = await promisify(execFile)(serverPath, ['session', JSON.stringify(request)], {
+        env: {
+          ...process.env,
+          LICODE_SESSION_SOCKET: runtimeEnv.LICODE_SESSION_SOCKET,
+          LICODE_SESSION_CAPABILITY: runtimeEnv.LICODE_SESSION_CAPABILITY,
+        },
+        timeout: 5000,
+      });
+      return JSON.parse(stdout).result;
+    };
+    const childRows = () => js<number>(`[...document.querySelectorAll('.session-name')].filter(e => e.textContent.startsWith('↳ Chat ')).length`);
+    const before = await childRows();
+    const child = await command({ action: 'start', scratch: true });
+    const added = await waitFor(async () => await childRows() === before + 1, 5000);
+    const original = dialog.showMessageBox;
+    let confirmed = 0;
+    dialog.showMessageBox = async () => ({ response: confirmed++, checkboxChecked: false });
+    try {
+      const close = { action: 'close', session_id: child.session_id };
+      const declined = (await command(close)).approved === false && await childRows() === before + 1;
+      const closed = (await command(close)).closed === true;
+      const removed = await waitFor(async () => await childRows() === before, 5000);
+      check('agent-close-updates-sidebar-after-confirmation', added && declined && closed && removed && confirmed === 2);
+    } finally {
+      dialog.showMessageBox = original;
+    }
+  } else {
+    check('agent-close-updates-sidebar-after-confirmation', false);
+  }
   const denied = followupTurn.ok && await waitFor(() => js<boolean>(`(() => {
     const deny = document.querySelector('#approval-area button[data-key]:not(.primary)');
     if (!deny) return false;

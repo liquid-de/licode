@@ -387,6 +387,16 @@ struct SessionMailbox {
     QList<QJsonObject> inbox;
 };
 
+constexpr auto kSessionActions = "start, models, list, list_saved, close, delete, status, send, receive, register or unregister";
+
+struct SessionChange {
+    QString requestId;
+    QString sourceId;
+    QString targetId;
+    bool deleteSaved;
+    std::function<void(const QJsonObject &)> reply;
+};
+
 struct ServerSession {
     QString id;
     QString label;
@@ -508,7 +518,7 @@ private:
                         const auto doc = QJsonDocument::fromJson(socket->readLine(kMaxLineBytes + 1));
                         if (!doc.isObject())
                             Params::bad(QStringLiteral("expected a JSON object"));
-                        const auto result = agentSessionCommand({doc.object()}, reply);
+                        const auto result = agentSessionCommand({doc.object()}, socket, reply);
                         if (!result.isUndefined())
                             reply({{QStringLiteral("result"), result}});
                     } catch (const RpcFailure &failure) {
@@ -521,7 +531,90 @@ private:
         });
     }
 
-    QJsonValue agentSessionCommand(const Params &p, const std::function<void(const QJsonObject &)> &reply)
+    static QString sessionDirectoryFilter(const Params &p, bool required)
+    {
+        const QString directory = p.string("directory", required);
+        if (directory.isEmpty() && !required)
+            return {};
+        if (!QDir::isAbsolutePath(directory))
+            Params::bad(QStringLiteral("\"directory\" must be an absolute launch directory"));
+        return QDir::cleanPath(directory);
+    }
+
+    QJsonValue requestSessionChange(const Params &p, ServerSession &source, bool removeSaved, QLocalSocket *socket,
+                                    const std::function<void(const QJsonObject &)> &reply)
+    {
+        if (source.agent->mode() == PermissionMode::Plan)
+            throw RpcFailure{InvalidRequest, QStringLiteral("session changes are unavailable in plan mode")};
+        if (m_sessionChange)
+            throw wrongState(QStringLiteral("confirmation_pending"), QStringLiteral("another session change is awaiting desktop confirmation"));
+        QJsonObject details;
+        QString targetId;
+        if (removeSaved) {
+            const SavedSession saved = savedParam(p);
+            targetId = saved.id;
+            details = {{QStringLiteral("title"), saved.title},
+                       {QStringLiteral("directory"), saved.directory}};
+        } else {
+            const ServerSession &target = session(p);
+            targetId = target.id;
+            details = {{QStringLiteral("title"), target.saved ? target.saved->title : target.label},
+                       {QStringLiteral("directory"), target.scratch ? QString() : target.launch.project.launchDir}};
+        }
+        const QString id = QUuid::createUuid().toString(QUuid::WithoutBraces);
+        m_sessionChange.emplace(SessionChange{id, source.id, targetId, removeSaved, reply});
+        connect(socket, &QLocalSocket::disconnected, this, [this, id] {
+            if (m_sessionChange && m_sessionChange->requestId == id)
+                cancelSessionChange(m_sessionChange->sourceId);
+        });
+        details.insert(QStringLiteral("request_id"), id);
+        details.insert(QStringLiteral("source_id"), source.id);
+        details.insert(QStringLiteral("target_id"), targetId);
+        details.insert(QStringLiteral("action"), removeSaved ? QStringLiteral("delete") : QStringLiteral("close"));
+        notify(QStringLiteral("session/confirmationRequested"), details);
+        return QJsonValue::Undefined;
+    }
+
+    void cancelSessionChange(const QString &sourceId)
+    {
+        if (!m_sessionChange || m_sessionChange->sourceId != sourceId)
+            return;
+        const auto change = std::exchange(m_sessionChange, std::nullopt);
+        notify(QStringLiteral("session/confirmationCancelled"), {{QStringLiteral("request_id"), change->requestId}});
+        change->reply({{QStringLiteral("error"), QStringLiteral("session change request expired")}});
+    }
+
+    QJsonValue answerSessionChange(const Params &p)
+    {
+        const QString id = p.string("request_id", true, 64);
+        const auto approved = p.boolean("approved");
+        if (!approved)
+            Params::bad(QStringLiteral("missing \"approved\""));
+        if (!m_sessionChange || m_sessionChange->requestId != id)
+            return QJsonObject{{QStringLiteral("approved"), false}};
+        const auto change = std::exchange(m_sessionChange, std::nullopt);
+        const auto source = m_sessions.find(change->sourceId);
+        QJsonObject result{{QStringLiteral("approved"), false}};
+        if (*approved && !m_quitting && source != m_sessions.end()
+            && source->second->agent->state() == AgentSession::State::Busy
+            && source->second->agent->mode() != PermissionMode::Plan) {
+            try {
+                if (change->deleteSaved)
+                    result = savedDelete({{{QStringLiteral("id"), change->targetId}}}).toObject();
+                else
+                    result = sessionClose({{{QStringLiteral("session_id"), change->targetId}}}).toObject();
+                result.insert(QStringLiteral("approved"), true);
+            } catch (const RpcFailure &failure) {
+                change->reply({{QStringLiteral("error"), failure.message}});
+                throw;
+            }
+        }
+        change->reply({{QStringLiteral("result"), result}});
+        return result;
+    }
+
+    QJsonValue agentSessionCommand(const Params &p, QLocalSocket *socket,
+                                   const std::function<void(const QJsonObject &)> &reply)
     {
         const QString capability = p.string("capability", true, 64);
         ServerSession *source = nullptr;
@@ -538,7 +631,8 @@ private:
         const auto state = source->agent->state();
         const bool backgroundSubagent = state == AgentSession::State::Idle
             && (action == QLatin1String("register") || (source->subagents.contains(agentId)
-                && (action == QLatin1String("list") || action == QLatin1String("models") || action == QLatin1String("send")
+                && (action == QLatin1String("list") || action == QLatin1String("list_saved")
+                    || action == QLatin1String("models") || action == QLatin1String("send")
                     || action == QLatin1String("receive") || action == QLatin1String("unregister"))));
         if (state != AgentSession::State::Busy && !backgroundSubagent)
             throw RpcFailure{InvalidRequest, QStringLiteral("session command requires an active Licode turn")};
@@ -559,8 +653,11 @@ private:
             return QJsonObject{{QStringLiteral("unregistered"), true}};
         }
         if (action == QLatin1String("list")) {
+            const QString directory = sessionDirectoryFilter(p, false);
             QJsonArray sessions;
             for (const auto &[id, s] : m_sessions) {
+                if (!directory.isEmpty() && (s->scratch || directory != s->launch.project.launchDir))
+                    continue;
                 QJsonArray subagents;
                 for (auto it = s->subagents.cbegin(); it != s->subagents.cend(); ++it) {
                     subagents.append(QJsonObject{{QStringLiteral("agent_id"), it.key()},
@@ -571,12 +668,32 @@ private:
                                             {QStringLiteral("parent_session_id"), s->parentId},
                                             {QStringLiteral("self"), id == source->id},
                                             {QStringLiteral("label"), s->label},
+                                            {QStringLiteral("title"), s->saved ? s->saved->title : QString()},
+                                            {QStringLiteral("saved_id"), s->saved ? QJsonValue(s->saved->id) : QJsonValue(QJsonValue::Null)},
                                             {QStringLiteral("runtime"), runtimeName(s->launch.runtime)},
+                                            {QStringLiteral("model"), s->agent->model().isEmpty() ? s->model : s->agent->model()},
                                             {QStringLiteral("directory"), s->scratch ? QString() : s->launch.project.launchDir},
                                             {QStringLiteral("state"), sessionStateName(s->agent->state())}});
             }
             return sessions;
         }
+        if (action == QLatin1String("list_saved")) {
+            requireSafeProfile();
+            const QString directory = sessionDirectoryFilter(p, true);
+            QJsonArray sessions;
+            for (const SavedSession &saved : SessionStore().list()) {
+                if (saved.directory == directory) {
+                    sessions.append(QJsonObject{{QStringLiteral("id"), saved.id},
+                                                {QStringLiteral("title"), saved.title},
+                                                {QStringLiteral("runtime"), runtimeName(saved.runtime)},
+                                                {QStringLiteral("model"), saved.model},
+                                                {QStringLiteral("directory"), saved.directory}});
+                }
+            }
+            return sessions;
+        }
+        if (action == QLatin1String("close") || action == QLatin1String("delete"))
+            return requestSessionChange(p, *source, action == QLatin1String("delete"), socket, reply);
         if (action == QLatin1String("models")) {
             const Runtime runtime = runtimeParam(p, "runtime").value_or(source->launch.runtime);
             requestAccountData(runtime, AccountRequest::Models, [reply](const QJsonObject &result, const QString &error) {
@@ -638,7 +755,7 @@ private:
                                {QStringLiteral("ended"), snapshot(target).value(QStringLiteral("ended"))}};
         }
         if (action != QLatin1String("start"))
-            Params::bad(QStringLiteral("action must be start, models, list, status, send, receive, register or unregister"));
+            Params::bad(QStringLiteral("action must be %1").arg(QLatin1String(kSessionActions)));
         if (source->agent->mode() == PermissionMode::Plan)
             throw RpcFailure{InvalidRequest, QStringLiteral("session launching is unavailable in plan mode")};
         QJsonObject options;
@@ -842,6 +959,8 @@ private:
             return sessionStart(p, id);
         if (m == QLatin1String("session/list"))
             return sessionList();
+        if (m == QLatin1String("session/answerConfirmation"))
+            return answerSessionChange(p);
         if (m == QLatin1String("session/close"))
             return sessionClose(p);
         if (m == QLatin1String("session/setTrust"))
@@ -1749,10 +1868,13 @@ private:
             environment.insert(QStringLiteral("LICODE_SESSION_CAPABILITY"), s.capability);
             QString executable = QCoreApplication::applicationFilePath();
             executable.replace(QLatin1Char('\''), QStringLiteral("'\\''"));
-            systemPrompt += QStringLiteral("\n\nLicode sessions: use '%1' session '<JSON object>' to launch, inspect or message sessions. Pass these instructions to runtime subagents that need to communicate with Licode sessions. "
+            systemPrompt += QStringLiteral("\n\nLicode sessions: use '%1' session '<JSON object>' during an active turn. Pass these instructions to runtime subagents that need the session commands. "
                 "Actions: {\"action\":\"start\",\"prompt\":\"task\"} launches a nested session in your project; optional directory (absolute), scratch, runtime, model, effort, parent_session_id (empty for top-level). "
                 "Before specifying a model, run {\"action\":\"models\",\"runtime\":\"codex\"} for Codex or use \"claude\" for Claude. Use a returned model value, or omit model to use the runtime default. "
-                "{\"action\":\"list\"} lists sessions including your own (self=true); {\"action\":\"status\",\"session_id\":\"s2\"} returns your worker's state and latest result; {\"action\":\"send\",\"session_id\":\"s2\",\"text\":\"follow-up\"} messages any session, including parents, siblings and other workers. Messages start a turn when idle or queue while busy. {\"action\":\"receive\"} reads and removes the oldest queued message during your turn (null when empty). Unread messages start a turn when you become idle. Runtime subagents can register a separate inbox with {\"action\":\"register\",\"label\":\"your name\"}; pass its returned agent_id on send and receive. To address a registered subagent, use its session_id and recipient_agent_id from list. Poll receive for your inbox; unregister with your agent_id when finished. "
+                "{\"action\":\"list\"} lists live desktop sessions including your own (self=true), with their model and saved_id; optionally filter by absolute directory. "
+                "{\"action\":\"list_saved\",\"directory\":\"/absolute/path\"} lists saved records for that folder. {\"action\":\"close\",\"session_id\":\"s2\"} closes a live session and keeps its saved history. "
+                "{\"action\":\"delete\",\"id\":\"saved-record-id\"} deletes saved history and its runtime transcript and closes any associated live session. Both actions wait for desktop confirmation. Use only for user-requested changes, and handle your own session last because closing it stops your turn. "
+                "{\"action\":\"status\",\"session_id\":\"s2\"} returns your worker's state and latest result; {\"action\":\"send\",\"session_id\":\"s2\",\"text\":\"follow-up\"} messages any session, including parents, siblings and other workers. Messages start a turn when idle or queue while busy. {\"action\":\"receive\"} reads and removes the oldest queued message during your turn (null when empty). Unread messages start a turn when you become idle. Runtime subagents can register a separate inbox with {\"action\":\"register\",\"label\":\"your name\"}; pass its returned agent_id on send and receive. To address a registered subagent, use its session_id and recipient_agent_id from list. Poll receive for your inbox; unregister with your agent_id when finished. "
                 "Workers inherit the launching session permission mode (Bypass becomes Accept edits) with restricted project configuration. Launch workers only when the user requests delegation.").arg(executable);
         }
         if (s.launch.runtime == Runtime::Codex) {
@@ -1835,6 +1957,7 @@ private:
             }
         });
         connect(c, &AgentSession::turnFinished, this, [this, find, id](const TurnOutcome &o) {
+            cancelSessionChange(id);
             notify(QStringLiteral("turn/finished"),
                    {{QStringLiteral("session_id"), id},
                     {QStringLiteral("status"), o.status},
@@ -1896,6 +2019,7 @@ private:
                    {{QStringLiteral("session_id"), id}, {QStringLiteral("message"), message}});
         });
         connect(c, &AgentSession::ended, this, [this, find, id](int code, const QString &message) {
+            cancelSessionChange(id);
             ServerSession *s = find();
             if (!s)
                 return;
@@ -2037,8 +2161,7 @@ private:
             ServerSession &s = *m_sessions.at(id);
             if (s.agent && !s.agent->runtimeSessionId().isEmpty())
                 runtimeId = s.agent->runtimeSessionId();
-            stopAgent(s);
-            m_sessions.erase(id);
+            removeSession(s);
             notify(QStringLiteral("session/ended"), {{QStringLiteral("session_id"), id},
                                                      {QStringLiteral("exit_code"), 0},
                                                      {QStringLiteral("message"), QStringLiteral("deleted")},
@@ -2050,6 +2173,7 @@ private:
         const bool runtimeOk = removeRuntimeCopy(saved.runtime, runtimeId, saved.directory, runtimeHome(), &removed, &error);
         if (!SessionStore().remove(saved.id, &error))
             throw refusal(Refused, ExitFailure, QStringLiteral("delete_failed"), error);
+        notify(QStringLiteral("saved/changed"), {});
         return QJsonObject{{QStringLiteral("deleted"), true},
                            {QStringLiteral("closed"), QJsonArray::fromStringList(live)},
                            {QStringLiteral("runtime_copy_removed"), runtimeOk},
@@ -2090,15 +2214,21 @@ private:
 
     QJsonValue sessionClose(const Params &p)
     {
-        ServerSession &s = session(p);
+        removeSession(session(p));
+        return QJsonObject{{QStringLiteral("closed"), true}};
+    }
+
+    void removeSession(ServerSession &s)
+    {
         const QString id = s.id;
         stopAgent(s);
         m_sessions.erase(id); // removes a scratch folder with it
-        return QJsonObject{{QStringLiteral("closed"), true}};
+        notify(QStringLiteral("session/closed"), {{QStringLiteral("session_id"), id}});
     }
 
     void stopAgent(ServerSession &s)
     {
+        cancelSessionChange(s.id);
         if (!s.agent)
             return;
         s.agent->disconnect(this);
@@ -2837,6 +2967,7 @@ private:
     int m_nextSession = 1;
     int m_nextChat = 0;
     std::map<QString, std::unique_ptr<ServerSession>> m_sessions;
+    std::optional<SessionChange> m_sessionChange;
     std::map<std::pair<Runtime, AccountRequest>, std::unique_ptr<ServerSession>> m_accountSessions;
     using AccountReply = std::function<void(const QJsonObject &, const QString &)>;
     QMap<std::pair<Runtime, AccountRequest>, QList<AccountReply>> m_accountWaiters;
@@ -3239,9 +3370,9 @@ private:
 
 int runSessionCommand(const QStringList &arguments)
 {
-    if (arguments.size() != 1) {
-        diagnostic(QStringLiteral("Usage: licode session '<JSON object with action start, models, list, status, send, receive, register or unregister>'"));
-        return ExitInvalidArguments;
+    if (arguments.size() != 1 || arguments.first() == QLatin1String("--help")) {
+        diagnostic(QStringLiteral("Usage: licode session '<JSON object with action %1>'").arg(QLatin1String(kSessionActions)));
+        return arguments == QStringList{QStringLiteral("--help")} ? ExitSuccess : ExitInvalidArguments;
     }
     const auto doc = QJsonDocument::fromJson(arguments.first().toUtf8());
     if (!doc.isObject()) {

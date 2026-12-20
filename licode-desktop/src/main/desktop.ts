@@ -133,6 +133,7 @@ export class Desktop {
   private developerMode = false;
   private quitting = false;
   private serverStopped: Promise<void> | null = null;
+  private sessionConfirmation: { server: AppServerClient; id: string; abort: AbortController } | null = null;
   private decoration: DecorationInfo | null = null;
   private decorationKey = '';
 
@@ -394,13 +395,79 @@ export class Desktop {
     if (w && !w.isDestroyed()) w.webContents.send('licode:notification', n);
   }
 
+  private async confirmSessionChange(server: AppServerClient, n: Notification): Promise<void> {
+    const p = n.params;
+    if (!p || typeof p.request_id !== 'string' || (p.action !== 'close' && p.action !== 'delete')) return;
+    const id = p.request_id;
+    const w = this.window;
+    if (this.server !== server || this.quitting || !w || w.isDestroyed()) {
+      await server.request('session/answerConfirmation', { request_id: id, approved: false });
+      return;
+    }
+
+    const confirmation = { server, id, abort: new AbortController() };
+    this.sessionConfirmation = confirmation;
+    const deleting = p.action === 'delete';
+    const safeText = (value: unknown) => typeof value === 'string' ? value.replace(/[\x00-\x1f\x7f\u202a-\u202e\u2066-\u2069]/g, ' ') : '';
+    const detail = [
+      `Requested by session ${safeText(p.source_id)}`,
+      `Target ${safeText(p.target_id)}`,
+      safeText(p.title),
+      safeText(p.directory),
+      deleting
+        ? 'This removes the saved history and runtime transcript and closes any linked session.'
+        : 'This stops any running turn in the target session and keeps its saved history.',
+    ].filter(Boolean).join('\n');
+    let approved = false;
+    try {
+      const { response } = await dialog.showMessageBox(w, {
+        type: 'warning',
+        message: deleting ? 'Delete saved session?' : 'Close session?',
+        detail,
+        buttons: ['Cancel', deleting ? 'Delete session' : 'Close session'],
+        defaultId: 0,
+        cancelId: 0,
+        signal: confirmation.abort.signal,
+      });
+      approved = response === 1;
+    } catch (e) {
+      console.error('Could not show session confirmation', e);
+    }
+    if (this.sessionConfirmation !== confirmation) return;
+    this.sessionConfirmation = null;
+    const result = await server.request('session/answerConfirmation', { request_id: id, approved });
+    if (!approved || this.server !== server || this.quitting || w.isDestroyed()) return;
+    const error = result.ok
+      ? result.result.runtime_copy_removed === false && result.result.error
+      : result.error.message;
+    if (typeof error === 'string' && error) {
+      await dialog.showMessageBox(w, { type: 'error', message: 'Session change could not be completed', detail: safeText(error) });
+    }
+  }
+
+  private dismissSessionConfirmation(server: AppServerClient, id?: unknown): void {
+    const confirmation = this.sessionConfirmation;
+    if (confirmation?.server !== server || (id !== undefined && confirmation.id !== id)) return;
+    this.sessionConfirmation = null;
+    confirmation.abort.abort();
+  }
+
   // --------------------------------------------------------------- server
 
   async startServer(): Promise<BridgeResult> {
     const server = new AppServerClient(this.options.serverPath);
     this.server = server;
-    server.on('notification', (n: Notification) => this.forward(n));
+    server.on('notification', (n: Notification) => {
+      if (n.method === 'session/confirmationRequested') {
+        void this.confirmSessionChange(server, n).catch((e) => console.error('Session confirmation failed', e));
+      } else if (n.method === 'session/confirmationCancelled') {
+        this.dismissSessionConfirmation(server, n.params?.request_id);
+      } else {
+        this.forward(n);
+      }
+    });
     server.on('exit', (info: { code: number | null; signal: string | null; expected: boolean; stderr: string[] }) => {
+      this.dismissSessionConfirmation(server);
       if (this.server === server && !info.expected && !this.quitting)
         this.forward({ method: 'server/exited', params: { code: info.code, signal: info.signal, stderr: info.stderr } });
     });

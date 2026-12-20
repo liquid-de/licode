@@ -51,7 +51,8 @@ Every request except `initialize` needs an initialized connection.
 | `project/inspect` | `directory`, `mode`, `runtime?` | `{ok: false, exit_code, kind, message}` or `{ok: true, project, sources, trust, runtime}` |
 | `session/start` | `directory` or `scratch: true`, `save?` (boolean), `mode?`, `runtime?`, `model?` (`codex:<id>` also selects Codex), `effort?`, `trust?`, `always_trust?` (boolean), `resume?` (`RUNTIME:ID` from `import/list` or `saved:ID` from `saved/list`), `parent_session_id?`, `prompt?` | `{session}` (a snapshot; `runtime {name, version, version_status, session_id}`, `resumed_from`, `saved_id`) |
 | `session/list` | | `{sessions}` |
-| `session/close` | `session_id` | `{}`; stops the runtime, removes a scratch folder |
+| `session/close` | `session_id` | `{closed: true}`; stops the runtime, removes a scratch folder |
+| `session/answerConfirmation` | `request_id`, `approved` | `{approved: false}` for a declined or expired request, or `{approved: true, …}` with the close or delete result |
 | `session/setTrust` | `session_id`, `trust` (`open_restricted` or `trust_project`) | `{session}` (starts a new conversation if the launch mode changes) |
 | `session/clear` | `session_id` | `{session}`: a new conversation in the same folder; refused during a turn |
 | `session/compact` | `session_id` | `{turn}`; starts context compaction between turns, with normal turn notifications and interruption |
@@ -182,6 +183,10 @@ and the runtime keeps its restricted launch.
 | `approval/closed` | `{session_id, request_id, reason}` |
 | `turn/finished` | `{session_id, status, denials, usage, error_kind?, error_message?}` |
 | `session/ended` | `{session_id, exit_code, message, during_startup, stderr_tail}` (an exit before the runtime was ready reports `5`) |
+| `session/closed` | `{session_id}` when a live session is removed |
+| `session/confirmationRequested` | `{request_id, action, source_id, target_id, title, directory}` for an agent-requested close or delete |
+| `session/confirmationCancelled` | `{request_id}` when the requesting turn or connection ends |
+| `saved/changed` | `{}` after a saved session is deleted |
 | `session/controlFailed` | a model, mode or effort change the runtime refused |
 | `session/usage` | the `/usage` report (limits, extra usage), or why it is unavailable |
 | `session/cleared` | `{session_id, conversation}` after `session/clear` or a change through `session/setTrust` |
@@ -202,6 +207,10 @@ licode session '{"action":"models","runtime":"codex"}'
 licode session '{"action":"start","prompt":"Review the current changes"}'
 licode session '{"action":"start","directory":"/home/me/another-project","runtime":"codex","parent_session_id":"","prompt":"Investigate the tests"}'
 licode session '{"action":"list"}'
+licode session '{"action":"list","directory":"/home/me/another-project"}'
+licode session '{"action":"list_saved","directory":"/home/me/another-project"}'
+licode session '{"action":"close","session_id":"s2"}'
+licode session '{"action":"delete","id":"saved-record-id"}'
 licode session '{"action":"status","session_id":"s2"}'
 licode session '{"action":"send","session_id":"s2","text":"Check the edge cases too"}'
 licode session '{"action":"receive"}'
@@ -214,6 +223,15 @@ calling session's runtime. Omit `model` on `start` to use the runtime default.
 Requests made while one is running share its answer, and a successful list is
 reused for five minutes (until the settings change).
 Licode checks explicit Codex worker model IDs before starting a thread.
+
+`list` returns the live sessions, including their current model and a
+`saved_id` when they have saved history. `list_saved` returns saved records
+for an exact absolute launch directory, even if the directory no longer exists.
+Use `close` with a live session ID to stop it and retain its saved history.
+Use `delete` with a saved record ID to delete its saved history and runtime
+transcript and close any live session using that record. Both wait for desktop
+confirmation and return `approved: false` on decline. In Plan mode they are
+unavailable. Close or delete the calling session last because that stops its turn.
 
 Workers run concurrently. By default they are nested under the requesting
 session, in its project and runtime. `parent_session_id` can identify another
