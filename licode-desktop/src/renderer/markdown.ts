@@ -4,7 +4,7 @@
 // A small Markdown renderer for assistant text. The text is untrusted: it
 // is parsed into DOM nodes whose content is always set as text, never as
 // HTML. Supported: paragraphs, headings, fenced code, block quotes, lists,
-// horizontal rules, inline code, bold, italics and links (opened only in
+// horizontal rules, tables, inline code, bold, italics and links (opened only in
 // the person's browser, through the bridge, for http and https).
 
 import { h, visibleText } from './dom';
@@ -67,6 +67,25 @@ function link(label: string, url: string, openLink: LinkOpener): Node {
     if (e.key === 'Enter') open();
   });
   return a;
+}
+
+function tableCells(line: string): string[] | null {
+  if (!line.includes('|')) return null;
+  const row = line.trim();
+  const cells: string[] = [];
+  let cell = '';
+  for (const part of row.match(/\\.|[^\\|]+|[\\|]/g) ?? []) {
+    if (part === '|') {
+      cells.push(cell.trim());
+      cell = '';
+    } else {
+      cell += part === '\\|' ? '|' : part;
+    }
+  }
+  if (!cells.length) return null;
+  if (row.startsWith('|')) cells.shift();
+  if (cell) cells.push(cell.trim());
+  return cells.length ? cells : null;
 }
 
 export function renderMarkdown(source: string, openLink: LinkOpener, copy?: Copier): DocumentFragment {
@@ -161,6 +180,25 @@ export function renderMarkdown(source: string, openLink: LinkOpener, copy?: Copi
     if (!line.trim()) {
       flush();
       i++;
+      continue;
+    }
+    const header = tableCells(line);
+    const delimiter = header && i + 1 < lines.length ? tableCells(lines[i + 1]!) : null;
+    if (header && delimiter?.length === header.length && delimiter.every((cell) => /^:?-+:?$/.test(cell))) {
+      flush();
+      const alignments = delimiter.map((cell) => cell.endsWith(':') ? cell.startsWith(':') ? 'center' : 'right' : 'left');
+      const row = (tag: 'th' | 'td', cells: string[]) => h('tr', null, ...alignments.map((align, index) =>
+        h(tag, { class: `md-align-${align}` }, ...inline(cells[index] ?? '', openLink)),
+      ));
+      const body = h('tbody');
+      i += 2;
+      while (i < lines.length) {
+        const cells = tableCells(lines[i]!);
+        if (!cells) break;
+        body.appendChild(row('td', cells));
+        i++;
+      }
+      frag.appendChild(h('div', { class: 'md-table' }, h('table', null, h('thead', null, row('th', header)), body)));
       continue;
     }
     paragraph.push(line);

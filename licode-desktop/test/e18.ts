@@ -695,9 +695,39 @@ async function main(): Promise<void> {
   check('composer-attachments', attachedOk && [...attached.names].sort().join() === 'notes.txt,pixel.png' && attached.thumb === 'data:image/png;base64,' &&
     !attached.hidden && refusedBinary && removed.names.length === 0 && removed.hidden, { attached, refusedBinary, removed });
 
-  // The runtime can report the same error in an event and the turn outcome.
   const activeSessions = await req('session/list', {});
   const sessionId = activeSessions.result.sessions.find((s: any) => s.project.launch_dir === real).session_id;
+  const sessionEvent = (type: string, data: Record<string, unknown> = {}) =>
+    wc.send('licode:notification', { method: 'session/event', params: { session_id: sessionId, type, ...data } });
+  const markdown = [
+    '**Recommended settings**',
+    '- Use `num_ctx`.',
+    '',
+    '| Setting | Value |',
+    '| --- | ---: |',
+    '| `a\\|b` | **32768** |',
+  ].join('\n');
+  sessionEvent('turn_started', { text: 'Show recommended settings' });
+  sessionEvent('text_delta', { text: markdown.slice(0, 40) });
+  sessionEvent('text_delta', { text: markdown.slice(40) });
+  sessionEvent('text', { text: markdown });
+  sessionEvent('turn_completed', { status: 'success' });
+  check('prompt-result-markdown', await waitFor(() => js<boolean>(`(() => {
+    const bodies = document.querySelectorAll('.msg.assistant.latest .response-body > .msg-body');
+    const body = bodies[0];
+    return bodies.length === 1 && body.querySelector('p strong')?.textContent === 'Recommended settings' &&
+      body.querySelector('li code')?.textContent === 'num_ctx' &&
+      body.querySelector('thead th')?.textContent === 'Setting' &&
+      body.querySelector('tbody td code')?.textContent === 'a|b' &&
+      body.querySelector('td.md-align-right strong')?.textContent === '32768';
+  })()`), 5000));
+
+  sessionEvent('turn_started', { text: 'Show partial results' });
+  sessionEvent('text_delta', { text: '**Partial result**' });
+  sessionEvent('turn_completed', { status: 'interrupted' });
+  check('interrupted-prompt-result-markdown', await waitFor(() => js<boolean>(
+    `document.querySelector('.msg.assistant.latest .msg-body strong')?.textContent === 'Partial result'`), 5000));
+
   const followupTurn = await req('turn/start', { session_id: sessionId, text: 'Edit hello.txt' });
   const approvalPending = followupTurn.ok && await waitFor(() => js<boolean>(
     `!!document.querySelector('#approval-area button[data-key]')`), 5000);
@@ -781,6 +811,7 @@ async function main(): Promise<void> {
     return inserted && document.querySelectorAll('.transcript .msg.user').length === before;
   })()`);
   check('prompt-suggestion-inserts-draft', offeredFollowup && insertedFollowup);
+  // The runtime can report the same error in an event and the turn outcome.
   const reportTurnError = (message: string) => {
     wc.send('licode:notification', { method: 'session/event', params: { session_id: sessionId, type: 'error', message } });
     wc.send('licode:notification', { method: 'turn/finished', params: { session_id: sessionId, status: 'error', error_message: message } });
@@ -798,18 +829,16 @@ async function main(): Promise<void> {
   reportTurnError(failure);
   check('turn-error-can-repeat-next-turn', await waitFor(async () => (await errorNotices()).filter((message) => message === failure).length === 2, 5000));
   // Activity follows the runtime's events and stops on completion.
-  const activityEvent = (type: string, data: Record<string, unknown> = {}) =>
-    wc.send('licode:notification', { method: 'session/event', params: { session_id: sessionId, type, ...data } });
   const activityLabel = () => js<string | null>(`document.querySelector('.turn-activity .activity-label')?.textContent ?? null`);
-  activityEvent('turn_started', { text: 'Trace permission mode behavior' });
+  sessionEvent('turn_started', { text: 'Trace permission mode behavior' });
   const thinking = await waitFor(async () => (await activityLabel()) === 'Thinking…', 5000);
-  activityEvent('tool_call', { tool: 'Bash', tool_use_id: 'activity-test', input: { command: 'git status', description: 'Tracing permission mode behavior' } });
+  sessionEvent('tool_call', { tool: 'Bash', tool_use_id: 'activity-test', input: { command: 'git status', description: 'Tracing permission mode behavior' } });
   const running = await waitFor(async () => (await activityLabel()) === 'Running command…' && await js<boolean>(
     `document.querySelector('.tool.running .tool-summary')?.textContent === 'Tracing permission mode behavior'`), 5000);
-  activityEvent('tool_result', { tool_use_id: 'activity-test', content: 'Done' });
+  sessionEvent('tool_result', { tool_use_id: 'activity-test', content: 'Done' });
   const resolved = await waitFor(async () => (await activityLabel()) === 'Thinking…' && await js<boolean>(`!document.querySelector('.tool.running')`), 5000);
-  activityEvent('tool_call', { tool: 'Bash', tool_use_id: 'failed-tool' });
-  activityEvent('tool_result', { tool_use_id: 'failed-tool', content: 'Failed', is_error: true });
+  sessionEvent('tool_call', { tool: 'Bash', tool_use_id: 'failed-tool' });
+  sessionEvent('tool_result', { tool_use_id: 'failed-tool', content: 'Failed', is_error: true });
   const toolGroup = '.msg.latest .tool-group.error';
   const grouped = await waitFor(() => js<boolean>(`!!document.querySelector('${toolGroup}')`), 5000);
   check('tool-errors-stay-collapsed-with-scoped-color', grouped && await js<boolean>(`(() => {
@@ -824,7 +853,7 @@ async function main(): Promise<void> {
     failure.querySelector('summary').click();
     return collapsed && colors && details.open && failure.open && !success.open;
   })()`));
-  activityEvent('text_delta', { text: 'Here is what I found.' });
+  sessionEvent('text_delta', { text: 'Here is what I found.' });
   const responding = await waitFor(async () => (await activityLabel()) === 'Responding…', 5000);
   wc.send('licode:notification', { method: 'turn/finished', params: { session_id: sessionId, status: 'interrupted' } });
   const activityStopped = await waitFor(async () => (await activityLabel()) === null, 5000);

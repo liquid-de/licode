@@ -2551,7 +2551,14 @@ function jsonBlock(value: unknown): HTMLElement {
 }
 
 function finishStream(ui: SessionUI): void {
+  if (!ui.stream) return;
+  const { el, text } = ui.stream;
   ui.stream = null;
+  stickToBottom(ui, () => {
+    el.classList.remove('plain', 'streaming');
+    el.replaceChildren(renderMarkdown(text, openLink, copyText));
+    ui.responseText.push(text);
+  });
 }
 
 // The current turn's answer, created at its first text or tool call: the
@@ -2765,11 +2772,15 @@ function onEvent(ui: SessionUI, e: SessionEvent): void {
       break;
     }
     case 'text': {
+      const text = String(e.text ?? '');
+      // Older local and Gemini responses can omit the streamed flag.
+      const replacesPreview = e.streamed ?? (text === ui.stream?.text);
+      const preview = replacesPreview ? ui.stream?.el : undefined;
+      if (!preview) finishStream(ui);
       stickToBottom(ui, () => {
-        const text = String(e.text ?? '');
         const body = h('div', { class: 'msg-body' });
         body.appendChild(renderMarkdown(text, openLink, copyText));
-        if (e.streamed && ui.stream) ui.stream.el.replaceWith(body);
+        if (preview) preview.replaceWith(body);
         else responseBody(ui).appendChild(body);
         ui.responseText.push(text);
         ui.stream = null;
@@ -2885,12 +2896,15 @@ function onEvent(ui: SessionUI, e: SessionEvent): void {
     case 'error':
       noticeTurnError(ui, String(e.message ?? 'Error'));
       break;
+    case 'turn_completed':
+      finishStream(ui);
+      break;
     case 'runtime_exited':
       finishStream(ui);
       finishActivity(ui);
       break;
     default:
-      break; // turn_completed is reported by turn/finished; raw only in the Events view
+      break; // Raw events appear only in the Events view.
   }
   updateActivity(ui);
   updateEmpty(ui);
