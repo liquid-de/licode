@@ -259,8 +259,23 @@ reused for five minutes (until the settings change).
 Licode checks explicit Codex worker model IDs before starting a thread.
 `status` returns the worker's `state`, the last turn's `status` and `result`, and,
 when that turn ended with an error, `error_kind` and `error_message` (for example
-`tool_loop_limit` after 25 tool rounds, or `repeated_tool_call` when a local model
-repeats the same tool call three times in a row).
+`tool_loop_limit` after 25 tool rounds, `repeated_tool_call` when a local model
+repeats the same tool call three times in a row, `context_full` when a local
+model's step used 80% of `num_ctx`, or `verify_failed`). For local models it
+also returns `context_tokens` (prompt plus completion tokens of the last step)
+and `context_limit` (`num_ctx`, when set).
+
+`start` accepts an optional `verify` (a shell command, at most 4096
+characters). After each turn of the worker that was not interrupted, Licode
+runs it with `/bin/sh -c` in the worker's folder and environment, without an
+approval prompt, for at most 10 minutes. If it exits non-zero, its output
+(capped at 6000 characters, start and end kept, redacted) is sent to the
+worker as its next prompt, at most twice per task (never after `context_full`);
+a prompt from anyone else resets the count. After the last failed retry the session's `status` becomes
+`error` with `error_kind: verify_failed`, unless the turn itself already ended
+with an error. While the command runs, `status` reports `state: verifying` and
+queued messages wait. `status` includes `verify: {status, retries, exit_code?,
+output?}`, where `status` is `running`, `retrying`, `passed` or `failed`.
 
 `list` returns the live sessions, including their current model and a
 `saved_id` when they have saved history. `list_saved` returns saved records

@@ -148,6 +148,9 @@ private Q_SLOTS:
     void testOllamaManagerListPullCancelDelete();
     void testRepeatedToolCallGuard();
     void testWorkerPromptOmitsSkills();
+    void testCapToolOutput();
+    void testToolLimits();
+    void testContextFullStopsTurn();
     void testHeadlessLocalCli();
     void testGeminiUsageTracker();
     void testGeminiSessionRequestUsage();
@@ -763,6 +766,175 @@ void TestOpenAICompat::testWorkerPromptOmitsSkills()
     QVERIFY(systemPrompts.at(0).contains(QStringLiteral("Plan before coding.")));
     QVERIFY(systemPrompts.at(1).startsWith(QStringLiteral("Worker rules")));
     QVERIFY(!systemPrompts.at(1).contains(QStringLiteral("<skills>")));
+}
+
+void TestOpenAICompat::testCapToolOutput()
+{
+    QCOMPARE(capToolOutput(QStringLiteral("short"), 10), QStringLiteral("short"));
+    QCOMPARE(capToolOutput(QStringLiteral("exactly10!"), 10), QStringLiteral("exactly10!"));
+    QCOMPARE(capToolOutput(QStringLiteral("abc"), 0), QStringLiteral("[... 3 characters omitted ...]"));
+
+    // Many lines: cuts at line boundaries, keeps start and end, counts exactly.
+    QStringList lines;
+    for (int i = 1; i <= 100; ++i)
+        lines << QStringLiteral("line %1").arg(i, 3, 10, QLatin1Char('0'));
+    const QString text = lines.join(QLatin1Char('\n'));
+    const QString capped = capToolOutput(text, 90);
+    const QStringList out = capped.split(QLatin1Char('\n'));
+    QCOMPARE(out.first(), QStringLiteral("line 001"));
+    QCOMPARE(out.last(), QStringLiteral("line 100"));
+    qsizetype kept = 0;
+    qsizetype omitted = -1;
+    for (const QString &l : out) {
+        if (l.startsWith(QStringLiteral("[... "))) {
+            omitted = l.section(QLatin1Char(' '), 1, 1).toLongLong();
+            continue;
+        }
+        QVERIFY2(l.size() == 8, qPrintable(l)); // whole lines only
+        kept += l.size() + 1;
+    }
+    QVERIFY(kept - 1 <= 90);
+    QCOMPARE(omitted, text.size() - (kept - 1));
+
+    // One long line: plain character cut.
+    const QString longLine(1000, QLatin1Char('x'));
+    const QString cappedLong = capToolOutput(longLine, 30);
+    QVERIFY(cappedLong.startsWith(QString(20, QLatin1Char('x')) + QStringLiteral("\n[... 970 characters omitted ...]\n")));
+    QVERIFY(cappedLong.endsWith(QStringLiteral("\n") + QString(10, QLatin1Char('x'))));
+
+    // Never splits a surrogate pair.
+    QString emoji;
+    for (int i = 0; i < 50; ++i)
+        emoji += QString::fromUtf8("\xF0\x9F\x98\x80");
+    const QString cappedEmoji = capToolOutput(emoji, 31);
+    for (const QString &l : cappedEmoji.split(QLatin1Char('\n'))) {
+        if (!l.isEmpty()) {
+            QVERIFY(!l.front().isLowSurrogate());
+            QVERIFY(!l.back().isHighSurrogate());
+        }
+    }
+}
+
+void TestOpenAICompat::testToolLimits()
+{
+    QTemporaryDir ws;
+    QVERIFY(ws.isValid());
+    auto writeLines = [&](const QString &name, int count) {
+        QFile f(ws.path() + QLatin1Char('/') + name);
+        QVERIFY(f.open(QIODevice::WriteOnly));
+        for (int i = 1; i <= count; ++i)
+            f.write(QByteArrayLiteral("row ") + QByteArray::number(i) + '\n');
+    };
+    writeLines(QStringLiteral("long.txt"), 301);
+    writeLines(QStringLiteral("exact.txt"), 300);
+    writeLines(QStringLiteral("big.txt"), 81);
+    writeLines(QStringLiteral("small.txt"), 80);
+
+    OpenTerminalExecutor executor(OpenTerminalOptions{ws.path(), {}, {}, {}, {}});
+    QSignalSpy spy(&executor, &OpenTerminalExecutor::toolFinished);
+    auto run = [&](const QString &tool, const QJsonObject &args) {
+        executor.executeTool(QStringLiteral("c"), tool, args);
+        if (spy.isEmpty() && !spy.wait(5000))
+            return qMakePair(false, QString());
+        const QList<QVariant> r = spy.takeFirst();
+        return qMakePair(r.at(1).toBool(), r.at(2).toString());
+    };
+    const QJsonObject longFile{{QStringLiteral("path"), QStringLiteral("long.txt")}};
+
+    // No limits: the whole file, and no phantom line after the final newline.
+    auto [ok, out] = run(QStringLiteral("read_file"), longFile);
+    QVERIFY(ok);
+    QVERIFY(out.endsWith(QStringLiteral("301: row 301\n")));
+
+    executor.setLimits(ToolLimits{100000, 300, 80});
+    std::tie(ok, out) = run(QStringLiteral("read_file"), longFile);
+    QVERIFY(out.contains(QStringLiteral("300: row 300\n")));
+    QVERIFY(!out.contains(QStringLiteral("301: ")));
+    QVERIFY(out.endsWith(QStringLiteral("[1 more lines; call read_file with start_line=301 to continue]\n")));
+    std::tie(ok, out) = run(QStringLiteral("read_file"), QJsonObject{{QStringLiteral("path"), QStringLiteral("exact.txt")}});
+    QVERIFY(out.endsWith(QStringLiteral("300: row 300\n")));
+    std::tie(ok, out) = run(QStringLiteral("read_file"), QJsonObject{{QStringLiteral("path"), QStringLiteral("long.txt")},
+                                                                     {QStringLiteral("start_line"), 290}});
+    QVERIFY(out.startsWith(QStringLiteral("290: row 290\n")));
+    QVERIFY(out.endsWith(QStringLiteral("301: row 301\n")));
+    std::tie(ok, out) = run(QStringLiteral("read_file"), QJsonObject{{QStringLiteral("path"), QStringLiteral("long.txt")},
+                                                                     {QStringLiteral("end_line"), 301}});
+    QVERIFY(out.endsWith(QStringLiteral("301: row 301\n")));
+
+    std::tie(ok, out) = run(QStringLiteral("write_file"), QJsonObject{{QStringLiteral("path"), QStringLiteral("big.txt")},
+                                                                      {QStringLiteral("content"), QStringLiteral("x")}});
+    QVERIFY(!ok);
+    QVERIFY(out.contains(QStringLiteral("edit_file")));
+    QFile big(ws.path() + QStringLiteral("/big.txt"));
+    QVERIFY(big.open(QIODevice::ReadOnly));
+    QCOMPARE(big.readAll().count('\n'), 81);
+    std::tie(ok, out) = run(QStringLiteral("write_file"), QJsonObject{{QStringLiteral("path"), QStringLiteral("small.txt")},
+                                                                      {QStringLiteral("content"), QStringLiteral("x")}});
+    QVERIFY(ok);
+    std::tie(ok, out) = run(QStringLiteral("write_file"), QJsonObject{{QStringLiteral("path"), QStringLiteral("new.txt")},
+                                                                      {QStringLiteral("content"), QStringLiteral("x")}});
+    QVERIFY(ok);
+
+    // Output cap applies to every result.
+    executor.setLimits(ToolLimits{200, 0, 0});
+    std::tie(ok, out) = run(QStringLiteral("read_file"), longFile);
+    QVERIFY(out.contains(QStringLiteral("characters omitted")));
+    QVERIFY(out.size() < 300);
+    executor.stop();
+}
+
+void TestOpenAICompat::testContextFullStopsTurn()
+{
+    QTemporaryDir ws;
+    QVERIFY(ws.isValid());
+    MockHttpServer server;
+    QVERIFY(server.start());
+    int chatTurn = 0;
+    server.handler = [&](const MockHttpServer::Request &req, QTcpSocket *sock) {
+        if (req.path == QByteArrayLiteral("/api/tags")) {
+            MockHttpServer::sendJson(sock, 200, QJsonObject{
+                {QStringLiteral("models"), QJsonArray{QJsonObject{{QStringLiteral("name"), QStringLiteral("qwen2.5-coder:7b")}}}},
+            });
+            return;
+        }
+        if (req.path == QByteArrayLiteral("/v1/chat/completions")) {
+            ++chatTurn;
+            MockHttpServer::sendSse(sock, {
+                QByteArrayLiteral("data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"write_file\",\"arguments\":\"{\\\"path\\\":\\\"x.txt\\\",\\\"content\\\":\\\"x\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n"),
+                QByteArrayLiteral("data: {\"choices\":[],\"usage\":{\"prompt_tokens\":790,\"completion_tokens\":10}}\n\n"),
+                QByteArrayLiteral("data: [DONE]\n\n"),
+            });
+            return;
+        }
+        MockHttpServer::sendJson(sock, 404, {{QStringLiteral("error"), QStringLiteral("not found")}});
+    };
+
+    LocalModelParams params;
+    params.numCtx = 1000;
+    OpenAICompatOptions opts;
+    opts.runtime = Runtime::Local;
+    opts.workingDirectory = ws.path();
+    opts.mode = PermissionMode::AcceptEdits;
+    opts.model = QStringLiteral("qwen2.5-coder:7b");
+    opts.localBackend = QStringLiteral("ollama");
+    opts.ollamaUrl = server.baseUrl();
+    opts.baseUrl = server.baseUrl(QStringLiteral("/v1"));
+    opts.localModelParams.insert(QStringLiteral("qwen2.5-coder:7b"), params);
+
+    OpenAICompatSession session(opts);
+    QSignalSpy readySpy(&session, &AgentSession::ready);
+    QSignalSpy finishedSpy(&session, &AgentSession::turnFinished);
+    session.start();
+    QVERIFY(readySpy.wait(5000));
+    QVERIFY(session.sendPrompt(QStringLiteral("write it")));
+    QVERIFY(finishedSpy.wait(5000));
+    const TurnOutcome out = qvariant_cast<TurnOutcome>(finishedSpy.takeFirst().at(0));
+    QCOMPARE(out.status, QStringLiteral("error"));
+    QCOMPARE(out.errorKind, QStringLiteral("context_full"));
+    QVERIFY(out.errorMessage.contains(QStringLiteral("800 of 1000")));
+    QCOMPARE(chatTurn, 1);
+    QVERIFY(!QFile::exists(ws.path() + QStringLiteral("/x.txt")));
+    session.stop();
 }
 
 void TestOpenAICompat::testOllamaManagerListPullCancelDelete()

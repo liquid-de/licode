@@ -51,6 +51,10 @@ struct OpenAICompatOptions {
     std::function<QPair<bool, QString>(const QString &, const QJsonObject &)> imageTool;
 };
 
+// Prompt plus completion tokens of one model step, from OpenAI-style or
+// Ollama-style usage fields; 0 when the backend sent none.
+qint64 usedContextTokens(const QJsonObject &usage);
+
 OpenAICompatOptions openAICompatOptionsFromLaunch(const RuntimeLaunch &launch, PermissionMode mode,
                                                   const QString &model, const QString &systemPrompt,
                                                   bool headless = false);
@@ -125,6 +129,7 @@ private:
     QJsonArray buildRequestMessages() const;
     // Local runtime only: the merged "*" + current-model params for the backend.
     QJsonObject requestParams() const;
+    int contextLimit() const; // the local model's num_ctx, 0 when unknown
     void startModelStep();
     void processNextTool();
     void executeCurrentTool();

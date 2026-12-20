@@ -64,14 +64,29 @@ quint16 pickEphemeralPort()
     return port;
 }
 
-QString truncateOutput(const QString &text)
-{
-    if (text.size() <= kMaxOutputChars)
-        return text;
-    return text.left(kMaxOutputChars) + QStringLiteral("\n... [output truncated]");
-}
-
 } // namespace
+
+QString capToolOutput(const QString &text, qsizetype maxChars)
+{
+    if (text.size() <= maxChars)
+        return text;
+    if (maxChars <= 0)
+        return QStringLiteral("[... %1 characters omitted ...]").arg(text.size());
+    QString head = text.left(maxChars * 2 / 3);
+    QString tail = text.right(maxChars - head.size());
+    if (const qsizetype nl = head.lastIndexOf(QLatin1Char('\n')); nl > 0)
+        head.truncate(nl + 1);
+    if (const qsizetype nl = tail.indexOf(QLatin1Char('\n')); nl >= 0 && nl < tail.size() - 1)
+        tail.remove(0, nl + 1);
+    if (!head.isEmpty() && head.back().isHighSurrogate())
+        head.chop(1);
+    if (!tail.isEmpty() && tail.front().isLowSurrogate())
+        tail.remove(0, 1);
+    const qsizetype omitted = text.size() - head.size() - tail.size();
+    if (!head.isEmpty() && !head.endsWith(QLatin1Char('\n')))
+        head += QLatin1Char('\n');
+    return head + QStringLiteral("[... %1 characters omitted ...]\n").arg(omitted) + tail;
+}
 
 OpenTerminalExecutor::OpenTerminalExecutor(const OpenTerminalOptions &options, QObject *parent)
     : QObject(parent)
@@ -311,7 +326,8 @@ void OpenTerminalExecutor::stop()
 
 void OpenTerminalExecutor::finishTool(const QString &callId, bool ok, const QString &output)
 {
-    const QString redacted = Redactor::redact(truncateOutput(output));
+    const qsizetype limit = m_limits.maxOutputChars > 0 ? qMin(m_limits.maxOutputChars, kMaxOutputChars) : kMaxOutputChars;
+    const QString redacted = Redactor::redact(capToolOutput(output, limit));
     QTimer::singleShot(0, this, [this, callId, ok, redacted] {
         Q_EMIT toolFinished(callId, ok, redacted);
     });
@@ -338,17 +354,27 @@ void OpenTerminalExecutor::executeReadFile(const QString &callId, const QJsonObj
     const QByteArray bytes = file.read(kMaxReadBytes + 1);
     const bool truncated = bytes.size() > kMaxReadBytes;
     const QString text = QString::fromUtf8(truncated ? bytes.left(kMaxReadBytes) : bytes);
-    const QStringList lines = text.split(QLatin1Char('\n'));
+    QStringList lines = text.split(QLatin1Char('\n'));
+    if (lines.size() > 1 && lines.last().isEmpty())
+        lines.removeLast(); // the final newline does not start another line
 
     const int startLine = qMax(1, args.value(QStringLiteral("start_line")).toInt(1));
-    const int endLine = args.contains(QStringLiteral("end_line"))
+    int endLine = args.contains(QStringLiteral("end_line"))
         ? qMin(int(lines.size()), args.value(QStringLiteral("end_line")).toInt(int(lines.size())))
         : int(lines.size());
+    int moreLines = 0;
+    if (m_limits.maxReadLines > 0 && !args.contains(QStringLiteral("start_line"))
+        && !args.contains(QStringLiteral("end_line")) && lines.size() > m_limits.maxReadLines) {
+        endLine = m_limits.maxReadLines;
+        moreLines = int(lines.size()) - endLine;
+    }
 
     QString out;
     for (int i = startLine; i <= endLine && i <= lines.size(); ++i)
         out += QStringLiteral("%1: %2\n").arg(i).arg(lines.at(i - 1));
-    if (truncated)
+    if (moreLines > 0)
+        out += QStringLiteral("[%1 more lines; call read_file with start_line=%2 to continue]\n").arg(moreLines).arg(endLine + 1);
+    else if (truncated)
         out += QStringLiteral("... [file truncated at 256 KB]\n");
     finishTool(callId, true, out);
 }
@@ -469,6 +495,17 @@ void OpenTerminalExecutor::executeWriteFile(const QString &callId, const QJsonOb
     isPathInsideWorkspace(rawPath, &resolved);
 
     const QFileInfo fi(resolved);
+    if (m_limits.maxOverwriteLines > 0 && fi.isFile()) {
+        QFile existing(resolved);
+        if (existing.open(QIODevice::ReadOnly)) {
+            const qsizetype lineCount = existing.read(kMaxReadBytes).count('\n');
+            if (lineCount > m_limits.maxOverwriteLines) {
+                finishTool(callId, false, QStringLiteral("Refused: %1 already has %2 lines. Change existing files with edit_file.")
+                                              .arg(rawPath).arg(lineCount));
+                return;
+            }
+        }
+    }
     if (!QDir().mkpath(fi.path())) {
         finishTool(callId, false, QStringLiteral("Cannot create parent directory for %1").arg(rawPath));
         return;

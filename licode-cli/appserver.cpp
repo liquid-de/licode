@@ -54,6 +54,7 @@
 #include <QTemporaryDir>
 #include <QUrl>
 #include <QThreadPool>
+#include <QProcess>
 #include <QTimer>
 #include <QXmlStreamReader>
 
@@ -419,6 +420,12 @@ struct SessionMailbox {
     QList<QJsonObject> inbox;
 };
 
+// A worker's verify command: its own time limit, the output kept for the
+// worker and for status, and how often a failure goes back to the worker.
+constexpr int kVerifyTimeoutMs = 10 * 60 * 1000;
+constexpr qsizetype kVerifyOutputChars = 6000;
+constexpr int kMaxVerifyRetries = 2;
+
 constexpr auto kSessionActions = "start, models, list, list_saved, close, delete, status, send, receive, publish_image, generate_image, image_status, register or unregister";
 
 struct SessionChange {
@@ -440,6 +447,16 @@ struct ServerSession {
     QString lastStatus;
     QString lastErrorKind;    // why the last turn ended with an error, e.g. "tool_loop_limit"
     QString lastErrorMessage;
+    QJsonObject lastUsage;
+    // Optional `verify` from session start: run after each turn; a failure goes
+    // back to the worker as its next prompt, at most kMaxVerifyRetries times.
+    QString verifyCommand;
+    QString verifyStatus; // "", "running", "retrying", "passed" or "failed"
+    QString verifyOutput;
+    int verifyExitCode = 0;
+    int verifyRetries = 0;
+    bool verifyRetryTurn = false;
+    std::unique_ptr<QProcess> verifyProcess;
     QList<QJsonObject> inbox;
     QMap<QString, SessionMailbox> subagents;
     RuntimeLaunch launch;
@@ -945,6 +962,27 @@ private:
                 status.insert(QStringLiteral("error_kind"), target.lastErrorKind);
             if (!target.lastErrorMessage.isEmpty())
                 status.insert(QStringLiteral("error_message"), target.lastErrorMessage);
+            if (target.verifyProcess)
+                status.insert(QStringLiteral("state"), QStringLiteral("verifying"));
+            if (!target.verifyCommand.isEmpty()) {
+                QJsonObject verify{{QStringLiteral("status"), target.verifyStatus},
+                                   {QStringLiteral("retries"), target.verifyRetries}};
+                if (target.verifyStatus == QLatin1String("passed") || target.verifyStatus == QLatin1String("failed")
+                    || target.verifyStatus == QLatin1String("retrying")) {
+                    verify.insert(QStringLiteral("exit_code"), target.verifyExitCode);
+                    verify.insert(QStringLiteral("output"), target.verifyOutput);
+                }
+                status.insert(QStringLiteral("verify"), verify);
+            }
+            if (target.launch.runtime == Runtime::Local) {
+                if (const qint64 used = usedContextTokens(target.lastUsage); used > 0)
+                    status.insert(QStringLiteral("context_tokens"), used);
+                const auto &params = target.launch.config.localModelParams;
+                const LocalModelParams merged = mergeLocalModelParams(params.value(QStringLiteral("*")),
+                                                                      params.value(target.agent->model()));
+                if (merged.numCtx)
+                    status.insert(QStringLiteral("context_limit"), *merged.numCtx);
+            }
             return status;
         }
         if (action != QLatin1String("start"))
@@ -972,7 +1010,9 @@ private:
         // ever chosen by the person, per session.
         const PermissionMode inherited = source->agent->mode();
         options.insert(QStringLiteral("mode"), permissionModeName(inherited == PermissionMode::Bypass ? PermissionMode::AcceptEdits : inherited));
+        const QString verify = p.string("verify", false, 4096).trimmed();
         ServerSession &created = prepareSession({options}, source->id);
+        created.verifyCommand = verify;
         publishState(created);
         created.agent->start();
         return QJsonObject{{QStringLiteral("session_id"), created.id}};
@@ -990,7 +1030,8 @@ private:
 
     void deliverSessionMessage(ServerSession &s)
     {
-        if (m_quitting || s.inbox.isEmpty() || s.agent->state() != AgentSession::State::Idle || !s.agent->openApprovals().isEmpty())
+        if (m_quitting || s.inbox.isEmpty() || s.verifyProcess || s.agent->state() != AgentSession::State::Idle
+            || !s.agent->openApprovals().isEmpty())
             return;
         const QJsonObject message = s.inbox.first();
         if (s.agent->sendPrompt(sessionMessagePrompt(message), attachmentsParam({message})))
@@ -2119,12 +2160,12 @@ private:
                     "Always include the word \"session\"; never run bare licode or licode -p, which start a new nested run. "
                     "Example: '%1' session '{\"action\":\"list\"}' (shorthand: '%1' session list). Report only what the command prints. "
                     "Pass these instructions to runtime subagents that need the session commands. "
-                    "Actions: {\"action\":\"start\",\"prompt\":\"task\"} launches a nested session in your project; optional directory (absolute), scratch, runtime, model, effort, parent_session_id (empty for top-level). "
+                    "Actions: {\"action\":\"start\",\"prompt\":\"task\"} launches a nested session in your project; optional directory (absolute), scratch, runtime, model, effort, parent_session_id (empty for top-level), and verify: a sh command Licode runs in the worker's folder after each of its turns; a failure goes back to the worker at most twice. "
                     "Before specifying a model, run {\"action\":\"models\",\"runtime\":\"codex\"} for Codex or use \"claude\" for Claude. Use a returned model value, or omit model to use the runtime default. "
                     "{\"action\":\"list\"} lists live desktop sessions including your own (self=true), with their model and saved_id; optionally filter by absolute directory. "
                     "{\"action\":\"list_saved\",\"directory\":\"/absolute/path\"} lists saved records for that folder. {\"action\":\"close\",\"session_id\":\"s2\"} closes a live session and keeps its saved history. "
                     "{\"action\":\"delete\",\"id\":\"saved-record-id\"} deletes saved history and its runtime transcript and closes any associated live session. Close acts immediately; delete waits for desktop confirmation. Use only for user-requested changes, and handle your own session last because closing it stops your turn. "
-                    "{\"action\":\"status\",\"session_id\":\"s2\"} returns your worker's state and latest result; {\"action\":\"send\",\"session_id\":\"s2\",\"text\":\"follow-up\"} messages any session, including parents, siblings and other workers. Messages start a turn when idle or queue while busy. {\"action\":\"receive\"} reads and removes the oldest queued message during your turn (null when empty). Unread messages start a turn when you become idle. Runtime subagents can register a separate inbox with {\"action\":\"register\",\"label\":\"your name\"}; pass its returned agent_id on send and receive. To address a registered subagent, use its session_id and recipient_agent_id from list. Poll receive for your inbox; unregister with your agent_id when finished. "
+                    "{\"action\":\"status\",\"session_id\":\"s2\"} returns your worker's state (verifying while verify runs), latest result, error_kind, the verify outcome and, for local models, context_tokens and context_limit; {\"action\":\"send\",\"session_id\":\"s2\",\"text\":\"follow-up\"} messages any session, including parents, siblings and other workers. Messages start a turn when idle or queue while busy. {\"action\":\"receive\"} reads and removes the oldest queued message during your turn (null when empty). Unread messages start a turn when you become idle. Runtime subagents can register a separate inbox with {\"action\":\"register\",\"label\":\"your name\"}; pass its returned agent_id on send and receive. To address a registered subagent, use its session_id and recipient_agent_id from list. Poll receive for your inbox; unregister with your agent_id when finished. "
                     "{\"action\":\"publish_image\",\"path\":\"path/to/image.png\",\"caption\":\"Short description\"} displays an existing PNG, JPEG, WebP, GIF or SVG inline in this chat. Relative paths resolve in the command's working directory. "
                     "{\"action\":\"generate_image\",\"prompt\":\"Describe the image\",\"caption\":\"Short description\"} requests a generated image from the configured provider and displays it inline when ready. "
                     "Use generate_image for AI-generated images so the user's configured image provider is used. Use publish_image for images made by code. "
@@ -2257,6 +2298,11 @@ private:
                 s->lastStatus.clear();
                 s->lastErrorKind.clear();
                 s->lastErrorMessage.clear();
+                if (!std::exchange(s->verifyRetryTurn, false)) {
+                    s->verifyRetries = 0;
+                    s->verifyStatus.clear();
+                    s->verifyOutput.clear();
+                }
                 publishState(*s);
             }
         });
@@ -2274,8 +2320,11 @@ private:
                 s->lastStatus = o.status;
                 s->lastErrorKind = o.errorKind;
                 s->lastErrorMessage = o.errorMessage;
+                s->lastUsage = o.usage;
                 if (s->saved)
                     savedTurnFinished(*s);
+                if (!s->verifyCommand.isEmpty() && o.status != QLatin1String("interrupted"))
+                    startVerify(*s);
                 publishState(*s);
                 QTimer::singleShot(0, s->agent.get(), [this, find] {
                     if (ServerSession *recipient = find())
@@ -2551,8 +2600,100 @@ private:
         notify(QStringLiteral("session/closed"), {{QStringLiteral("session_id"), id}});
     }
 
+    void cancelVerify(ServerSession &s)
+    {
+        if (!s.verifyProcess)
+            return;
+        s.verifyProcess->disconnect(this);
+        s.verifyProcess->kill();
+        s.verifyProcess->waitForFinished(1000);
+        s.verifyProcess.reset();
+        if (s.verifyStatus == QLatin1String("running"))
+            s.verifyStatus.clear();
+    }
+
+    // Runs the session's verify command in its folder. Pass: done. Fail: the
+    // output goes back to the worker, or after kMaxVerifyRetries the turn's
+    // status becomes error/verify_failed.
+    void startVerify(ServerSession &s)
+    {
+        cancelVerify(s);
+        s.verifyStatus = QStringLiteral("running");
+        auto *proc = new QProcess;
+        s.verifyProcess.reset(proc);
+        proc->setWorkingDirectory(s.launch.project.launchDir);
+        proc->setProcessEnvironment(s.launch.environment.environment);
+        proc->setProcessChannelMode(QProcess::MergedChannels);
+        const QString id = s.id;
+        auto output = std::make_shared<QByteArray>();
+        auto timedOut = std::make_shared<bool>(false);
+        connect(proc, &QProcess::readyRead, this, [proc, output] {
+            output->append(proc->readAll());
+            constexpr qsizetype kKeep = 256 * 1024; // the end matters most
+            if (output->size() > 2 * kKeep)
+                output->remove(0, output->size() - kKeep);
+        });
+        QTimer::singleShot(kVerifyTimeoutMs, proc, [proc, timedOut] {
+            *timedOut = true;
+            proc->kill();
+        });
+        auto done = [this, id, proc, output, timedOut](bool passed, int exitCode, const QString &note) {
+            auto it = m_sessions.find(id);
+            if (m_quitting || it == m_sessions.end() || it->second->verifyProcess.get() != proc)
+                return;
+            ServerSession &s = *it->second;
+            output->append(proc->readAll());
+            s.verifyProcess.release()->deleteLater();
+            QString text = QString::fromUtf8(*output);
+            if (!note.isEmpty())
+                text += (text.isEmpty() || text.endsWith(QLatin1Char('\n')) ? QString() : QStringLiteral("\n")) + note;
+            s.verifyOutput = Redactor::redact(capToolOutput(text, kVerifyOutputChars));
+            s.verifyExitCode = exitCode;
+            if (passed) {
+                s.verifyStatus = QStringLiteral("passed");
+            } else if (s.verifyRetries < kMaxVerifyRetries && s.lastErrorKind != QLatin1String("context_full")
+                       && s.agent && s.agent->state() == AgentSession::State::Idle
+                       && s.agent->openApprovals().isEmpty()) {
+                s.verifyStatus = QStringLiteral("retrying");
+                s.verifyRetryTurn = true;
+                ++s.verifyRetries;
+                const QString prompt = QStringLiteral("VERIFY failed (exit code %1): %2\n\nOutput:\n%3\n\n"
+                                                      "Fix only your own change, then run VERIFY again and reply in the required format.")
+                                           .arg(exitCode).arg(s.verifyCommand, s.verifyOutput);
+                if (s.agent->sendPrompt(prompt)) {
+                    publishState(s);
+                    return;
+                }
+                s.verifyRetryTurn = false;
+                --s.verifyRetries;
+                s.verifyStatus = QStringLiteral("failed");
+            } else {
+                s.verifyStatus = QStringLiteral("failed");
+            }
+            if (s.verifyStatus == QLatin1String("failed") && s.lastStatus != QLatin1String("error")) {
+                s.lastStatus = QStringLiteral("error");
+                s.lastErrorKind = QStringLiteral("verify_failed");
+                s.lastErrorMessage = QStringLiteral("VERIFY failed with exit code %1 after %2 retries").arg(exitCode).arg(s.verifyRetries);
+            }
+            publishState(s);
+            deliverSessionMessage(s);
+        };
+        connect(proc, &QProcess::finished, this, [done, timedOut](int exitCode, QProcess::ExitStatus status) {
+            if (*timedOut)
+                done(false, -1, QStringLiteral("[verify timed out after %1 seconds]").arg(kVerifyTimeoutMs / 1000));
+            else
+                done(status == QProcess::NormalExit && exitCode == 0, status == QProcess::NormalExit ? exitCode : -1, {});
+        });
+        connect(proc, &QProcess::errorOccurred, this, [done](QProcess::ProcessError error) {
+            if (error == QProcess::FailedToStart)
+                done(false, -1, QStringLiteral("[verify could not start]"));
+        });
+        proc->start(QStringLiteral("/bin/sh"), {QStringLiteral("-c"), s.verifyCommand});
+    }
+
     void stopAgent(ServerSession &s)
     {
+        cancelVerify(s);
         if (s.edit)
             finishEdit(s, QStringLiteral("Session closed during rewind"));
         cancelSessionChange(s.id);
@@ -3326,6 +3467,8 @@ private:
         if (m_input)
             m_input->setEnabled(false);
         m_workers.clear();
+        for (auto &[id, s] : m_sessions)
+            cancelVerify(*s);
         // Stop every runtime: close its stdin, wait briefly, then kill.
         QList<AgentSession *> running;
         for (auto &[id, s] : m_sessions) {

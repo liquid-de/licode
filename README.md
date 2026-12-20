@@ -327,6 +327,16 @@ require desktop confirmation.
 Local-model workers get a lean system prompt to save context: their
 configured system prompt and project instructions, but no session commands,
 skills or image tools.
+
+`start` takes an optional `verify` shell command. Licode runs it in the
+worker's folder after each worker turn. On failure it sends the output back
+to the worker, at most twice, then reports `error_kind: verify_failed`.
+`status` shows `state: verifying` while it runs and a `verify` object with
+the outcome:
+
+```sh
+licode session '{"action":"start","runtime":"local","model":"gemma4:12b","prompt":"TASK BRIEF ...","verify":"cmake --build build --target test_x && build/bin/test_x"}'
+```
 See [agent-launched sessions](docs/app-server.md#agent-launched-sessions).
 
 ### Interactive terminal
@@ -575,6 +585,13 @@ With the Ollama backend (OpenAI-compatible `/v1`), `top_k`, `min_p`,
 Modelfile instead. Changes apply to new sessions. A local model that repeats
 the same tool call gets a warning, and on the third identical call in a row
 the turn stops with `repeated_tool_call`.
+
+Local models also get smaller tool results: each result is capped at about a
+sixteenth of `num_ctx` (8000 characters when unset), keeping its start and end;
+`read_file` without a range returns at most 300 lines; and `write_file` refuses
+to replace an existing file of more than 80 lines (use `edit_file`). When a
+step has used 80% of `num_ctx`, the turn stops with `context_full` instead of
+letting the backend silently drop the start of the conversation.
 
 `settings.json` (every key optional):
 

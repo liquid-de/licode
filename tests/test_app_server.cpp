@@ -801,6 +801,85 @@ private Q_SLOTS:
         QCOMPARE(command(listSaved).value(QStringLiteral("result")).toArray().size(), 0);
     }
 
+    void workerVerify()
+    {
+        Server s(fixture(synthetic("synthetic-interactive.jsonl")));
+        s.writeFakeCodex({});
+        QVERIFY(s.initialize());
+        QVERIFY(s.start().contains(QStringLiteral("result")));
+        QVERIFY(s.waitState("idle"));
+        s.result(QStringLiteral("turn/start"), {{QStringLiteral("session_id"), QStringLiteral("s1")},
+                                                {QStringLiteral("text"), QStringLiteral("delegate")}});
+        QVERIFY(s.waitMethod("approval/requested")); // keeps s1's turn active
+        QProcessEnvironment env = s.sb.env();
+        for (const QJsonObject &line : s.sb.fakeLog()) {
+            const QJsonObject runtimeEnv = line.value(QStringLiteral("env")).toObject();
+            for (const QString &key : {QStringLiteral("LICODE_SESSION_SOCKET"), QStringLiteral("LICODE_SESSION_CAPABILITY")}) {
+                if (runtimeEnv.contains(key))
+                    env.insert(key, runtimeEnv.value(key).toString());
+            }
+        }
+        auto command = [&](const QJsonObject &request) {
+            QProcess client;
+            client.setProcessEnvironment(env);
+            client.start(testutil::licode(), {QStringLiteral("session"), QString::fromUtf8(QJsonDocument(request).toJson(QJsonDocument::Compact))});
+            if (!client.waitForFinished(20000))
+                return QJsonObject();
+            return QJsonDocument::fromJson(client.readAllStandardOutput()).object();
+        };
+        const QString project = s.sb.root.filePath(QStringLiteral("verify-project"));
+        QVERIFY(QDir().mkpath(project + QStringLiteral("/.git")));
+        auto startWorker = [&](const QString &verify) {
+            const auto started = command({{QStringLiteral("action"), QStringLiteral("start")},
+                                          {QStringLiteral("runtime"), QStringLiteral("codex")},
+                                          {QStringLiteral("model"), QStringLiteral("gpt-fake-mini")},
+                                          {QStringLiteral("directory"), project},
+                                          {QStringLiteral("prompt"), QStringLiteral("worker task")},
+                                          {QStringLiteral("verify"), verify}});
+            return started.value(QStringLiteral("result")).toObject().value(QStringLiteral("session_id")).toString();
+        };
+        auto waitVerify = [&](const QString &id, const QString &want) {
+            QJsonObject status;
+            for (int i = 0; i < 200; ++i) {
+                status = command({{QStringLiteral("action"), QStringLiteral("status")}, {QStringLiteral("session_id"), id}})
+                             .value(QStringLiteral("result")).toObject();
+                if (status.value(QStringLiteral("verify")).toObject().value(QStringLiteral("status")) == want
+                    && status.value(QStringLiteral("state")) == QLatin1String("idle"))
+                    return status;
+                QTest::qWait(100);
+            }
+            qWarning() << status;
+            return QJsonObject();
+        };
+
+        const QString passing = startWorker(QStringLiteral("test -d .git && echo all good"));
+        QVERIFY(!passing.isEmpty());
+        const QJsonObject passed = waitVerify(passing, QStringLiteral("passed"));
+        QCOMPARE(passed.value(QStringLiteral("status")).toString(), QStringLiteral("success"));
+        QCOMPARE(passed.value(QStringLiteral("verify")).toObject().value(QStringLiteral("retries")).toInt(), 0);
+        QVERIFY(passed.value(QStringLiteral("verify")).toObject().value(QStringLiteral("output")).toString().contains(QStringLiteral("all good")));
+
+        const QString failing = startWorker(QStringLiteral("echo broken build; exit 3"));
+        QVERIFY(!failing.isEmpty());
+        const QJsonObject failed = waitVerify(failing, QStringLiteral("failed"));
+        QCOMPARE(failed.value(QStringLiteral("status")).toString(), QStringLiteral("error"));
+        QCOMPARE(failed.value(QStringLiteral("error_kind")).toString(), QStringLiteral("verify_failed"));
+        const QJsonObject verify = failed.value(QStringLiteral("verify")).toObject();
+        QCOMPARE(verify.value(QStringLiteral("retries")).toInt(), 2);
+        QCOMPARE(verify.value(QStringLiteral("exit_code")).toInt(), 3);
+        QVERIFY(verify.value(QStringLiteral("output")).toString().contains(QStringLiteral("broken build")));
+        // The worker got the original task plus two retry prompts with the output.
+        int retryPrompts = 0;
+        for (const auto &request : s.sb.codexRequests()) {
+            if (request.value(QStringLiteral("method")) != QLatin1String("turn/start"))
+                continue;
+            const QString input = QString::fromUtf8(QJsonDocument(request.value(QStringLiteral("params")).toObject()).toJson());
+            if (input.contains(QStringLiteral("VERIFY failed (exit code 3)")) && input.contains(QStringLiteral("broken build")))
+                ++retryPrompts;
+        }
+        QCOMPARE(retryPrompts, 2);
+    }
+
     void turnApprovalModelAndMode()
     {
         Server s(fixture(synthetic("synthetic-interactive.jsonl")));
