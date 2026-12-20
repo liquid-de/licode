@@ -69,6 +69,8 @@ struct Approval {
     // Suggestions Licode does not offer, described for the card. Redacted.
     QStringList otherSuggestions;
     bool requiresUserInteraction = false; // e.g. ExitPlanMode, AskUserQuestion
+    // ExitPlanMode: the mode the session was in before Plan, offered first.
+    std::optional<PermissionMode> modeBeforePlan;
 };
 
 bool isQuestionRequest(const Approval &approval);
@@ -201,8 +203,11 @@ public:
     virtual bool requestCompact(QString *error) = 0;
     // Answers an open approval. Answers for a closed request, and question
     // answers that don't fit the request, are dropped: false, nothing sent.
+    // `message` goes back to the runtime with a denial (e.g. plan feedback);
+    // runtimes without that ignore it.
     virtual bool answer(const QString &requestId, ApprovalChoice choice,
-                        PermissionMode mode = PermissionMode::Manual, const QJsonArray &answers = {}) = 0;
+                        PermissionMode mode = PermissionMode::Manual, const QJsonArray &answers = {},
+                        const QString &message = {}) = 0;
     // Busy: stop the turn and cancel its open approvals. Again: stop the runtime.
     virtual void interrupt() = 0;
     virtual bool requestModel(const QString &value, QString *error) = 0;

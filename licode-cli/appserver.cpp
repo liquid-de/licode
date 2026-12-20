@@ -982,7 +982,7 @@ private:
 
     void deliverSessionMessage(ServerSession &s)
     {
-        if (m_quitting || s.inbox.isEmpty() || s.agent->state() != AgentSession::State::Idle)
+        if (m_quitting || s.inbox.isEmpty() || s.agent->state() != AgentSession::State::Idle || !s.agent->openApprovals().isEmpty())
             return;
         const QJsonObject message = s.inbox.first();
         if (s.agent->sendPrompt(sessionMessagePrompt(message), attachmentsParam({message})))
@@ -2280,8 +2280,14 @@ private:
             notify(QStringLiteral("approval/closed"), {{QStringLiteral("session_id"), id},
                                                        {QStringLiteral("request_id"), requestId},
                                                        {QStringLiteral("reason"), reason}});
-            if (ServerSession *s = find())
+            if (ServerSession *s = find()) {
                 publishState(*s);
+                if (!s->inbox.isEmpty() && s->agent->state() == AgentSession::State::Idle)
+                    QTimer::singleShot(0, s->agent.get(), [this, find] {
+                        if (ServerSession *recipient = find())
+                            deliverSessionMessage(*recipient);
+                    });
+            }
         });
         auto changed = [this, find] {
             if (ServerSession *s = find()) {
@@ -3015,8 +3021,12 @@ private:
         const QJsonArray answers = p.o.value(QStringLiteral("answers")).toArray();
         if (isQuestionRequest(*open) && *choice == ApprovalChoice::Allow && !questionAnswers(*open, answers))
             Params::bad(QStringLiteral("Provide a valid answer for each question"));
-        if (!s.agent->answer(requestId, option->choice, option->mode, answers))
-            Params::bad(QStringLiteral("Provide a valid answer for each question"));
+        // Feedback for the runtime, with a denial only (e.g. how to revise a plan).
+        const QString message = p.string("message", false, 20000);
+        if (!message.isEmpty() && option->choice != ApprovalChoice::Deny)
+            Params::bad(QStringLiteral("\"message\" is only accepted with \"deny\""));
+        if (!s.agent->answer(requestId, option->choice, option->mode, answers, message))
+            Params::bad(QStringLiteral("Provide a valid answer for the request"));
         return QJsonObject{{QStringLiteral("decision"), approvalChoiceName(option->choice)}};
     }
 

@@ -170,6 +170,7 @@ export const BRIDGE_METHODS: Record<string, Record<string, Field>> = {
     decision: { type: 'string', required: true, values: ['allow', 'deny', 'allow_and_switch_mode'] },
     mode: { type: 'string', values: MODES },
     answers: { type: 'answers' },
+    message: { type: 'string', max: 20000 },
   },
   'diff/get': { session_id: SESSION_ID, view: { type: 'string', values: ['session', 'working_tree'] } },
   // The session panel. Files are named by the server's ids, never by path;

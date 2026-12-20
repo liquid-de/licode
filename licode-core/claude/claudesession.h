@@ -62,7 +62,8 @@ public:
     bool requestCompact(QString *error) override;
     // Answers an open approval. `mode` is used with AllowAndSwitchMode.
     // Answers for a request that is no longer open are dropped.
-    bool answer(const QString &requestId, ApprovalChoice choice, PermissionMode mode = PermissionMode::Manual, const QJsonArray &answers = {}) override;
+    bool answer(const QString &requestId, ApprovalChoice choice, PermissionMode mode = PermissionMode::Manual, const QJsonArray &answers = {},
+                const QString &message = {}) override;
     // Busy: ask Claude to stop the turn and cancel its open approvals.
     // Interrupting, or no result within the grace period: stop the runtime.
     void interrupt() override;
@@ -139,6 +140,8 @@ private:
     // Set while an approved plan may switch Claude out of Plan mode: the
     // mode the person chose to continue in.
     std::optional<PermissionMode> m_planExitTarget;
+    // The mode /plan switched away from; an approved plan offers it first.
+    std::optional<PermissionMode> m_modeBeforePlan;
     // A mode the person chose on an approval card, applied when the turn ends.
     std::optional<PermissionMode> m_modeAfterTurn;
     QString m_model;

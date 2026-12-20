@@ -103,6 +103,7 @@ interface SessionUI {
   sendingPrompt: QueuedPrompt | null;
   interruptingForPrompt: boolean;
   submittingDraft: boolean;
+  answeringPlan?: boolean;
   // Pasted pictures and files waiting in the composer.
   attachments: PromptAttachment[];
   outgoing: QueuedPrompt[];
@@ -2183,7 +2184,8 @@ function removeQueuedPrompt(ui: SessionUI, prompt: QueuedPrompt): void {
 }
 
 async function drainPromptQueue(ui: SessionUI): Promise<void> {
-  if (ui.snap.state !== 'idle' || ui.editor?.sending || ui.sendingPrompt || ui.interruptingForPrompt || serverDown) return;
+  if (ui.snap.state !== 'idle' || ui.editor?.sending || ui.sendingPrompt || ui.interruptingForPrompt
+      || ui.approvals.length || ui.answeringPlan || serverDown) return;
   const prompt = ui.promptQueue[0];
   if (!prompt || prompt.error) return;
   const snapshot = ui.snap;
@@ -3175,6 +3177,62 @@ function renderQuestions(ui: SessionUI, a: Approval, questions: UserQuestion[], 
     h('div', { class: 'button-row' }, skip, submit)));
 }
 
+// A plan to review: approve and pick the mode to continue in, or send
+// feedback and keep planning. Keyed like a question card so a re-render
+// keeps the typed feedback.
+function renderPlanApproval(ui: SessionUI, a: Approval, area: HTMLElement): void {
+  const send = async (o: ApprovalOption, message?: string) => {
+    if (ui.answeringPlan) return;
+    ui.answeringPlan = true;
+    const params: Record<string, unknown> = { session_id: ui.snap.session_id, request_id: a.request_id, decision: o.decision };
+    if (o.mode) params.mode = o.mode;
+    if (message) params.message = message;
+    const r = await call('approval/answer', params);
+    ui.answeringPlan = false;
+    if (!r.ok) notice(ui, 'error', `Plan: ${errorText(r.error)}`);
+    void drainPromptQueue(ui);
+  };
+  const capital = (t: string) => t.charAt(0).toUpperCase() + t.slice(1);
+  const approve = a.options.filter((o) => o.decision !== 'deny');
+  const keep = a.options.find((o) => o.decision === 'deny');
+  const plan = typeof a.input.plan === 'string' ? a.input.plan : '';
+  const feedback = h('textarea', { class: 'plan-feedback', 'aria-label': 'Plan feedback' });
+  feedback.rows = 1;
+  feedback.placeholder = `Tell ${rt(ui)} what to change…`;
+  const revise = keep
+    ? h('button', { 'data-key': keep.key, tooltip: `Shortcut: ${keep.key}`, onclick: () => void send(keep, feedback.value.trim()) },
+      h('kbd', null, keep.key), ' ', 'Keep planning')
+    : null;
+  feedback.addEventListener('input', () => {
+    if (revise) revise.lastChild!.textContent = feedback.value.trim() ? 'Revise plan' : 'Keep planning';
+  });
+  feedback.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' && (e.ctrlKey || e.metaKey) && keep && feedback.value.trim()) {
+      e.preventDefault();
+      void send(keep, feedback.value.trim());
+    }
+  });
+  const buttons = approve.map((o, i) =>
+    h('button', { class: i === 0 ? 'primary' : '', 'data-key': o.key, tooltip: `Shortcut: ${o.key}`, onclick: () => void send(o) },
+      h('kbd', null, o.key), ' ', capital(o.label)));
+  const card = h(
+    'section',
+    { class: 'approval plan-card', 'data-question-id': a.request_id, role: 'alertdialog', 'aria-label': `${rt(ui)} has a plan ready`, tabindex: -1 },
+    h('div', { class: 'approval-title' }, icon('note'), h('strong', null, 'Plan ready for review'),
+      h('span', { class: 'muted small' }, 'Approve to start implementing')),
+    h(
+      'div',
+      { class: 'approval-body' },
+      plan ? h('div', { class: 'plan' }, renderMarkdown(plan, openLink)) : jsonBlock(a.input),
+      ui.approvals.length > 1 ? h('div', { class: 'muted small' }, `${ui.approvals.length - 1} more waiting`) : null,
+    ),
+    keep ? h('div', { class: 'plan-revise' }, feedback, revise) : null,
+    h('div', { class: 'button-row' }, ...buttons),
+  );
+  area.appendChild(card);
+  if (!dialogEl.open) card.focus();
+}
+
 function renderApproval(ui: SessionUI): void {
   const area = document.getElementById('approval-area');
   if (!area || ui.snap.session_id !== current) return;
@@ -3187,6 +3245,10 @@ function renderApproval(ui: SessionUI): void {
   const questions = isQuestion ? answerableQuestions(a) : null;
   if (questions) {
     renderQuestions(ui, a, questions, area);
+    return;
+  }
+  if (a.tool === 'ExitPlanMode') {
+    renderPlanApproval(ui, a, area);
     return;
   }
   const answer = async (o: ApprovalOption) => {

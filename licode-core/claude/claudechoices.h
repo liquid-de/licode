@@ -26,7 +26,8 @@ struct ApprovalOption {
 };
 
 // The answers Licode offers for a request:
-//  - ExitPlanMode: approve and continue in Manual, or in Accept edits, or keep planning;
+//  - ExitPlanMode: approve and continue in the mode from before Plan ('y'),
+//    or in Auto, Accept edits or Manual; or keep planning (with feedback);
 //  - AskUserQuestion: decline only (answering it through the approval is not verified);
 //  - otherwise allow, deny and, when Claude suggests a session mode Licode can
 //    honour, allow and switch to it after the turn.

@@ -96,7 +96,8 @@ public:
     bool canRewind() const override { return m_options.persistThread; }
     bool rewindToTurn(int turn, QString *error) override;
     bool requestCompact(QString *error) override;
-    bool answer(const QString &requestId, ApprovalChoice choice, PermissionMode mode = PermissionMode::Manual, const QJsonArray &answers = {}) override;
+    bool answer(const QString &requestId, ApprovalChoice choice, PermissionMode mode = PermissionMode::Manual, const QJsonArray &answers = {},
+                const QString &message = {}) override;
     void interrupt() override;
     bool requestModel(const QString &value, QString *error) override;
     bool requestMode(PermissionMode mode, QString *error) override;
@@ -121,8 +122,13 @@ Q_SIGNALS:
     void imageGenerated(const QJsonObject &item);
 
 private:
+    // After a Plan turn that delivered a plan: an ExitPlanMode-style
+    // approval, answered between turns.
+    void requestPlanReview();
+    bool answerPlanReview(const QString &requestId, ApprovalChoice choice, PermissionMode mode, const QString &message);
+
     struct OpenRequest {
-        QJsonValue rpcId;     // the server request's id, echoed in the reply
+        QJsonValue rpcId;     // the server request's id, echoed in the reply; null for a plan review
         QString method;
         QString turnId;
         Approval approval;
@@ -187,6 +193,8 @@ private:
     void indexEvent(const Event &event) override;
     int m_rewindTurn = 0;
     bool m_indexTurn = false;
+    // The mode /plan switched away from; an approved plan offers it first.
+    std::optional<PermissionMode> m_modeBeforePlan;
     int m_turnDenials = 0;
     bool m_interruptRequested = false;
     bool m_compactionRequested = false;

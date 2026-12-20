@@ -7,6 +7,7 @@
 
 #include "codex/codexprobe.h"
 #include "codex/codexprotocol.h"
+#include "claude/claudechoices.h"
 #include "codex/codexsession.h"
 #include "codex/codexversion.h"
 #include "runtimeversion.h"
@@ -420,6 +421,75 @@ private Q_SLOTS:
             QCOMPARE(turn.value(QStringLiteral("collaborationMode")).toObject().value(QStringLiteral("mode")).toString(), QString::fromLatin1(check.collaboration));
         }
         session.stop();
+    }
+
+    void planReviewRevisesThenImplements()
+    {
+        Sandbox sb;
+        CodexSession s(fakeOptions(sb, synthetic("synthetic-plan-codex.jsonl")));
+        QList<Approval> approvals;
+        QStringList closed;
+        int finished = 0;
+        QList<qsizetype> reviewsAtTurnEnd;
+        connect(&s, &AgentSession::approvalRequested, this, [&](const Approval &a) { approvals << a; });
+        connect(&s, &AgentSession::approvalClosed, this, [&](const QString &id, const QString &) { closed << id; });
+        connect(&s, &AgentSession::turnFinished, this, [&](const TurnOutcome &) {
+            ++finished;
+            reviewsAtTurnEnd << s.openApprovals().size();
+        });
+        s.start();
+        QVERIFY(waitFor([&] { return s.state() == AgentSession::State::Idle; }));
+        QString error;
+        QVERIFY2(s.requestMode(PermissionMode::Auto, &error), qPrintable(error));
+        QVERIFY2(s.requestMode(PermissionMode::Plan, &error), qPrintable(error));
+        auto lastTurn = [&] {
+            QJsonObject turn;
+            for (const QJsonObject &request : sb.codexRequests()) {
+                if (request.value(QStringLiteral("method")) == QLatin1String("turn/start"))
+                    turn = request.value(QStringLiteral("params")).toObject();
+            }
+            return turn;
+        };
+        auto lastText = [&] {
+            const QJsonArray input = lastTurn().value(QStringLiteral("input")).toArray();
+            return input.last().toObject().value(QStringLiteral("text")).toString();
+        };
+        auto collaboration = [&] {
+            return lastTurn().value(QStringLiteral("collaborationMode")).toObject().value(QStringLiteral("mode")).toString();
+        };
+
+        QVERIFY(s.sendPrompt(QStringLiteral("plan it")));
+        QVERIFY(waitFor([&] { return approvals.size() == 1; }));
+        QCOMPARE(s.state(), AgentSession::State::Idle);
+        const Approval first = approvals.first();
+        QCOMPARE(first.tool, QStringLiteral("ExitPlanMode"));
+        QCOMPARE(first.modeBeforePlan, std::optional<PermissionMode>(PermissionMode::Auto));
+        QVERIFY(first.input.value(QStringLiteral("plan")).toString().contains(QStringLiteral("hello.txt")));
+        QCOMPARE(s.openApprovals().size(), 1);
+        QVERIFY(!s.answer(first.requestId, ApprovalChoice::AllowAndSwitchMode, PermissionMode::Plan));
+        QCOMPARE(s.openApprovals().size(), 1);
+        const QList<ApprovalOption> options = approvalOptions(first);
+        QCOMPARE(options.first().key, QLatin1Char('y'));
+        QCOMPARE(options.first().mode, PermissionMode::Auto);
+
+        // Feedback: the next Plan turn carries it.
+        QVERIFY(s.answer(first.requestId, ApprovalChoice::Deny, PermissionMode::Manual, {}, QStringLiteral("add a test")));
+        QCOMPARE(closed, QStringList{first.requestId});
+        QVERIFY(waitFor([&] { return lastText() == QLatin1String("add a test"); }));
+        QCOMPARE(collaboration(), QStringLiteral("plan"));
+        QVERIFY(waitFor([&] { return approvals.size() == 2; }));
+        QCOMPARE(s.mode(), PermissionMode::Plan);
+
+        // Approve: switch mode, then ask for the implementation.
+        QVERIFY(s.answer(approvals.at(1).requestId, ApprovalChoice::AllowAndSwitchMode, PermissionMode::Auto));
+        QCOMPARE(s.mode(), PermissionMode::Auto);
+        QVERIFY(waitFor([&] { return lastText() == QLatin1String("Implement the plan."); }));
+        QCOMPARE(collaboration(), QStringLiteral("default"));
+        QVERIFY(waitFor([&] { return finished == 3; }));
+        QCOMPARE(approvals.size(), 2); // no review after a non-Plan turn
+        QCOMPARE(reviewsAtTurnEnd, (QList<qsizetype>{1, 1, 0}));
+        QVERIFY(s.openApprovals().isEmpty());
+        s.stop();
     }
 
     void syntheticTurnStreamsText()

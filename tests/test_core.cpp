@@ -3,6 +3,7 @@
 
 #include "arguments.h"
 #include "agentsession.h"
+#include "claude/claudechoices.h"
 #include "claude/claudeoutcome.h"
 #include "claude/claudeversion.h"
 #include "runtimeversion.h"
@@ -98,6 +99,36 @@ private Q_SLOTS:
         a.input = {{QStringLiteral("questions"), QJsonArray{ok}}};
         QVERIFY(questionsAnswerable(a)); // no options: free text
         QVERIFY(questionAnswers(a, QJsonArray{QJsonArray{QStringLiteral("text")}}));
+    }
+
+    void planApprovalOffersModeBeforePlanFirst()
+    {
+        Approval a;
+        a.tool = QStringLiteral("ExitPlanMode");
+        auto keys = [](const QList<ApprovalOption> &opts) {
+            QString out;
+            for (const ApprovalOption &o : opts)
+                out += o.key;
+            return out;
+        };
+        // Unknown previous mode: Manual first.
+        QList<ApprovalOption> opts = approvalOptions(a);
+        QCOMPARE(keys(opts), QStringLiteral("yaen"));
+        QCOMPARE(opts.first().mode, PermissionMode::Manual);
+        QCOMPARE(opts.last().choice, ApprovalChoice::Deny);
+
+        a.modeBeforePlan = PermissionMode::Auto;
+        opts = approvalOptions(a);
+        QCOMPARE(keys(opts), QStringLiteral("yemn"));
+        QCOMPARE(opts.first().mode, PermissionMode::Auto);
+        QCOMPARE(opts.first().choice, ApprovalChoice::AllowAndSwitchMode);
+        QCOMPARE(opts.first().label, QStringLiteral("approve, continue in Auto"));
+
+        // Bypass only when it was the mode before Plan.
+        a.modeBeforePlan = PermissionMode::Bypass;
+        opts = approvalOptions(a);
+        QCOMPARE(keys(opts), QStringLiteral("yaemn"));
+        QCOMPARE(opts.first().mode, PermissionMode::Bypass);
     }
 
     void permissionModes()

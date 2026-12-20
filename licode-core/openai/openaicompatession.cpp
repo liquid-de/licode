@@ -1143,7 +1143,7 @@ void OpenAICompatSession::appendToolResultAndContinue(const QString &callId, con
 }
 
 bool OpenAICompatSession::answer(const QString &requestId, ApprovalChoice choice,
-                                 PermissionMode mode, const QJsonArray &)
+                                 PermissionMode mode, const QJsonArray &, const QString &)
 {
     if (!m_openApproval || m_openApproval->requestId != requestId)
         return false;

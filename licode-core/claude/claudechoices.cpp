@@ -62,20 +62,39 @@ QList<ApprovalOption> approvalOptions(const ClaudeApproval &a)
         out << ApprovalOption{QLatin1Char('n'), QStringLiteral("Skip"), ApprovalChoice::Deny, PermissionMode::Manual};
         return out;
     }
+    if (a.tool == QLatin1String("ExitPlanMode") && (a.runtime == Runtime::Claude || a.runtime == Runtime::Codex)) {
+        // The mode the session was in before Plan comes first ('y'); the
+        // others keep a fixed key. Bypass is offered only when it was the
+        // mode before Plan.
+        auto supported = [&a](PermissionMode m) {
+            return a.runtime == Runtime::Codex ? codexModeSupport(m, true).supported
+                                               : claudeInteractiveModeSupport(m).supported;
+        };
+        struct Target { PermissionMode mode; QChar key; };
+        const Target targets[] = {{PermissionMode::Auto, QLatin1Char('a')},
+                                  {PermissionMode::AcceptEdits, QLatin1Char('e')},
+                                  {PermissionMode::Manual, QLatin1Char('m')},
+                                  {PermissionMode::Bypass, QLatin1Char('b')}};
+        PermissionMode first = a.modeBeforePlan.value_or(PermissionMode::Manual);
+        if (first == PermissionMode::Plan || !supported(first))
+            first = PermissionMode::Manual;
+        auto add = [&out](QChar key, PermissionMode mode) {
+            out << ApprovalOption{key, QStringLiteral("approve, continue in %1").arg(permissionModeTitle(mode)),
+                                  ApprovalChoice::AllowAndSwitchMode, mode};
+        };
+        add(QLatin1Char('y'), first);
+        for (const Target &t : targets) {
+            if (t.mode != first && t.mode != PermissionMode::Bypass && supported(t.mode))
+                add(t.key, t.mode);
+        }
+        out << ApprovalOption{QLatin1Char('n'), QStringLiteral("keep planning"), ApprovalChoice::Deny,
+                              PermissionMode::Manual};
+        return out;
+    }
     if (a.runtime == Runtime::Codex || a.runtime == Runtime::Gemini || a.runtime == Runtime::Local) {
         // Codex / Gemini / Local: explicit allow or deny per tool call.
         out << ApprovalOption{QLatin1Char('y'), QStringLiteral("allow"), ApprovalChoice::Allow, PermissionMode::Manual};
         out << ApprovalOption{QLatin1Char('n'), QStringLiteral("deny"), ApprovalChoice::Deny, PermissionMode::Manual};
-        return out;
-    }
-    if (a.tool == QLatin1String("ExitPlanMode")) {
-        out << ApprovalOption{QLatin1Char('y'), QStringLiteral("approve, continue in Manual"),
-                              ApprovalChoice::AllowAndSwitchMode, PermissionMode::Manual};
-        if (claudeInteractiveModeSupport(PermissionMode::AcceptEdits).supported)
-            out << ApprovalOption{QLatin1Char('a'), QStringLiteral("approve, continue in Accept edits"),
-                                  ApprovalChoice::AllowAndSwitchMode, PermissionMode::AcceptEdits};
-        out << ApprovalOption{QLatin1Char('n'), QStringLiteral("keep planning"), ApprovalChoice::Deny,
-                              PermissionMode::Manual};
         return out;
     }
     out << ApprovalOption{QLatin1Char('y'), QStringLiteral("allow"), ApprovalChoice::Allow, PermissionMode::Manual};

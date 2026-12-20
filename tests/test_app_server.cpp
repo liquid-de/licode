@@ -1837,6 +1837,52 @@ private Q_SLOTS:
         QCOMPARE(continued.value(QStringLiteral("session")).toObject().value(QStringLiteral("turns")).toInt(), 2);
     }
 
+    void codexPlanReview()
+    {
+        Server s;
+        s.writeFakeCodex({{QStringLiteral("FAKE_CODEX_FIXTURE"), synthetic("synthetic-plan-codex.jsonl")}});
+        QVERIFY(s.initialize());
+        const auto started = s.start({{QStringLiteral("runtime"), QStringLiteral("codex")}});
+        const auto session = started.value(QStringLiteral("result")).toObject().value(QStringLiteral("session")).toObject();
+        const auto sid = session.value(QStringLiteral("session_id"));
+        QVERIFY(s.waitState("idle"));
+        auto with = [&sid](QJsonObject params) {
+            params.insert(QStringLiteral("session_id"), sid);
+            return params;
+        };
+        auto review = [&s](qsizetype from) {
+            const auto note = s.waitMethod("approval/requested", 5000, from);
+            return note ? note->value(QStringLiteral("params")).toObject().value(QStringLiteral("approval")).toObject() : QJsonObject{};
+        };
+
+        QVERIFY(!s.result(QStringLiteral("session/setMode"), with({{QStringLiteral("mode"), QStringLiteral("plan")}})).isEmpty());
+        QVERIFY(!s.result(QStringLiteral("turn/start"), with({{QStringLiteral("text"), QStringLiteral("Make a plan")}})).isEmpty());
+        const auto first = review(0);
+        QCOMPARE(first.value(QStringLiteral("tool")).toString(), QStringLiteral("ExitPlanMode"));
+        const auto from = s.notes.size();
+        QVERIFY(!s.result(QStringLiteral("approval/answer"),
+                          with({{QStringLiteral("request_id"), first.value(QStringLiteral("request_id"))},
+                                {QStringLiteral("decision"), QStringLiteral("deny")},
+                                {QStringLiteral("message"), QStringLiteral("Add regression coverage")}})).isEmpty());
+        const auto revised = review(from);
+        QCOMPARE(revised.value(QStringLiteral("tool")).toString(), QStringLiteral("ExitPlanMode"));
+        QVERIFY(revised.value(QStringLiteral("request_id")) != first.value(QStringLiteral("request_id")));
+        const auto implementing = s.notes.size();
+        QVERIFY(!s.result(QStringLiteral("approval/answer"),
+                          with({{QStringLiteral("request_id"), revised.value(QStringLiteral("request_id"))},
+                                {QStringLiteral("decision"), QStringLiteral("allow_and_switch_mode")},
+                                {QStringLiteral("mode"), QStringLiteral("manual")}})).isEmpty());
+        QVERIFY(s.waitMethod("turn/finished", 5000, implementing));
+        const auto history = s.result(QStringLiteral("session/events"), with({}));
+        QStringList prompts;
+        for (const auto &event : history.value(QStringLiteral("events")).toArray()) {
+            if (event.toObject().value(QStringLiteral("type")).toString() == QLatin1String("turn_started"))
+                prompts << event.toObject().value(QStringLiteral("text")).toString();
+        }
+        QCOMPARE(prompts, (QStringList{QStringLiteral("Make a plan"), QStringLiteral("Add regression coverage"),
+                                       QStringLiteral("Implement the plan.")}));
+    }
+
     void codexSession()
     {
         Server s;
