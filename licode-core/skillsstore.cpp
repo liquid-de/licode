@@ -15,12 +15,14 @@
 #include <QJsonParseError>
 #include <QNetworkReply>
 #include <QNetworkRequest>
+#include <QRegularExpression>
 #include <QSaveFile>
 #include <QSet>
 #include <QTimer>
 
 #include <algorithm>
 #include <memory>
+#include <optional>
 #include <sys/stat.h>
 
 namespace licode {
@@ -193,6 +195,50 @@ QString redactAndCap(const QString &text, qsizetype maxChars, bool singleLine)
     return singleLine ? sanitizeSingleLine(redacted, maxChars) : capLength(redacted, maxChars);
 }
 
+// Open WebUI prompt variables: {{name}} or {{name | type:options}}, where
+// options may hold default="..." (select:options=[...]:default="x").
+const QRegularExpression &templateVariablePattern()
+{
+    static const QRegularExpression re(QStringLiteral(R"(\{\{\s*([A-Za-z_][A-Za-z0-9_ ]*?)\s*(?:\|([^{}]*))?\}\})"));
+    return re;
+}
+
+bool isArgumentPlaceholder(const QString &name)
+{
+    const QString n = name.toLower();
+    return n == QLatin1String("input") || n == QLatin1String("prompt") || n == QLatin1String("clipboard");
+}
+
+bool isSystemVariable(const QString &name)
+{
+    // Open WebUI fills these itself (CURRENT_DATE, USER_NAME, ...).
+    return name == name.toUpper() && !isArgumentPlaceholder(name);
+}
+
+std::optional<QString> templateDefault(const QString &options)
+{
+    static const QRegularExpression re(QStringLiteral(R"re(default\s*=\s*"([^"]*)")re"));
+    const QRegularExpressionMatch m = re.match(options);
+    if (m.hasMatch())
+        return m.captured(1);
+    return std::nullopt;
+}
+
+// The variable the command's arguments fill: the first one without a default.
+QString commandArgumentVariable(const QString &content)
+{
+    auto it = templateVariablePattern().globalMatch(content);
+    while (it.hasNext()) {
+        const QRegularExpressionMatch m = it.next();
+        const QString name = m.captured(1).trimmed();
+        if (isArgumentPlaceholder(name) || isSystemVariable(name))
+            continue;
+        if (!templateDefault(m.captured(2)))
+            return name;
+    }
+    return {};
+}
+
 void collectOpenWebUiItem(const QJsonObject &obj,
                           bool forceSkill,
                           bool forceCommand,
@@ -231,6 +277,11 @@ void collectOpenWebUiItem(const QJsonObject &obj,
         cmd.content = content;
         cmd.argumentHint = redactAndCap(obj.value(QStringLiteral("argument_hint")).toString(),
                                         kMaxCommandHintChars, true);
+        if (cmd.argumentHint.isEmpty()) {
+            const QString arg = commandArgumentVariable(cmd.content);
+            if (!arg.isEmpty())
+                cmd.argumentHint = sanitizeSingleLine(QLatin1Char('<') + arg + QLatin1Char('>'), kMaxCommandHintChars);
+        }
         cmd.source = QStringLiteral("open-webui");
 
         OpenWebUiImportPreview::CommandCandidate cand;
@@ -250,8 +301,30 @@ void collectOpenWebUiItem(const QJsonObject &obj,
     const QString slugSource = !rawId.trimmed().isEmpty() ? rawId : nameSource;
 
     const QString slug = normalizeSkillSlug(slugSource);
-    const QString content = redactAndCap(obj.value(QStringLiteral("content")).toString(),
-                                         kMaxSkillContentChars, false);
+    QString rawContent = obj.value(QStringLiteral("content")).toString();
+    QString rawDescription = obj.value(QStringLiteral("description")).toString();
+    if (rawContent.trimmed().isEmpty()) {
+        // Newer Open WebUI exports keep the text in files[]: a SKILL.md with
+        // frontmatter. Use SKILL.md, or the only file there is.
+        const QJsonArray files = obj.value(QStringLiteral("files")).toArray();
+        QString fileText;
+        for (const QJsonValue &f : files) {
+            const QString path = f.toObject().value(QStringLiteral("path")).toString();
+            if (QFileInfo(path).fileName().compare(QStringLiteral("SKILL.md"), Qt::CaseInsensitive) == 0) {
+                fileText = f.toObject().value(QStringLiteral("content")).toString();
+                break;
+            }
+        }
+        if (fileText.isEmpty() && files.size() == 1)
+            fileText = files.first().toObject().value(QStringLiteral("content")).toString();
+        if (!fileText.trimmed().isEmpty()) {
+            const NativeSkill fromFile = parseSkillMarkdown(slug, fileText);
+            rawContent = fromFile.content;
+            if (rawDescription.trimmed().isEmpty())
+                rawDescription = fromFile.description;
+        }
+    }
+    const QString content = redactAndCap(rawContent, kMaxSkillContentChars, false);
     if (slug.isEmpty() || content.trimmed().isEmpty())
         return;
     if (seenSkillSlugs.contains(slug))
@@ -263,8 +336,7 @@ void collectOpenWebUiItem(const QJsonObject &obj,
     skill.name = redactAndCap(nameSource, kMaxSkillNameChars, true);
     if (skill.name.isEmpty())
         skill.name = slug;
-    skill.description = redactAndCap(obj.value(QStringLiteral("description")).toString(),
-                                     kMaxSkillDescriptionChars, true);
+    skill.description = redactAndCap(rawDescription, kMaxSkillDescriptionChars, true);
     skill.content = content;
     skill.enabled = obj.value(QStringLiteral("is_active")).toBool(true);
     skill.source = QStringLiteral("open-webui");
@@ -651,22 +723,30 @@ QString expandCommandText(const QString &text, const QList<NativeCommand> &comma
         if (matched)
             *matched = true;
 
-        QString out = cmd.content;
+        // {{input}}/{{prompt}}/{{clipboard}} and the first variable without a
+        // default take the arguments; other variables take their default or
+        // become empty. Unknown upper-case names (Open WebUI system variables
+        // like {{CURRENT_DATE}}) are left alone.
+        const QString argVariable = commandArgumentVariable(cmd.content);
         bool replacedPlaceholder = false;
-        const QStringList placeholders = {
-            QStringLiteral("{{input}}"),
-            QStringLiteral("{{INPUT}}"),
-            QStringLiteral("{{PROMPT}}"),
-            QStringLiteral("{{prompt}}"),
-            QStringLiteral("{{CLIPBOARD}}"),
-            QStringLiteral("{{clipboard}}"),
-        };
-        for (const QString &ph : placeholders) {
-            if (out.contains(ph)) {
-                out.replace(ph, args);
+        QString out;
+        qsizetype last = 0;
+        auto it = templateVariablePattern().globalMatch(cmd.content);
+        while (it.hasNext()) {
+            const QRegularExpressionMatch m = it.next();
+            const QString name = m.captured(1).trimmed();
+            out += cmd.content.mid(last, m.capturedStart() - last);
+            last = m.capturedEnd();
+            if (isArgumentPlaceholder(name) || name == argVariable) {
+                out += args;
                 replacedPlaceholder = true;
+            } else if (isSystemVariable(name)) {
+                out += m.captured(0);
+            } else {
+                out += templateDefault(m.captured(2)).value_or(QString());
             }
         }
+        out += cmd.content.mid(last);
         if (!replacedPlaceholder && !args.isEmpty())
             out += QStringLiteral("\n\n") + args;
         return out;
