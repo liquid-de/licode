@@ -400,24 +400,24 @@ async function main(): Promise<void> {
   check('titlebar-theme-colours', near(top, [0x65, 0x43, 0x21]) && near(centre, [0x12, 0x34, 0x56]), { top, centre });
   check('titlebar-theme-svg-inert', !themeIsolated.ran && themeIsolated.svgs === 0, themeIsolated);
   check('titlebar-drags-window', themeIsolated.region === 'drag', themeIsolated.region);
-  // The app's colours: Licode's forest palette for the mode in use, which the
-  // appearance setting picks (system by default).
+  // The app's colours: the KDE colour scheme for surfaces/text in the mode in
+  // use, with Licode's forest accent colours.
   const appearance = async (value: string) => {
     const r = await req('config/write', { appearance: value });
     let colours: { scheme?: string; bg?: string; link?: string; theme?: string } = {};
     await waitFor(async () => {
       colours = await js(`({ scheme: document.documentElement.dataset.colorScheme, bg: getComputedStyle(document.body).backgroundColor,
         link: getComputedStyle(document.documentElement).getPropertyValue('--link').trim(), theme: document.getElementById('titlebar').dataset.theme })`);
-      return colours.scheme === `licode-${value}` && colours.theme === `LicodeTest-${value === 'dark' ? 'Dark' : 'Light'}`;
+      return colours.scheme === `LicodeTest${value === 'dark' ? 'Dark' : 'Light'}` && colours.theme === `LicodeTest-${value === 'dark' ? 'Dark' : 'Light'}`;
     }, 3000);
     return { ok: r.ok, appearance: r.result?.appearance, ...colours };
   };
   const dark = await appearance('dark');
-  check('appearance-dark', dark.ok && dark.appearance === 'dark' && dark.bg === 'rgb(28, 40, 34)' && dark.link === '#a3b18a' &&
-    dark.scheme === 'licode-dark' && dark.theme === 'LicodeTest-Dark', dark);
+  check('appearance-dark', dark.ok && dark.appearance === 'dark' && dark.bg === 'rgb(30, 20, 10)' && dark.link === '#a3b18a' &&
+    dark.scheme === 'LicodeTestDark' && dark.theme === 'LicodeTest-Dark', dark);
   const light = await appearance('light');
-  check('appearance-light', light.ok && light.bg === 'rgb(245, 244, 238)' && light.link === '#3a5a40' &&
-    light.scheme === 'licode-light' && light.theme === 'LicodeTest-Light', light);
+  check('appearance-light', light.ok && light.bg === 'rgb(250, 240, 230)' && light.link === '#3a5a40' &&
+    light.scheme === 'LicodeTestLight' && light.theme === 'LicodeTest-Light', light);
   // Fonts: SF Pro and SF Mono first, then the system's (no KDE fonts here).
   const fonts = await js<string[]>(`[getComputedStyle(document.body).fontFamily, getComputedStyle(document.querySelector('code, pre') ?? document.body.appendChild(document.createElement('code'))).fontFamily]`);
   check('fonts-sf-first', fonts[0]!.startsWith('"SF Pro Text", "SF Pro", "SF Pro Display", system-ui') && fonts[1]!.startsWith('"SF Mono", ui-monospace'), fonts);

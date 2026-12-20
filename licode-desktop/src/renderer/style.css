@@ -4,21 +4,24 @@
 /* The layout and proportions follow Open WebUI's chat interface (sidebar,
    centred conversation, rounded composer); the code here is Licode's own.
 
-   Colours: Licode's forest palette (#dad7cd, #a3b18a, #588157, #3a5a40,
-   #344e41) in light and dark modes. Everything else is mixed from them. */
+   Colours: the KDE colour scheme for the mode in use sets the surfaces and
+   text (--bg, --sidebar, --panel, --code-bg, --text, --muted, --danger,
+   --warn) via renderer/titlebar.ts; accents (--accent, --accent-text,
+   --link, --ok) follow Licode's forest palette (#dad7cd, #a3b18a, #588157,
+   #3a5a40, #344e41). Everything else is mixed from them. */
 :root {
   color-scheme: light dark;
-  --bg: #f5f4ee;
-  --sidebar: #ebe8df;
-  --panel: #faf9f5;
-  --code-bg: #e5e2d8;
-  --text: #22332a;
-  --muted: #52685a;
+  --bg: #ffffff;
+  --sidebar: #f4f4f5;
+  --panel: #ffffff;
+  --code-bg: #f2f2f3;
+  --text: #262626;
+  --muted: #78787d;
   --accent: #3a5a40;
   --accent-text: #ffffff;
   --link: #3a5a40;
-  --danger: #c0434c;
-  --warn: #b86b1b;
+  --danger: #da4453;
+  --warn: #c86400;
   --ok: #588157;
   --sidebar-width: 245px;
   --details-width: 320px;
@@ -37,17 +40,16 @@
 
 @media (prefers-color-scheme: dark) {
   :root {
-    --bg: #1c2822;
-    --sidebar: #16201b;
-    --panel: #24342c;
-    --code-bg: #202f27;
-    --text: #dad7cd;
-    --muted: #a3b18a;
+    --bg: #232323;
+    --sidebar: #1c1c1c;
+    --panel: #2c2c2c;
+    --code-bg: #2a2a2a;
+    --text: #dedede;
+    --muted: #8c8c8c;
     --accent: #588157;
-    --accent-text: #f5f4ee;
+    --accent-text: #ffffff;
     --link: #a3b18a;
-    --danger: #e06c75;
-    --warn: #e09f3e;
+    --warn: #f67400;
     --ok: #a3b18a;
   }
 }
