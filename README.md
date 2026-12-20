@@ -1,25 +1,25 @@
 # Licode
 
-Licode is a coding-agent client for the Liquid Desktop Environment. It runs
-agent runtimes (Claude Code and Codex) under supervision Licode controls: Licode
-sets the permission mode, answers approvals, keeps project configuration
-inactive unless you trust the project, and redacts secrets from what it shows.
+Licode is a coding-agent client for the Liquid Desktop Environment. Use it
+from the Electron desktop app, an interactive terminal, or a headless
+`licode -p` run. It supports Claude Code, Codex, Gemini and local models,
+with permission controls, approval prompts, project diffs and secret redaction.
+The desktop app saves sessions across restarts and can continue a copy of
+an existing Claude Code or Codex session.
 
-**Status: milestone 0.1b.** This release has the shared core, the Claude Code
-adapter, the interactive terminal (bare `licode`), `licode -p` (headless
-runs) and `licode doctor`. Milestone 0.1c adds the desktop app
-(`licode-desktop`, an Electron app) and `licode app-server`, the JSON-RPC
-interface it runs on; both still wait for live checks on a Plasma session.
-Work toward 0.2 adds the Codex adapter (GPT Codex models in the terminal,
-`licode -p` and the desktop) and read-only import of your existing Claude Code
-and Codex sessions, projects and skills. See [`docs/PLAN.md`](docs/PLAN.md).
+See the [roadmap](docs/PLAN.md) for planned work.
 
-## Supported runtime
+## Runtimes
 
-| Runtime | Versions | Status |
+| Runtime | Versions | Setup |
 |---|---|---|
-| Claude Code | 2.1.346, 2.1.353 | Verified. Newer 2.1 patches run with an unverified notice. Other versions are refused (exit `5`). |
-| Codex | 0.177.4, 0.178.0 | Verified with a local mock model and one short live turn. Newer patches in 0.177 and 0.178 run with an unverified notice. Other versions are refused (exit `5`). |
+| Claude Code | 2.1.346, 2.1.353 | Install Claude Code and run `claude auth login`. |
+| Codex | 0.177.4, 0.178.0 | Install Codex and run `codex login`. |
+| Gemini | API | Set an API key in **Settings → Models** or via `GEMINI_API_KEY`. |
+| Local models | Ollama or Open WebUI | Configure the server in **Settings → Models**. With direct Ollama, you can pull models from the app. |
+
+Newer patches in the listed Claude Code and Codex minor versions run with
+an unverified notice. Other versions are refused (exit `5`).
 
 Licode uses your existing Claude Code sign-in. It never reads credentials:
 `licode doctor` asks `claude auth status` and keeps only whether you are
@@ -33,9 +33,10 @@ for `~/.codex` is under [Codex](#codex).
 
 ## Build
 
-Needs CMake, Extra CMake Modules, Ninja and Qt 6 Core and Network (Qt 6 Test for the tests).
-The desktop app also needs Node.js with npm and Arch's Electron (`electron`,
-or a versioned `electronNN` package; the newest one installed is used):
+Needs a C++20 compiler, CMake 3.24+, Extra CMake Modules 6+, Ninja and
+Qt 6.5+ Core and Network (Qt Test for the tests).
+The desktop app also needs Node.js with npm and Arch's Electron
+(`electron` or a versioned `electronNN` package).
 
 ```sh
 sudo pacman -S nodejs npm electron whisper-cpp ffmpeg
@@ -54,12 +55,12 @@ ctest --test-dir build
 sudo cmake --install build
 ```
 
-The tests use a fake `claude` and the recorded protocol fixtures in
-[`protocol/claude/2.1.346`](protocol/claude/2.1.346); they never start the
-real runtime. `test_desktop_e18` starts the Electron app headless
+The tests use fake Claude Code and Codex processes, protocol fixtures and
+mock API endpoints. `test_desktop_e18` starts the Electron app headless
 (`--ozone-platform=headless`) and checks its hardening and the session panel
-against synthetic files in a throwaway home folder. Set `E18_SCREENSHOTS=DIR`
-to also save light and dark screenshots of the panel there.
+against synthetic files in a throwaway home folder. Run
+`env E18_SCREENSHOTS=DIR ctest --test-dir build -R test_desktop_e18` to also
+save light and dark screenshots of the panel.
 
 `sudo cmake --install build` installs `licode`, the `licode-desktop` launcher,
 the app to `/usr/lib/licode-desktop` and the `.desktop` file. A
@@ -68,6 +69,9 @@ the app to `/usr/lib/licode-desktop` and the `.desktop` file. A
 On Arch Linux and CachyOS, the included `PKGBUILD` builds a Pacman package
 from this checkout. `makepkg -si` installs Licode with its runtime dependencies,
 including Whisper and FFmpeg for dictation.
+
+Run `./install.sh --check` to check the optional local model prerequisites
+(Ollama, Open Terminal and Open WebUI).
 
 ## Usage
 
@@ -85,7 +89,8 @@ licode -p "Plan a fix for the failing test" --permission-mode plan
 licode -p "Rename foo to bar" --permission-mode accept-edits --output-format json
 licode -C ~/src/project -p "…" --model haiku --output-format stream-json
 licode --runtime codex        # the terminal with Codex instead of Claude Code
-licode -p "…" --model codex:gpt-6.2-sol --effort low   # a Codex model (the prefix picks Codex)
+licode -p "Explain src/main.cpp" --runtime gemini
+licode -p "Explain src/main.cpp" --model ollama:qwen3:8b  # requires a downloaded model
 licode import                 # your Claude Code and Codex sessions, newest first
 licode import projects        # … the folders they ran in; also: skills
 licode import show codex:ID   # one session's transcript, redacted
@@ -96,9 +101,9 @@ licode-desktop [FOLDER…]      # the same, started directly
 licode app-server             # JSON-RPC over stdio, for graphical clients
 ```
 
-How `licode` reads its arguments, in order:
+Licode resolves positional arguments in this order.
 
-1. `doctor`, `import` and `app-server` as the first argument are
+1. `doctor`, `import`, `app-server` and `session` as the first argument are
    subcommands, even if a folder of that name exists. Use `-C ./doctor` to
    open such a folder.
 2. With `-C DIR`, every other word is the prompt.
@@ -111,16 +116,16 @@ How `licode` reads its arguments, in order:
 
 ### Desktop app
 
-`licode-desktop` (or `licode --desktop`) opens a window laid out like Open
-WebUI's chat (the look only: no Open WebUI code is used), in your KDE colours
-and under your KDE title bar buttons:
+`licode-desktop` (or `licode --desktop`) opens the chat window with your KDE
+colours and window decorations.
 
 - **Sidebar**: New chat, Open project… and Search (`Ctrl+K`), then the
   sessions grouped by project folder (chats last, each named after its first
   prompt), and a Settings menu at the bottom (Settings, Usage limits,
   Developer mode). Saved sessions that are not open sit in their project's
-  folder group, where you can reopen or delete them across restarts; loose
-  chats without a folder stay under **Chats**. **Recent folders** lists recently
+  folder group, where you can reopen or delete them across restarts.
+  **Show more** expands groups with more than eight sessions. Chats without a
+  folder stay under **Chats**. **Recent folders** lists recently
   opened project folders (with remove), and **History** lists your own Claude
   Code and Codex sessions: open one to read its redacted transcript, and
   **Continue** to resume a copy of it in the same runtime (the folder dialog
@@ -131,10 +136,10 @@ and under your KDE title bar buttons:
   line each, opening to the input and result), and Copy with the time and
   tokens. Code blocks show their language and a Copy button. An empty chat
   shows a greeting with the composer in the middle.
-- **Composer**: a rounded box with the permission mode as a pill and a round
-  send button (stop while a turn runs; `Esc` interrupts). Approval cards
-  appear above it. Click the microphone to dictate: while the mic is live,
-  the toolbar shows a live scrolling audio waveform (or a simple level meter
+- **Composer** lets you queue prompts during a turn. **Send now** interrupts
+  the turn to send a queued prompt, and `Esc` interrupts the current turn.
+  Approval cards appear above the composer. Click the microphone to dictate.
+  While the mic is live, the toolbar shows a scrolling audio waveform (or a simple level meter
   when `prefers-reduced-motion` is set), a **Stop** button to finish and
   transcribe into the editable prompt, and **Send** to stop, transcribe and
   send directly. Audio stays on this machine: on first use, Licode
@@ -146,14 +151,18 @@ and under your KDE title bar buttons:
   (whisper.cpp). For source builds these must be on PATH. Set
   `LICODE_WHISPER_MODEL` to use an existing local model instead.
 - **Title bar**: the traffic lights, the sidebar button and the session name, with session actions, New chat and the **Session panel**
-  (`Ctrl+Shift+B`), described below. It starts hidden. The composer has model
-  and reasoning effort selectors; switching runtimes starts a new chat.
-  **Compact context** in the session actions or panel runs the runtime’s own compaction between turns.
+  (`Ctrl+Shift+B`), described below. It starts hidden. The composer has a
+  searchable model picker and a reasoning effort selector. Older Gemini
+  models are grouped under **Legacy models**. Switching runtimes from an
+  existing conversation starts a new chat.
+  Where supported, **Compact context** runs the runtime's compaction between turns.
 
-The usage ring in the lower-left sidebar fills as the selected model uses its
-quota. It tracks the most-used limit and turns yellow at 75% and red at 90%.
-Hover for the limit summary, or click for reset times, credits
-and a link to **Settings → Usage**, where both runtimes' reported quotas appear.
+The lower-left usage indicator shows short-window usage (such as the 5-hour
+limit) on the outer ring and weekly usage, when available, on the inner ring
+in the secondary accent colour.
+Each ring turns yellow at 75% and red at 90%. Hover for a summary or click
+for reset times, credits when available and a link to **Settings → Usage**
+for Claude Code, Codex and Gemini.
 
 After a reply, the empty composer can show a suggested follow-up. Press **Tab**
 or **Right Arrow** to insert and edit it, then **Enter** to send.
@@ -193,16 +202,20 @@ never your credentials, settings or other files in `~/.claude` or
 `~/.codex`. All file access happens in `licode app-server`, not in the
 window.
 
-The welcome screen has the same composer: sending starts a private chat with
-that prompt. **Open project…** opens a folder; **New chat** starts a chat in an empty
-temporary folder that is removed when the chat closes. Folders given on the
-command line open as projects; a second `licode-desktop FOLDER` hands the
-folder to the window that is already open.
+The welcome screen offers model selection and a time-of-day greeting. Set
+your name under **Settings → General → Profile**. Sending from the welcome
+composer starts a private chat. **Open project…** opens a folder. **New chat**
+starts a chat in an empty temporary folder that is removed when the chat
+closes. Folders given on the command line open as projects. A second
+`licode-desktop FOLDER` hands the folder to the existing window.
 
 The app runs the same checks as `licode -p` and the terminal (they come from
 `licode app-server`, below), and a refused launch shows its exit code. When a
-folder has configuration Claude Code would load, the app lists it and offers
-**Open restricted**; **Trust project** stays disabled, as in the terminal.
+folder has project configuration, the app can list it and offer
+**Open restricted** or **Trust project**. A trusted launch adds a snapshot of
+the project's instruction files to the runtime prompt. Project settings,
+hooks, MCP servers, skills and rules stay inactive. The app can remember
+trust for a folder. The terminal and headless modes use restricted launches.
 Approval cards answer with the mouse or `y`, `n` and `a`. **Developer mode**
 (in the sidebar's Settings menu, or Settings → General) adds an Events view
 with the redacted event stream, including raw runtime lines.
@@ -215,7 +228,8 @@ variant to match the app. Only close, minimize and maximize are shown. With Bree
 theme, LDE's LiquidGlass buttons are used if installed, otherwise plain
 coloured buttons.
 
-Colours come from your KDE colour scheme: for each of light and dark, the
+Surfaces and text come from your KDE colour scheme, with Licode's forest palette
+for accents. For each of light and dark, Licode reads the
 scheme of the default look-and-feel package for that mode (System Settings,
 Colors & Themes, light and dark), else the active scheme and its light or
 dark sibling (`FooLight` and `FooDark`), else built-in colours. By default the
@@ -230,6 +244,24 @@ without Node, a fixed list of requests to the app-server, no network access,
 no navigation and a strict content security policy. Links in replies open in
 your browser.
 
+### Gemini and local models
+
+Select `--runtime gemini` or `--runtime local` in the terminal or with `-p`.
+The `gemini:<model>` and `ollama:<model>` prefixes also select the runtime.
+Use **Settings → Models** to check the provider. Direct Ollama defaults to
+`http://127.0.0.1:11434` and can run downloaded models offline. Open WebUI is
+an alternative backend at `http://127.0.0.1:8080` by default.
+
+Gemini and local models with tool calling can use Open Terminal for shell
+and file operations. Desktop model settings let you configure an Open
+Terminal executable or server. Licode has a built-in tool runner for use
+when Open Terminal is unavailable.
+
+**Settings → Skills & Commands** manages Licode skills and custom slash
+commands. Enable a skill to include its instructions in new prompts, or
+save a prompt template as a slash command. You can preview and selectively
+import skills and prompts from an Open WebUI server or a JSON export.
+
 ### App server
 
 `licode app-server` speaks newline-delimited JSON-RPC 2.0 on stdin and stdout
@@ -240,10 +272,34 @@ settings, and the session panel's context and file edits. It exits when its inpu
 runtime it started. The protocol is in
 [`docs/app-server.md`](docs/app-server.md).
 
+### Agent session commands
+
+During an active desktop turn, agents can use `licode session` to list
+sessions, launch workers, check their status and exchange messages. The
+command returns JSON and accepts a single JSON object. The three
+parameterless shortcuts are `list`, `models` and `receive`.
+
+```sh
+licode session list
+licode session '{"action":"models","runtime":"codex"}'
+licode session '{"action":"start","prompt":"Review the current changes"}'
+licode session '{"action":"status","session_id":"s2"}'
+licode session '{"action":"send","session_id":"s2","text":"Check the edge cases"}'
+licode session receive
+```
+
+Workers launch under the calling session by default and have their own
+conversation and diff. Messages to busy sessions queue. Use `receive`
+during a turn to read the next message. Use `list_saved` with an absolute
+directory to find saved records. `close` keeps saved history. `delete`
+removes the saved history and its runtime transcript when present. Both
+require desktop confirmation.
+See [agent-launched sessions](docs/app-server.md#agent-launched-sessions).
+
 ### Interactive terminal
 
 Bare `licode` needs a terminal on stdin and stdout (otherwise exit `2`). It
-runs the same checks as `licode -p` before it starts Claude Code, with the
+runs the same checks as `licode -p` before it starts the runtime, with the
 same exit codes. When the project has Claude configuration (`CLAUDE.md`,
 `.claude/`, `.mcp.json`, …), Licode lists it first: Enter or `o` opens the
 project restricted, `q` or Esc leaves. Trusting a project is not available
@@ -285,7 +341,7 @@ at once, and whatever you were typing stays in the prompt:
 
 | Command | |
 |---|---|
-| `/model [NAME]` | List the models Claude Code offers, or switch between turns. Only names from that list are accepted. |
+| `/model [NAME]` | List models advertised by the active runtime or switch between turns. |
 | `/effort [LEVEL\|default]` | Show or change reasoning effort (`low`, `medium`, `high`, `xhigh`, `max`, or `default`) between turns, checked against the active model's supported levels |
 | `/permissions [MODE]` | Show the modes and why any are unavailable, or switch between turns |
 | `/plan` | Switch to Plan mode |
@@ -301,7 +357,7 @@ Start a message with `//` to send a literal `/`. Leading slash commands are colo
 ### Diffs
 
 The **Session diff** compares the project with a snapshot Licode takes before
-Claude starts, so work you had already done never shows up as Claude's. The
+the runtime starts, so it shows changes since that baseline. The
 **Working tree** diff is Git's view: staged, unstaged and untracked changes,
 with conflicted paths marked. Both list files with `A`/`M`/`D`/`T`/`U`
 markers and line counts; `/diff N` shows one file's hunks.
@@ -332,10 +388,10 @@ and keeps `ACCESS_TOKEN` out of the commands Codex runs.
   with read-only access. Bypass requires the settings opt-in. The new Codex
   mappings have been exercised with a local mock model. Live automatic-review
   decisions and Claude’s new modes still need verification.
-- **Project configuration:** the project's `AGENTS.md`, `.codex/` config,
-  hooks, rules and MCP servers stay inactive, even if you trusted the folder
-  in Codex itself (Licode overrides that trust for its own threads, without
-  changing your `config.toml`). Codex loads repository skills
+- **Project configuration:** Licode overrides Codex's own folder trust for
+  its threads. In a trusted desktop session, Licode supplies a snapshot of
+  discovered instruction files. Project settings, hooks, rules and MCP
+  servers stay inactive. Codex loads repository skills
   (`.codex/skills`, `.agents/skills`) with no way to turn them off, so Licode
   refuses to start Codex in such a project (exit `7`).
 - **Your `~/.codex`:** Codex runs with your own Codex home, so your login and
@@ -374,7 +430,7 @@ Licode also offers them to Codex as an extra skill folder.
 | `manual` (default) | Licode asks you before anything that needs approval. | Read-only tools run; anything that needs approval is denied. |
 | `accept-edits` | Project edits run. Codex also runs sandboxed commands. Other approvals ask. | The same sandbox applies and outstanding approvals are denied. |
 | `plan` | The runtime plans. Approve the plan in Claude, or switch modes to execute it in Codex. | Plans without changing files. A delivered plan counts as success (`plan_delivered: true`). |
-| `auto` | The runtime’s automatic permission reviewer. | Automatic review, with remaining host approval requests denied. |
+| `auto` | Claude Code and Codex use their runtime's automatic reviewer. Licode automatically allows tool requests for Gemini and local models. | The same policy applies, with remaining host approval requests denied. |
 | `bypass` | Full access; requires `allowBypassPermissions` (exit `3` without it). | Same as interactive. |
 
 Interactive mode changes (`/permissions`, `/plan`, an approval's `a`) take
@@ -389,11 +445,11 @@ from the one you asked for, Licode stops the run (exit `6`).
 ### Project configuration
 
 Licode launches Claude with `--setting-sources user` and
-`--strict-mcp-config`, so the project's `CLAUDE.md`, `.claude/` settings,
-hooks, skills, commands, agents and `.mcp.json` stay inactive, and so do
-the MCP servers in your own Claude Code settings. Licode lists them (`licode doctor`, stderr in
-text mode, `project_configuration` in JSON). Trusting a project arrives with
-a later milestone, once controlled loading of project instructions is verified.
+`--strict-mcp-config` to keep project configuration and your Claude Code MCP
+servers inactive. Licode lists project configuration in `licode doctor`,
+on stderr in headless text mode, and under `project_configuration` in
+headless JSON. The desktop's **Trust project** option supplies project
+instructions separately under the same restricted launch flags.
 
 ### Output formats
 
@@ -433,23 +489,30 @@ fails or Claude Code cannot start. If Claude Code stops later, or reports a
 mode Licode did not choose (it is then stopped), Licode says so and stays
 open: `/clear` starts a new conversation.
 
-`licode doctor` checks Claude Code and Codex. It exits `0` when every
-installed runtime is usable (and at least one is), `1` when one of them needs
-attention, none is usable or the configuration has a critical error, and `2`
-for invalid arguments. A runtime that is not installed does not count.
+`licode doctor` checks Claude Code and Codex, Gemini configuration and
+local model availability. It exits `0` when at least one runtime is usable,
+any installed Claude Code and Codex binaries pass their checks, and Licode
+has no critical configuration error. It returns `1` for a failed check and
+`2` for invalid arguments.
 
 ## Configuration
 
-Licode keeps its own files in `~/.config/licode/` (`$XDG_CONFIG_HOME`). It
-never creates them on its own; write them by hand if you need them.
-Both the folder and the files must belong to you and must not be writable by
-group or others (`chmod 700` / `chmod 600`), and must not be symlinks;
-otherwise Licode refuses to use them.
+Licode stores user configuration under `$XDG_CONFIG_HOME/licode/`
+(default `~/.config/licode/`). You can change settings in the desktop app
+or edit the JSON files directly. The directory and files must belong to
+you and disallow writes by group and others. Licode rejects symlinks for
+the configuration directory and its files.
 
-`providers.json` sets the runtime executable instead of searching for it:
+`providers.json` stores Claude Code and Codex executable overrides and
+Gemini, local backend and Open Terminal settings. For example, to override
+the executable paths and set a local backend:
 
 ```json
-{ "claude": { "path": "/usr/bin/claude" }, "codex": { "path": "/usr/bin/codex" } }
+{
+  "claude": { "path": "/usr/bin/claude" },
+  "codex": { "path": "/usr/bin/codex" },
+  "local": { "backend": "ollama", "ollamaUrl": "http://127.0.0.1:11434" }
+}
 ```
 
 The path must be absolute, executable and outside the project. Without it,
@@ -484,16 +547,16 @@ to 32,768 characters.
 `diffMaxFileBytes` and `diffMaxTotalBytes` are the Session diff snapshot's
 limits per file and in total, in bytes (positive whole numbers).
 
-Unsaved and scratch sessions stay in memory: Licode writes no files of its own
-for them, Claude starts with `--no-session-persistence`, and Codex uses
-ephemeral threads. Saved sessions and recent folders are stored under
+Unsaved and scratch session histories stay in memory. Claude uses
+`--no-session-persistence` and Codex uses ephemeral threads for those sessions.
+Saved sessions and recent folders are stored under
 `$XDG_DATA_HOME/licode/` (default `~/.local/share/licode/`, `0700` folders and
 `0600` files): `sessions/<id>.json` for session metadata,
 `sessions/<id>.events.json` for the redacted event log, and
-`recent-folders.json` for recent folders. Saved sessions also keep the
-runtime's own transcript so they can be resumed in place (Claude:
-`~/.claude/projects/`; Codex: `~/.codex/sessions/`); deleting a saved session
-removes both Licode's files and the runtime's own transcript.
+`recent-folders.json` for recent folders. Claude Code and Codex saved sessions
+also keep the runtime transcript under `~/.claude/projects/` or
+`~/.codex/sessions/` so they can be resumed in place. Deleting a saved session
+removes Licode's files and the runtime transcript when present.
 
 ### Environment
 
@@ -514,38 +577,12 @@ code `7` in this case.
 
 ## Limitations
 
-Codex (0.2 work):
-
-- Only `manual` mode; repository skills block a Codex launch (exit `7`).
-- Licode's own Sign in with ChatGPT is not available: it waits for a way to
-  keep the token from Codex hooks. Codex's own login is used instead.
-- Whether Codex offers your `~/.claude/skills` to the model is not verified.
-- Listing a large history the first time takes a few seconds (about 2.4 s for
-  500 MB of Claude transcripts); later listings are cached.
-
-From 0.1c:
-
-- Signing in through environment variables (`ANTHROPIC_API_KEY`, Bedrock,
-  Vertex) and proxy variables are not supported yet: they are not passed on.
-
-- Automatic compaction events from both runtimes appear in the transcript. Automatic triggering at the full context limit is covered by fixtures and has not been exercised live.
-- Newer patch releases of a verified runtime minor version run marked not verified. Older untested patches, different minor or major versions and unreadable versions are refused.
-- Headless runs cannot grant project trust.
-- Exit codes `3` (from a runtime result) and `8` (provider error) are not
-  derived yet: there is no recorded evidence of how Claude reports them, so
-  those cases exit `1`.
-- Claude still creates an empty `~/.claude/projects/<folder>/memory/`
-  directory for each project folder it runs in.
-- In Plan mode Claude Code writes its plan to `~/.claude/plans/` on its own,
-  without an approval request (seen live with 2.1.346). Licode cannot stop
-  this yet, so plan text is stored on disk by Claude Code.
-- Interactive mode changes happen between turns only. Changing mode in the
-  middle of a turn is not verified yet. Structured questions from Claude
-  and Codex can be answered in both clients. Live runtime checks are pending.
-- Interactive history lasts for the session only; nothing is saved.
-- Unsaved and scratch sessions in the desktop app are kept only while the
-  window runs; closing the window stops active runtimes (saved sessions remain
-  available to reopen on restart).
+- Claude Code can write plan text under `~/.claude/plans/` without an
+  approval prompt and can create an empty project memory directory.
+- Automatic compaction at the full context limit is covered by fixtures.
+  Live checks at that limit are pending.
+- Terminal prompt history lasts for the current session. Closing the desktop
+  stops active runtimes and keeps saved sessions available to reopen.
 
 ## License
 
