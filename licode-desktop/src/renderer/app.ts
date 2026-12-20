@@ -2612,10 +2612,6 @@ function updateToolGroup(group: HTMLElement | null): void {
   group.querySelector('.tool-state')!.textContent = running ? '· running…' : errors ? `· ${plural(errors, 'error')}` : '';
   group.classList.toggle('running', running > 0);
   group.classList.toggle('error', errors > 0 && !running);
-  if (errors && !group.dataset.opened) {
-    group.dataset.opened = '1';
-    (group.querySelector('details') as HTMLDetailsElement).open = true;
-  }
 }
 
 function toolActivity(tool: string): string {
@@ -2825,10 +2821,7 @@ function onEvent(ui: SessionUI, e: SessionEvent): void {
         }
         card.querySelector('.tool-panel')!.append(...result);
         card.querySelector('.tool-state')!.textContent = e.is_error ? '· error' : `· ${plural(lines.length, 'line')}`;
-        if (e.is_error) {
-          card.classList.add('error');
-          (card.querySelector('details') as HTMLDetailsElement).open = true;
-        }
+        card.classList.toggle('error', Boolean(e.is_error));
         updateToolGroup(card.closest<HTMLElement>('.tool-group'));
       });
       break;

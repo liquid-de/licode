@@ -808,6 +808,22 @@ async function main(): Promise<void> {
     `document.querySelector('.tool.running .tool-summary')?.textContent === 'Tracing permission mode behavior'`), 5000);
   activityEvent('tool_result', { tool_use_id: 'activity-test', content: 'Done' });
   const resolved = await waitFor(async () => (await activityLabel()) === 'Thinking…' && await js<boolean>(`!document.querySelector('.tool.running')`), 5000);
+  activityEvent('tool_call', { tool: 'Bash', tool_use_id: 'failed-tool' });
+  activityEvent('tool_result', { tool_use_id: 'failed-tool', content: 'Failed', is_error: true });
+  const toolGroup = '.msg.latest .tool-group.error';
+  const grouped = await waitFor(() => js<boolean>(`!!document.querySelector('${toolGroup}')`), 5000);
+  check('tool-errors-stay-collapsed-with-scoped-color', grouped && await js<boolean>(`(() => {
+    const group = document.querySelector('${toolGroup}');
+    const details = group.querySelector('details');
+    const [success, failure] = group.querySelectorAll('.tool > details');
+    const statusColor = (el) => getComputedStyle(el.querySelector(':scope > summary > .tool-state')).color;
+    const collapsed = !details.open && !success.open && !failure.open;
+    const colors = statusColor(success) === getComputedStyle(success.querySelector('summary')).color &&
+      statusColor(failure) === statusColor(details) && statusColor(failure) !== statusColor(success);
+    details.querySelector('summary').click();
+    failure.querySelector('summary').click();
+    return collapsed && colors && details.open && failure.open && !success.open;
+  })()`));
   activityEvent('text_delta', { text: 'Here is what I found.' });
   const responding = await waitFor(async () => (await activityLabel()) === 'Responding…', 5000);
   wc.send('licode:notification', { method: 'turn/finished', params: { session_id: sessionId, status: 'interrupted' } });
