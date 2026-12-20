@@ -445,7 +445,8 @@ OpenAICompatSession::OpenAICompatSession(const OpenAICompatOptions &options, QOb
                 }
 
                 if (!safeText.isEmpty())
-                    recordEvent(EventType::Text, {{QStringLiteral("text"), safeText}});
+                    recordEvent(EventType::Text, {{QStringLiteral("text"), safeText},
+                                                  {QStringLiteral("streamed"), true}});
 
                 // Append assistant turn to conversation history.
                 QJsonObject assistantMsg{{QStringLiteral("role"), QStringLiteral("assistant")}};
