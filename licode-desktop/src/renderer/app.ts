@@ -94,8 +94,9 @@ const sessions = new Map<string, SessionUI>();
 // Pictures and files pasted on the welcome screen, sent with the first prompt.
 const welcomeAttachments: PromptAttachment[] = [];
 // The runtime and model a new chat or project starts with (picked on the
-// welcome screen's model button), and the models Codex offers.
+// welcome screen's model button), and the models each runtime offers.
 let preferred: { runtime: RuntimeName; model: string; effort: string } = { runtime: 'claude', model: '', effort: '' };
+let claudeModels: ModelInfo[] = [];
 let codexModels: ModelInfo[] = [];
 let codexUsable = false;
 // The user's own Claude Code and Codex history (import/list).
@@ -1034,7 +1035,17 @@ function modelMenu(ui: SessionUI): MenuItem[] {
       });
   } else if (s.runtime.name === 'codex') {
     items.push({ separator: true, label: '' }, { heading: true, label: canReplace ? 'Claude Code' : 'Claude Code (new chat)' });
-    items.push({ label: 'Claude Code', image: runtimeIcon('claude-code'), run: () => void startElsewhere({ runtime: 'claude' }) });
+    if (claudeModels.length) {
+      for (const m of claudeModels)
+        items.push({
+          label: m.display_name || m.value,
+          image: modelIcon(`${m.value} ${m.display_name}`),
+          detail: m.description,
+          run: () => void startElsewhere({ runtime: 'claude', model: m.value }),
+        });
+    } else {
+      items.push({ label: 'Claude Code', image: runtimeIcon('claude-code'), run: () => void startElsewhere({ runtime: 'claude' }) });
+    }
   }
   return items;
 }
@@ -1067,8 +1078,11 @@ function effortLabel(e: string): string {
 }
 
 function preferredEfforts(): string[] {
-  if (preferred.runtime === 'claude') return ['low', 'medium', 'high', 'xhigh', 'max'];
-  return codexModels.find((m) => preferred.model ? m.value === preferred.model : m.is_default)?.supported_efforts ?? [];
+  if (preferred.runtime === 'claude') {
+    const found = claudeModels.find((m) => (preferred.model ? m.value === preferred.model : m.is_default)) ?? (preferred.model ? undefined : claudeModels[0]);
+    return found?.supported_efforts?.length ? found.supported_efforts : ['low', 'medium', 'high', 'xhigh', 'max'];
+  }
+  return codexModels.find((m) => (preferred.model ? m.value === preferred.model : m.is_default))?.supported_efforts ?? [];
 }
 
 // The welcome screen's picker: which runtime and model new chats use.
@@ -1078,10 +1092,21 @@ function startMenu(): MenuItem[] {
     if (!preferredEfforts().includes(preferred.effort)) preferred.effort = '';
     renderMain();
   };
-  const items: MenuItem[] = [
-    { heading: true, label: 'Claude Code' },
-    { label: 'Claude Code', image: runtimeIcon('claude-code'), checked: preferred.runtime === 'claude', run: () => pick('claude', '') },
-  ];
+  const items: MenuItem[] = [{ heading: true, label: 'Claude Code' }];
+  if (claudeModels.length) {
+    const defaultClaude = claudeModels.find((m) => m.is_default) ?? claudeModels[0];
+    for (const m of claudeModels) {
+      items.push({
+        label: m.display_name || m.value,
+        image: modelIcon(`${m.value} ${m.display_name}`),
+        detail: m.description,
+        checked: preferred.runtime === 'claude' && (preferred.model ? preferred.model === m.value : m === defaultClaude),
+        run: () => pick('claude', m.value),
+      });
+    }
+  } else {
+    items.push({ label: 'Claude Code', image: runtimeIcon('claude-code'), checked: preferred.runtime === 'claude', run: () => pick('claude', '') });
+  }
   items.push({ separator: true, label: '' }, { heading: true, label: 'Codex' });
   if (!codexUsable || !codexModels.length) {
     items.push({ label: 'Codex', disabled: true, detail: 'Codex is not installed, not verified with this Licode or not signed in (see Settings).' });
@@ -1691,11 +1716,15 @@ function attachmentTray(input: HTMLTextAreaElement, id: string, list: () => Prom
 
 function composerPickers(ui?: SessionUI): HTMLElement {
   const s = ui?.snap;
+  const preferredClaude = claudeModels.find((m) => (preferred.model ? m.value === preferred.model : m.is_default)) ?? (preferred.model ? undefined : claudeModels[0]);
   const label = s ? modelLabel(s) : preferred.runtime === 'codex'
-    ? codexModels.find((m) => m.value === preferred.model)?.display_name || preferred.model || 'Codex'
-    : 'Claude Code';
+    ? codexModels.find((m) => (preferred.model ? m.value === preferred.model : m.is_default))?.display_name || preferred.model || 'Codex'
+    : preferredClaude?.display_name || preferred.model || 'Claude Code';
   const model = h('button', { class: 'pill composer-model', 'aria-haspopup': 'menu', 'aria-label': `Model: ${label}`, tooltip: 'Model', disabled: !!s && s.state !== 'idle' },
-    s ? modelIcon(`${s.model} ${label}`) : preferred.runtime === 'codex' ? modelIcon(`codex ${label}`) : runtimeIcon('claude-code'),
+    s ? modelIcon(`${s.model} ${label}`)
+      : preferred.runtime === 'codex' ? modelIcon(`codex ${label}`)
+      : preferredClaude || preferred.model ? modelIcon(`${preferred.model || preferredClaude?.value || ''} ${label}`)
+      : runtimeIcon('claude-code'),
     h('span', null, visibleText(label)), icon('chevron'));
   model.addEventListener('click', () => showMenu(model, ui ? modelMenu(ui) : startMenu(), 'end'));
   const effort = effortLabel(s ? s.effort ?? '' : preferred.effort);
@@ -2629,6 +2658,10 @@ async function refreshUsage(runtime: RuntimeName, force = false): Promise<void> 
   if (r.ok) {
     state.report = r.result.report;
     state.models = r.result.models;
+    if (runtime === 'claude' && r.result.models.length) {
+      claudeModels = r.result.models;
+      if (!current) renderWelcome();
+    }
   } else {
     state.error = errorText(r.error);
   }
@@ -3148,6 +3181,9 @@ function onNotification(n: Notification): void {
       break;
     case 'session/updated':
       ui.snap = p.session as SessionSnapshot;
+      if (ui.snap.runtime.name === 'claude' && ui.snap.models_reported && ui.snap.models.length) {
+        claudeModels = ui.snap.models;
+      }
       ui.approvals = ui.snap.open_approvals.slice();
       if (ui.snap.state === 'idle' || ui.snap.state === 'ended') finishActivity(ui);
       else updateActivity(ui);
