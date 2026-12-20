@@ -8,8 +8,14 @@
 #include "skillsstore.h"
 
 #include <QJsonDocument>
+#include <QMap>
+#include <QRegularExpression>
+#include <QSet>
 #include <QTimer>
 #include <QUuid>
+
+#include <algorithm>
+#include <utility>
 
 namespace licode {
 
@@ -43,16 +49,279 @@ QString describeToolCall(const QString &tool, const QJsonObject &args, bool outs
 QList<ModelInfo> defaultGeminiModels()
 {
     return {
-        {QStringLiteral("gemini-2.5-flash"), QStringLiteral("gemini-2.5-flash"),
-         QStringLiteral("Gemini 2.5 Flash"), QStringLiteral("Fast, capable multimodal coding model"), true, false, {}},
         {QStringLiteral("gemini-2.5-pro"), QStringLiteral("gemini-2.5-pro"),
-         QStringLiteral("Gemini 2.5 Pro"), QStringLiteral("High-reasoning Gemini model"), false, false, {}},
+         QStringLiteral("Gemini 2.5 Pro"), QStringLiteral("High-reasoning Gemini model"), false, false, {}, false},
+        {QStringLiteral("gemini-2.5-flash"), QStringLiteral("gemini-2.5-flash"),
+         QStringLiteral("Gemini 2.5 Flash"), QStringLiteral("Fast, capable multimodal coding model"), true, false, {}, false},
         {QStringLiteral("gemini-2.0-flash"), QStringLiteral("gemini-2.0-flash"),
-         QStringLiteral("Gemini 2.0 Flash"), QStringLiteral("Lightweight Gemini Flash model"), false, false, {}},
+         QStringLiteral("Gemini 2.0 Flash"), QStringLiteral("Lightweight Gemini Flash model"), false, false, {}, true},
     };
 }
 
+struct GeminiVersion {
+    int major = -1;
+    int minor = -1;
+
+    bool valid() const { return major >= 0; }
+    bool operator==(const GeminiVersion &o) const { return major == o.major && minor == o.minor; }
+    bool operator>(const GeminiVersion &o) const
+    {
+        if (major != o.major)
+            return major > o.major;
+        return minor > o.minor;
+    }
+};
+
+bool isDroppedGeminiModelId(const QString &lowerId)
+{
+    static const QStringList kDroppedKeywords = {
+        QStringLiteral("embedding"),
+        QStringLiteral("imagen"),
+        QStringLiteral("veo"),
+        QStringLiteral("tts"),
+        QStringLiteral("audio"),
+        QStringLiteral("live"),
+        QStringLiteral("image"),
+        QStringLiteral("robotics"),
+        QStringLiteral("computer-use"),
+        QStringLiteral("deep-research"),
+        QStringLiteral("aqa"),
+        QStringLiteral("bisection"),
+        QStringLiteral("customtools"),
+        QStringLiteral("learnlm"),
+    };
+    for (const QString &kw : kDroppedKeywords) {
+        if (lowerId.contains(kw))
+            return true;
+    }
+    return false;
+}
+
+int geminiTierRank(const QString &tier)
+{
+    if (tier == QLatin1String("pro"))
+        return 0;
+    if (tier == QLatin1String("flash"))
+        return 1;
+    if (tier == QLatin1String("flash-lite"))
+        return 2;
+    return 3;
+}
+
+QString formatGeminiDisplayName(const QString &id, const QString &rawDisplay)
+{
+    if (!rawDisplay.trimmed().isEmpty() && rawDisplay.trimmed().compare(id, Qt::CaseInsensitive) != 0)
+        return rawDisplay.trimmed();
+
+    static const QRegularExpression kSizeToken(QStringLiteral("^\\d+(?:\\.\\d+)?[bm]$"),
+                                               QRegularExpression::CaseInsensitiveOption);
+    const QStringList parts = id.split(QLatin1Char('-'), Qt::SkipEmptyParts);
+    QStringList out;
+    out.reserve(parts.size());
+    for (int i = 0; i < parts.size(); ++i) {
+        const QString &p = parts.at(i);
+        const QString lower = p.toLower();
+        if (lower == QLatin1String("lite") && !out.isEmpty() && out.last() == QLatin1String("Flash")) {
+            out.last() = QStringLiteral("Flash-Lite");
+            continue;
+        }
+        if (lower == QLatin1String("it") || kSizeToken.match(p).hasMatch()) {
+            out.append(p.toUpper());
+        } else if (!p.isEmpty() && p.at(0).isLetter()) {
+            out.append(p.at(0).toUpper() + p.mid(1));
+        } else {
+            out.append(p);
+        }
+    }
+    return out.isEmpty() ? id : out.join(QLatin1Char(' '));
+}
+
+QString flagshipGeminiDescription(const QString &tier, bool preview)
+{
+    if (tier == QLatin1String("pro"))
+        return preview ? QStringLiteral("Next-gen high-reasoning preview") : QStringLiteral("High-reasoning Gemini model");
+    if (tier == QLatin1String("flash"))
+        return preview ? QStringLiteral("Next-gen fast coding preview") : QStringLiteral("Fast, capable multimodal coding model");
+    if (tier == QLatin1String("flash-lite"))
+        return preview ? QStringLiteral("Next-gen lightweight preview") : QStringLiteral("Lightweight, low-latency Gemini model");
+    return {};
+}
+
+GeminiVersion extractLeadingVersion(const QString &lowerId)
+{
+    static const QRegularExpression kVer(QStringLiteral("(?:^|-)(\\d+)(?:\\.(\\d+))?(?:-|$)"));
+    const QRegularExpressionMatch m = kVer.match(lowerId);
+    if (!m.hasMatch())
+        return {};
+    return {m.captured(1).toInt(), m.captured(2).isEmpty() ? 0 : m.captured(2).toInt()};
+}
+
 } // namespace
+
+QList<ModelInfo> classifyGeminiModels(const QList<OpenAIModelEntry> &entries,
+                                      const QUrl &baseUrl,
+                                      const QString &configuredDefault)
+{
+    const QString defaultId = configuredDefault.trimmed();
+    const bool isGoogleApi = baseUrl.isEmpty()
+        || baseUrl.host().compare(QLatin1String("generativelanguage.googleapis.com"), Qt::CaseInsensitive) == 0;
+
+    QList<OpenAIModelEntry> deduped;
+    deduped.reserve(entries.size());
+    QSet<QString> seen;
+    for (const OpenAIModelEntry &e : entries) {
+        const QString id = e.id.trimmed();
+        if (id.isEmpty() || seen.contains(id))
+            continue;
+        seen.insert(id);
+        deduped.append({id, e.displayName.trimmed()});
+    }
+
+    if (!isGoogleApi) {
+        QList<ModelInfo> out;
+        out.reserve(deduped.size());
+        for (const OpenAIModelEntry &e : deduped) {
+            ModelInfo info;
+            info.value = e.id;
+            info.resolvedModel = e.id;
+            info.displayName = e.displayName.isEmpty() ? e.id : e.displayName;
+            info.isDefault = !defaultId.isEmpty() && e.id == defaultId;
+            out.append(info);
+        }
+        return out;
+    }
+
+    struct Candidate {
+        OpenAIModelEntry entry;
+        QString lowerId;
+        bool canonical = false;
+        GeminiVersion version;
+        QString tier;
+        bool preview = false;
+        bool legacy = true;
+    };
+
+    static const QRegularExpression kCanonical(
+        QStringLiteral("^gemini-(\\d+)(?:\\.(\\d+))?-(pro|flash-lite|flash)(?:-(preview))?$"));
+
+    QList<Candidate> candidates;
+    candidates.reserve(deduped.size());
+    QMap<QString, GeminiVersion> maxStable;
+    QMap<QString, GeminiVersion> maxPreview;
+
+    for (const OpenAIModelEntry &e : deduped) {
+        const QString lower = e.id.toLower();
+        if (isDroppedGeminiModelId(lower))
+            continue;
+
+        Candidate c;
+        c.entry = e;
+        c.lowerId = lower;
+        const QRegularExpressionMatch m = kCanonical.match(lower);
+        if (m.hasMatch()) {
+            c.canonical = true;
+            c.version = {m.captured(1).toInt(), m.captured(2).isEmpty() ? 0 : m.captured(2).toInt()};
+            c.tier = m.captured(3);
+            c.preview = !m.captured(4).isEmpty();
+            auto &bucket = c.preview ? maxPreview[c.tier] : maxStable[c.tier];
+            if (!bucket.valid() || c.version > bucket)
+                bucket = c.version;
+        } else {
+            c.version = extractLeadingVersion(lower);
+        }
+        candidates.append(c);
+    }
+
+    int flagshipCount = 0;
+    for (Candidate &c : candidates) {
+        if (!c.canonical)
+            continue;
+        const GeminiVersion stableTop = maxStable.value(c.tier);
+        const GeminiVersion previewTop = maxPreview.value(c.tier);
+        if (!c.preview && stableTop.valid() && c.version == stableTop) {
+            c.legacy = false;
+            ++flagshipCount;
+        } else if (c.preview && previewTop.valid() && c.version == previewTop
+                   && (!stableTop.valid() || c.version > stableTop)) {
+            c.legacy = false;
+            ++flagshipCount;
+        }
+    }
+
+    // Safety fallback if Google changes model naming completely: keep gemini-* non-legacy.
+    if (flagshipCount == 0) {
+        for (Candidate &c : candidates) {
+            if (c.lowerId.startsWith(QLatin1String("gemini-"))) {
+                c.legacy = false;
+                ++flagshipCount;
+            }
+        }
+    }
+
+    std::stable_sort(candidates.begin(), candidates.end(), [](const Candidate &a, const Candidate &b) {
+        if (a.legacy != b.legacy)
+            return !a.legacy;
+        if (!a.legacy) {
+            if (!(a.version == b.version))
+                return a.version > b.version;
+            const int ra = geminiTierRank(a.tier);
+            const int rb = geminiTierRank(b.tier);
+            if (ra != rb)
+                return ra < rb;
+            if (a.preview != b.preview)
+                return !a.preview;
+            return a.lowerId < b.lowerId;
+        }
+        const bool aGem = a.lowerId.startsWith(QLatin1String("gemini-"));
+        const bool bGem = b.lowerId.startsWith(QLatin1String("gemini-"));
+        if (aGem != bGem)
+            return aGem;
+        if (!(a.version == b.version))
+            return a.version > b.version;
+        return a.lowerId < b.lowerId;
+    });
+
+    QList<ModelInfo> models;
+    models.reserve(candidates.size());
+    bool anyDefault = false;
+    for (const Candidate &c : candidates) {
+        ModelInfo info;
+        info.value = c.entry.id;
+        info.resolvedModel = c.entry.id;
+        info.displayName = formatGeminiDisplayName(c.entry.id, c.entry.displayName);
+        if (!c.legacy && c.canonical)
+            info.description = flagshipGeminiDescription(c.tier, c.preview);
+        info.legacy = c.legacy;
+        if (!defaultId.isEmpty() && c.entry.id == defaultId) {
+            info.isDefault = true;
+            anyDefault = true;
+        }
+        models.append(info);
+    }
+
+    if (!anyDefault && !models.isEmpty()) {
+        for (ModelInfo &m : models) {
+            if (m.value == QLatin1String("gemini-2.5-flash")) {
+                m.isDefault = true;
+                anyDefault = true;
+                break;
+            }
+        }
+    }
+    if (!anyDefault && !models.isEmpty()) {
+        for (int i = 0; i < candidates.size(); ++i) {
+            if (!candidates.at(i).legacy && candidates.at(i).tier == QLatin1String("flash")) {
+                models[i].isDefault = true;
+                anyDefault = true;
+                break;
+            }
+        }
+    }
+    if (!anyDefault && !models.isEmpty())
+        models[0].isDefault = true;
+
+    return models;
+}
 
 OpenAICompatOptions openAICompatOptionsFromLaunch(const RuntimeLaunch &launch, PermissionMode mode,
                                                   const QString &model, const QString &systemPrompt,
@@ -316,16 +585,19 @@ void OpenAICompatSession::start()
         if (m_state != State::Starting)
             return;
         QList<ModelInfo> models;
-        for (const OpenAIModelEntry &e : entries) {
-            ModelInfo info;
-            info.value = e.id;
-            info.resolvedModel = e.id;
-            info.displayName = e.displayName;
-            info.isDefault = (m_options.runtime == Runtime::Gemini && e.id == QLatin1String("gemini-2.5-flash"));
-            models.append(info);
+        if (m_options.runtime == Runtime::Gemini) {
+            models = classifyGeminiModels(entries, m_options.baseUrl, m_model);
+            if (models.isEmpty())
+                models = defaultGeminiModels();
+        } else {
+            for (const OpenAIModelEntry &e : entries) {
+                ModelInfo info;
+                info.value = e.id;
+                info.resolvedModel = e.id;
+                info.displayName = e.displayName;
+                models.append(info);
+            }
         }
-        if (models.isEmpty() && m_options.runtime == Runtime::Gemini)
-            models = defaultGeminiModels();
         finishStartup(models);
     }, Qt::SingleShotConnection);
 

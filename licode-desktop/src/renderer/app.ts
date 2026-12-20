@@ -250,6 +250,8 @@ function setGreetingName(name: string | null | undefined): void {
   const clean = typeof name === 'string' ? visibleText(name.trim()) : '';
   greetingName = clean || null;
   updateGreetingHeadings();
+  const label = document.getElementById('user-menu-label');
+  if (label) label.textContent = greetingName || 'Settings';
 }
 
 let promptedForName = false;
@@ -1068,6 +1070,23 @@ function renderTitlebar(ui: SessionUI | undefined): void {
   menuBox.appendChild(button);
 }
 
+function modelSearchText(runtime: string, m: ModelInfo): string {
+  return `${runtime} ${m.value} ${m.resolved_model || ''} ${m.display_name || ''} ${m.description || ''}`;
+}
+
+function appendModelItems(items: MenuItem[], models: ModelInfo[], makeItem: (m: ModelInfo) => MenuItem): void {
+  const primary = models.filter((m) => !m.legacy);
+  const legacy = models.filter((m) => !!m.legacy);
+  for (const m of primary) items.push(makeItem(m));
+  if (legacy.length) {
+    items.push({
+      label: `Legacy models (${legacy.length})`,
+      collapsible: true,
+      children: legacy.map(makeItem),
+    });
+  }
+}
+
 function modelMenu(ui: SessionUI): MenuItem[] {
   const s = ui.snap;
   const id = s.session_id;
@@ -1075,19 +1094,18 @@ function modelMenu(ui: SessionUI): MenuItem[] {
   const items: MenuItem[] = [{ heading: true, label: 'Model' }];
   const currentModel = currentModelOf(s);
   if (s.models_reported && s.models.length) {
-    for (const m of s.models) {
-      items.push({
-        label: m.display_name || m.value,
-        image: modelIcon(`${m.value} ${m.display_name}`),
-        detail: m.description,
-        checked: m === currentModel,
-        disabled: !between,
-        run: async () => {
-          const r = await call('session/setModel', { session_id: id, model: m.value });
-          if (!r.ok) notice(ui, 'error', `Model: ${errorText(r.error)}`);
-        },
-      });
-    }
+    appendModelItems(items, s.models, (m) => ({
+      label: m.display_name || m.value,
+      image: modelIcon(`${s.runtime.name} ${m.value} ${m.display_name}`),
+      detail: m.description,
+      searchText: modelSearchText(s.runtime.name, m),
+      checked: m === currentModel,
+      disabled: !between,
+      run: async () => {
+        const r = await call('session/setModel', { session_id: id, model: m.value });
+        if (!r.ok) notice(ui, 'error', `Model: ${errorText(r.error)}`);
+      },
+    }));
   } else {
     items.push({ label: s.model || 'Default model', checked: true, disabled: true, detail: `${rt(ui)} did not report which models it offers, so the model cannot change in this session.` });
   }
@@ -1109,37 +1127,37 @@ function modelMenu(ui: SessionUI): MenuItem[] {
   if (s.runtime.name !== 'claude') {
     items.push({ separator: true, label: '' }, { heading: true, label: canReplace ? 'Claude Code' : 'Claude Code (new chat)' });
     if (claudeModels.length) {
-      for (const m of claudeModels)
-        items.push({
-          label: m.display_name || m.value,
-          image: modelIcon(`${m.value} ${m.display_name}`),
-          detail: m.description,
-          run: () => void startElsewhere({ runtime: 'claude', model: m.value }),
-        });
+      appendModelItems(items, claudeModels, (m) => ({
+        label: m.display_name || m.value,
+        image: modelIcon(`${m.value} ${m.display_name}`),
+        detail: m.description,
+        searchText: modelSearchText('claude', m),
+        run: () => void startElsewhere({ runtime: 'claude', model: m.value }),
+      }));
     } else {
-      items.push({ label: 'Claude Code', image: runtimeIcon('claude-code'), run: () => void startElsewhere({ runtime: 'claude' }) });
+      items.push({ label: 'Claude Code', image: runtimeIcon('claude-code'), searchText: 'claude code', run: () => void startElsewhere({ runtime: 'claude' }) });
     }
   }
   if (s.runtime.name !== 'codex' && codexUsable && codexModels.length) {
     items.push({ separator: true, label: '' }, { heading: true, label: canReplace ? 'Codex' : 'Codex (new chat)' });
-    for (const m of codexModels)
-      items.push({
-        label: m.display_name || m.value,
-        image: modelIcon(`codex ${m.value} ${m.display_name}`),
-        detail: m.description,
-        run: () => void startElsewhere({ runtime: 'codex', model: m.value }),
-      });
+    appendModelItems(items, codexModels, (m) => ({
+      label: m.display_name || m.value,
+      image: modelIcon(`codex ${m.value} ${m.display_name}`),
+      detail: m.description,
+      searchText: modelSearchText('codex openai', m),
+      run: () => void startElsewhere({ runtime: 'codex', model: m.value }),
+    }));
   }
   if (s.runtime.name !== 'gemini') {
     items.push({ separator: true, label: '' }, { heading: true, label: canReplace ? 'Gemini' : 'Gemini (new chat)' });
     if (geminiUsable && geminiModels.length) {
-      for (const m of geminiModels)
-        items.push({
-          label: m.display_name || m.value,
-          image: modelIcon(`gemini ${m.value} ${m.display_name}`),
-          detail: m.description,
-          run: () => void startElsewhere({ runtime: 'gemini', model: m.value }),
-        });
+      appendModelItems(items, geminiModels, (m) => ({
+        label: m.display_name || m.value,
+        image: modelIcon(`gemini ${m.value} ${m.display_name}`),
+        detail: m.description,
+        searchText: modelSearchText('gemini google', m),
+        run: () => void startElsewhere({ runtime: 'gemini', model: m.value }),
+      }));
     } else {
       items.push({ label: 'Gemini', image: runtimeIcon('gemini'), disabled: true, detail: 'Configure Gemini API key in Settings → Models' });
     }
@@ -1147,13 +1165,13 @@ function modelMenu(ui: SessionUI): MenuItem[] {
   if (s.runtime.name !== 'local') {
     items.push({ separator: true, label: '' }, { heading: true, label: canReplace ? 'Local Models' : 'Local Models (new chat)' });
     if (localUsable && localModels.length) {
-      for (const m of localModels)
-        items.push({
-          label: m.display_name || m.value,
-          image: modelIcon(`${m.value} ${m.display_name} local`),
-          detail: m.description,
-          run: () => void startElsewhere({ runtime: 'local', model: m.value }),
-        });
+      appendModelItems(items, localModels, (m) => ({
+        label: m.display_name || m.value,
+        image: modelIcon(`${m.value} ${m.display_name} local`),
+        detail: m.description,
+        searchText: modelSearchText('local ollama', m),
+        run: () => void startElsewhere({ runtime: 'local', model: m.value }),
+      }));
     } else {
       items.push({
         label: 'No local models installed',
@@ -1221,43 +1239,42 @@ function startMenu(): MenuItem[] {
   const items: MenuItem[] = [{ heading: true, label: 'Claude Code' }];
   if (claudeModels.length) {
     const defaultClaude = claudeModels.find((m) => m.is_default) ?? claudeModels[0];
-    for (const m of claudeModels) {
-      items.push({
-        label: m.display_name || m.value,
-        image: modelIcon(`${m.value} ${m.display_name}`),
-        detail: m.description,
-        checked: preferred.runtime === 'claude' && (preferred.model ? preferred.model === m.value : m === defaultClaude),
-        run: () => pick('claude', m.value),
-      });
-    }
+    appendModelItems(items, claudeModels, (m) => ({
+      label: m.display_name || m.value,
+      image: modelIcon(`${m.value} ${m.display_name}`),
+      detail: m.description,
+      searchText: modelSearchText('claude', m),
+      checked: preferred.runtime === 'claude' && (preferred.model ? preferred.model === m.value : m === defaultClaude),
+      run: () => pick('claude', m.value),
+    }));
   } else {
-    items.push({ label: 'Claude Code', image: runtimeIcon('claude-code'), checked: preferred.runtime === 'claude', run: () => pick('claude', '') });
+    items.push({ label: 'Claude Code', image: runtimeIcon('claude-code'), searchText: 'claude code', checked: preferred.runtime === 'claude', run: () => pick('claude', '') });
   }
   items.push({ separator: true, label: '' }, { heading: true, label: 'Codex' });
   if (!codexUsable || !codexModels.length) {
     items.push({ label: 'Codex', disabled: true, detail: 'Codex is not installed, not verified with this Licode or not signed in (see Settings).' });
   } else {
-    for (const m of codexModels)
-      items.push({
-        label: m.display_name || m.value,
-        image: modelIcon(`codex ${m.value} ${m.display_name}`),
-        detail: m.description,
-        checked: preferred.runtime === 'codex' && (preferred.model === m.value || (!preferred.model && !!m.is_default)),
-        run: () => pick('codex', m.value),
-      });
+    appendModelItems(items, codexModels, (m) => ({
+      label: m.display_name || m.value,
+      image: modelIcon(`codex ${m.value} ${m.display_name}`),
+      detail: m.description,
+      searchText: modelSearchText('codex openai', m),
+      checked: preferred.runtime === 'codex' && (preferred.model === m.value || (!preferred.model && !!m.is_default)),
+      run: () => pick('codex', m.value),
+    }));
   }
   items.push({ separator: true, label: '' }, { heading: true, label: 'Gemini' });
   if (!geminiUsable || !geminiModels.length) {
     items.push({ label: 'Gemini', image: runtimeIcon('gemini'), disabled: true, detail: 'Configure Gemini API key in Settings → Models' });
   } else {
-    for (const m of geminiModels)
-      items.push({
-        label: m.display_name || m.value,
-        image: modelIcon(`gemini ${m.value} ${m.display_name}`),
-        detail: m.description,
-        checked: preferred.runtime === 'gemini' && (preferred.model === m.value || (!preferred.model && !!m.is_default)),
-        run: () => pick('gemini', m.value),
-      });
+    appendModelItems(items, geminiModels, (m) => ({
+      label: m.display_name || m.value,
+      image: modelIcon(`gemini ${m.value} ${m.display_name}`),
+      detail: m.description,
+      searchText: modelSearchText('gemini google', m),
+      checked: preferred.runtime === 'gemini' && (preferred.model === m.value || (!preferred.model && !!m.is_default)),
+      run: () => pick('gemini', m.value),
+    }));
   }
   items.push({ separator: true, label: '' }, { heading: true, label: 'Local Models' });
   if (!localUsable || !localModels.length) {
@@ -1270,14 +1287,14 @@ function startMenu(): MenuItem[] {
         : 'Install a local model in Settings → Models',
     });
   } else {
-    for (const m of localModels)
-      items.push({
-        label: m.display_name || m.value,
-        image: modelIcon(`${m.value} ${m.display_name} local`),
-        detail: m.description,
-        checked: preferred.runtime === 'local' && (preferred.model === m.value || (!preferred.model && !!m.is_default)),
-        run: () => pick('local', m.value),
-      });
+    appendModelItems(items, localModels, (m) => ({
+      label: m.display_name || m.value,
+      image: modelIcon(`${m.value} ${m.display_name} local`),
+      detail: m.description,
+      searchText: modelSearchText('local ollama', m),
+      checked: preferred.runtime === 'local' && (preferred.model === m.value || (!preferred.model && !!m.is_default)),
+      run: () => pick('local', m.value),
+    }));
   }
   items.push(
     { separator: true, label: '' },
@@ -1298,7 +1315,17 @@ interface MenuItem {
   checked?: boolean;
   heading?: boolean;
   separator?: boolean;
+  // A collapsible section header whose children start collapsed (and auto-expand during search).
+  collapsible?: boolean;
+  children?: MenuItem[];
+  // Extra searchable keywords (model ID, runtime name, description).
+  searchText?: string;
   run?: () => void;
+}
+
+interface MenuOptions {
+  searchable?: boolean;
+  searchPlaceholder?: string;
 }
 
 function addSessionMenu(row: HTMLElement, actions: () => MenuItem[]): void {
@@ -1339,29 +1366,61 @@ let menuCleanup: (() => void) | null = null;
 
 function hideMenu(): void {
   menuEl.hidden = true;
+  menuEl.classList.remove('searchable');
+  menuEl.style.maxHeight = '';
   clear(menuEl);
   menuCleanup?.();
   menuCleanup = null;
 }
 
 // A menu under (or above) its button; `align` 'end' lines up right edges.
-function showMenu(anchor: HTMLElement, items: MenuItem[], align: 'start' | 'end' = 'start', point?: { x: number; y: number }): void {
+function showMenu(
+  anchor: HTMLElement,
+  items: MenuItem[],
+  align: 'start' | 'end' = 'start',
+  point?: { x: number; y: number },
+  opts?: MenuOptions,
+): void {
   hideMenu();
-  const hasChecks = items.some((i) => i.checked !== undefined);
-  for (const item of items) {
-    if (item.separator) {
-      menuEl.appendChild(h('div', { class: 'menu-separator', role: 'separator' }));
-      continue;
-    }
-    if (item.heading) {
-      menuEl.appendChild(h('div', { class: 'menu-heading', role: 'presentation' }, item.label));
-      continue;
-    }
+  const searchable = !!opts?.searchable;
+  const hasChecks = items.some((i) => i.checked !== undefined || !!i.children?.some((c) => c.checked !== undefined));
+
+  let searchInput: HTMLInputElement | null = null;
+  let container: HTMLElement = menuEl;
+  if (searchable) {
+    menuEl.classList.add('searchable');
+    searchInput = h('input', {
+      type: 'search',
+      class: 'menu-search-input',
+      'aria-label': opts?.searchPlaceholder ?? 'Search',
+    }) as HTMLInputElement;
+    searchInput.placeholder = opts?.searchPlaceholder ?? 'Search…';
+    searchInput.autocomplete = 'off';
+    searchInput.spellcheck = false;
+    menuEl.appendChild(h('div', { class: 'menu-search' }, icon('search'), searchInput));
+    container = h('div', { class: 'menu-list' });
+    menuEl.appendChild(container);
+  }
+
+  type RenderedNode =
+    | { kind: 'separator'; el: HTMLElement }
+    | { kind: 'heading'; el: HTMLElement }
+    | { kind: 'item'; el: HTMLButtonElement; haystack: string; actionable: boolean }
+    | {
+        kind: 'collapse';
+        toggle: HTMLButtonElement;
+        body: HTMLElement;
+        children: { el: HTMLButtonElement; haystack: string; actionable: boolean }[];
+        userExpanded: boolean;
+      };
+
+  const makeButton = (item: MenuItem, extraSearch = ''): { el: HTMLButtonElement; haystack: string; actionable: boolean } => {
     const check = item.checked === undefined ? (hasChecks ? h('span', { class: 'icon' }) : null) : item.checked ? icon('check') : h('span', { class: 'icon' });
     if (check instanceof Element) check.classList.add('menu-check');
     const b = h(
       'button',
       {
+        type: 'button',
         role: item.checked === undefined ? 'menuitem' : 'menuitemcheckbox',
         'aria-checked': item.checked === undefined ? undefined : String(item.checked),
         class: item.danger ? 'menu-item danger-text' : 'menu-item',
@@ -1371,35 +1430,225 @@ function showMenu(anchor: HTMLElement, items: MenuItem[], align: 'start' | 'end'
       item.image ?? (item.icon ? icon(item.icon) : null),
       h('span', { class: 'menu-label' }, visibleText(item.label), item.detail && !item.run ? h('span', { class: 'menu-detail' }, visibleText(item.detail)) : null),
       check,
-    );
+    ) as HTMLButtonElement;
     b.addEventListener('click', () => {
       hideMenu();
       item.run?.();
     });
-    menuEl.appendChild(b);
+    const haystack = `${item.label} ${item.detail ?? ''} ${item.searchText ?? ''} ${extraSearch}`.toLowerCase();
+    return { el: b, haystack, actionable: !b.disabled };
+  };
+
+  const nodes: RenderedNode[] = [];
+  let applyFilter = () => {};
+
+  for (const item of items) {
+    if (item.separator) {
+      const el = h('div', { class: 'menu-separator', role: 'separator' });
+      container.appendChild(el);
+      nodes.push({ kind: 'separator', el });
+      continue;
+    }
+    if (item.heading) {
+      const el = h('div', { class: 'menu-heading', role: 'presentation' }, item.label);
+      container.appendChild(el);
+      nodes.push({ kind: 'heading', el });
+      continue;
+    }
+    if (item.collapsible && item.children) {
+      const toggle = h(
+        'button',
+        { type: 'button', class: 'menu-item menu-collapse', 'aria-expanded': 'false' },
+        icon('chevron-right'),
+        h('span', { class: 'menu-label' }, visibleText(item.label)),
+      ) as HTMLButtonElement;
+      const body = h('div', { class: 'menu-collapse-body', hidden: true });
+      const children = item.children.map((child) => {
+        const rendered = makeButton(child, item.label);
+        body.appendChild(rendered.el);
+        return rendered;
+      });
+      const node: RenderedNode = { kind: 'collapse', toggle, body, children, userExpanded: false };
+      toggle.addEventListener('click', () => {
+        node.userExpanded = !node.userExpanded;
+        applyFilter();
+      });
+      container.appendChild(toggle);
+      container.appendChild(body);
+      nodes.push(node);
+      continue;
+    }
+    const rendered = makeButton(item);
+    container.appendChild(rendered.el);
+    nodes.push({ kind: 'item', ...rendered });
   }
+
+  const emptyEl = searchable ? h('div', { class: 'menu-empty', hidden: true }, 'No matching models') : null;
+  if (emptyEl) container.appendChild(emptyEl);
+
+  applyFilter = () => {
+    const query = searchInput?.value.trim().toLowerCase() ?? '';
+    const tokens = query ? query.split(/\s+/).filter(Boolean) : [];
+    const searching = tokens.length > 0;
+    const matches = (haystack: string) => tokens.every((t) => haystack.includes(t));
+
+    let visibleActionable = 0;
+    const visibleFlags: boolean[] = new Array(nodes.length).fill(false);
+
+    for (let idx = 0; idx < nodes.length; idx++) {
+      const node = nodes[idx]!;
+      if (node.kind === 'item') {
+        const show = !searching || matches(node.haystack);
+        node.el.hidden = !show;
+        visibleFlags[idx] = show;
+        if (show && node.actionable) visibleActionable++;
+      } else if (node.kind === 'collapse') {
+        let visibleKids = 0;
+        for (const kid of node.children) {
+          const showKid = !searching || matches(kid.haystack);
+          kid.el.hidden = !showKid;
+          if (showKid) {
+            visibleKids++;
+            if (kid.actionable) visibleActionable++;
+          }
+        }
+        const showGroup = !searching || visibleKids > 0;
+        node.toggle.hidden = !showGroup;
+        const expanded = searching ? visibleKids > 0 : node.userExpanded;
+        node.body.hidden = !showGroup || !expanded;
+        node.toggle.setAttribute('aria-expanded', String(expanded));
+        visibleFlags[idx] = showGroup;
+      }
+    }
+
+    // Hide headings with no visible content in their section while searching.
+    for (let idx = 0; idx < nodes.length; idx++) {
+      const node = nodes[idx]!;
+      if (node.kind !== 'heading') continue;
+      if (!searching) {
+        node.el.hidden = false;
+        visibleFlags[idx] = true;
+        continue;
+      }
+      let hasContent = false;
+      for (let j = idx + 1; j < nodes.length; j++) {
+        const next = nodes[j]!;
+        if (next.kind === 'heading' || next.kind === 'separator') break;
+        if (visibleFlags[j]) {
+          hasContent = true;
+          break;
+        }
+      }
+      node.el.hidden = !hasContent;
+      visibleFlags[idx] = hasContent;
+    }
+
+    // Hide leading, trailing, or duplicate separators while searching.
+    let seenVisible = false;
+    for (let idx = 0; idx < nodes.length; idx++) {
+      const node = nodes[idx]!;
+      if (node.kind !== 'separator') {
+        if (visibleFlags[idx]) seenVisible = true;
+        continue;
+      }
+      if (!searching) {
+        node.el.hidden = false;
+        continue;
+      }
+      let hasAfter = false;
+      for (let j = idx + 1; j < nodes.length; j++) {
+        if (nodes[j]!.kind === 'separator') continue;
+        if (visibleFlags[j]) {
+          hasAfter = true;
+          break;
+        }
+      }
+      const showSep = seenVisible && hasAfter;
+      node.el.hidden = !showSep;
+      if (showSep) seenVisible = false;
+    }
+
+    if (emptyEl) emptyEl.hidden = !searching || visibleActionable > 0;
+  };
+
+  if (searchInput) {
+    searchInput.addEventListener('input', applyFilter);
+  }
+
   menuEl.hidden = false;
   const r = anchor.getBoundingClientRect();
   const m = menuEl.getBoundingClientRect();
   const left = point?.x ?? (align === 'end' ? r.right - m.width : r.left);
   menuEl.style.left = `${Math.max(6, Math.min(left, window.innerWidth - m.width - 6))}px`;
   const below = point?.y ?? r.bottom + 4;
-  menuEl.style.top = `${below + m.height > window.innerHeight - 6 ? Math.max(6, (point?.y ?? r.top - 4) - m.height) : Math.max(6, below)}px`;
-  (menuEl.querySelector<HTMLElement>('button[aria-checked="true"]:not(:disabled)') ?? menuEl.querySelector<HTMLElement>('button:not(:disabled)'))?.focus();
+  const top = below + m.height > window.innerHeight - 6 ? Math.max(6, (point?.y ?? r.top - 4) - m.height) : Math.max(6, below);
+  menuEl.style.top = `${top}px`;
+  if (searchable) {
+    menuEl.style.maxHeight = `${Math.max(160, Math.min(window.innerHeight * 0.7, window.innerHeight - top - 6))}px`;
+    searchInput?.focus();
+  } else {
+    (menuEl.querySelector<HTMLElement>('button[aria-checked="true"]:not(:disabled)') ?? menuEl.querySelector<HTMLElement>('button:not(:disabled)'))?.focus();
+  }
   hideTooltip();
+
+  const visibleButtons = (): HTMLButtonElement[] =>
+    [...menuEl.querySelectorAll<HTMLButtonElement>('button:not(:disabled)')].filter((b) => !b.hidden && !b.closest('[hidden]'));
+
   const onDown = (e: MouseEvent) => {
     if (!menuEl.contains(e.target as Node)) hideMenu();
   };
   const onKey = (e: KeyboardEvent) => {
-    const buttons = [...menuEl.querySelectorAll<HTMLButtonElement>('button:not(:disabled)')];
-    const i = buttons.indexOf(document.activeElement as HTMLButtonElement);
+    const buttons = visibleButtons();
+    const active = document.activeElement;
     if (e.key === 'Escape') {
+      if (searchInput && searchInput.value) {
+        e.preventDefault();
+        searchInput.value = '';
+        applyFilter();
+        searchInput.focus();
+        return;
+      }
       hideMenu();
       anchor.focus();
-    } else if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+      return;
+    }
+    if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
       e.preventDefault();
+      if (!buttons.length) return;
+      if (searchInput && active === searchInput) {
+        (e.key === 'ArrowDown' ? buttons[0] : buttons[buttons.length - 1])?.focus();
+        return;
+      }
+      const i = buttons.indexOf(active as HTMLButtonElement);
+      if (searchInput && e.key === 'ArrowUp' && i === 0) {
+        searchInput.focus();
+        return;
+      }
       const next = buttons[(i + (e.key === 'ArrowDown' ? 1 : buttons.length - 1)) % buttons.length];
       next?.focus();
+      return;
+    }
+    if (searchInput && active === searchInput && e.key === 'Enter') {
+      const firstAction = buttons.find((b) => !b.classList.contains('menu-collapse'));
+      if (firstAction) {
+        e.preventDefault();
+        firstAction.click();
+      }
+      return;
+    }
+    // Type-to-search: typing while focus is on a menu button redirects straight to the search box.
+    if (searchInput && active !== searchInput && !e.ctrlKey && !e.metaKey && !e.altKey) {
+      if (e.key === 'Backspace') {
+        e.preventDefault();
+        searchInput.focus();
+        searchInput.value = searchInput.value.slice(0, -1);
+        applyFilter();
+      } else if (e.key.length === 1 && (e.key !== ' ' || searchInput.value.length > 0)) {
+        e.preventDefault();
+        searchInput.focus();
+        searchInput.value += e.key;
+        applyFilter();
+      }
     }
   };
   document.addEventListener('mousedown', onDown);
@@ -1991,7 +2240,8 @@ function composerPickers(ui?: SessionUI): HTMLElement {
   const model = h('button', { class: 'pill composer-model', 'aria-haspopup': 'menu', 'aria-label': `Model: ${label}`, tooltip: 'Model', disabled: !!s && s.state !== 'idle' },
     iconEl,
     h('span', null, visibleText(label)), icon('chevron'));
-  model.addEventListener('click', () => showMenu(model, ui ? modelMenu(ui) : startMenu(), 'end'));
+  model.addEventListener('click', () =>
+    showMenu(model, ui ? modelMenu(ui) : startMenu(), 'end', undefined, { searchable: true, searchPlaceholder: 'Search models…' }));
   const effort = effortLabel(s ? s.effort ?? '' : preferred.effort);
   const supported = s ? s.supported_efforts : preferredEfforts();
   const reasoning = h('button', { class: 'pill composer-effort', 'aria-haspopup': 'menu', 'aria-label': `Reasoning effort: ${effort}`,
@@ -4695,7 +4945,7 @@ function init(): void {
   $('#new-chat').append(icon('compose'), h('span', null, 'New chat'));
   $('#open-project').append(icon('folder'), h('span', null, 'Open project…'));
   $('#search-sessions').append(icon('search'), h('span', null, 'Search'));
-  $('#user-menu').append(h('span', { class: 'avatar' }, icon('user')), h('span', null, 'Settings'));
+  $('#user-menu').append(h('span', { class: 'avatar' }, icon('user')), h('span', { id: 'user-menu-label' }, greetingName || 'Settings'));
   $('#welcome-avatar').append(appIcon());
   $('#welcome-place').append(icon('folder'), h('span', null, 'Open project…'));
   $('#welcome-settings').append(icon('gear'), h('span', null, 'Settings…'));

@@ -49,6 +49,7 @@ struct ModelInfo {
     bool isDefault = false;
     bool supportsEffort = false;
     QList<ReasoningEffort> supportedEfforts;
+    bool legacy = false;
 };
 
 // One approval request as the person sees it. Everything shown is redacted;

@@ -1145,21 +1145,15 @@ private:
                                                                {QStringLiteral("error"), QStringLiteral("Gemini API key is not configured")}});
                 return out;
             }
+            const QUrl parsedBaseUrl(baseUrl, QUrl::StrictMode);
+            const QString defaultModel = c.geminiDefaultModel;
             auto *client = new OpenAICompatClient(this);
             connect(client, &OpenAICompatClient::modelsListed, this,
-                    [this, id, client, out](const QList<OpenAIModelEntry> &entries) mutable {
+                    [this, id, client, out, parsedBaseUrl, defaultModel](const QList<OpenAIModelEntry> &entries) mutable {
                         client->deleteLater();
                         if (m_quitting)
                             return;
-                        QList<ModelInfo> models;
-                        for (const OpenAIModelEntry &e : entries) {
-                            ModelInfo m;
-                            m.value = e.id;
-                            m.resolvedModel = e.id;
-                            m.displayName = e.displayName;
-                            m.isDefault = e.id == QLatin1String("gemini-2.5-flash");
-                            models.append(m);
-                        }
+                        const QList<ModelInfo> models = classifyGeminiModels(entries, parsedBaseUrl, defaultModel);
                         out.insert(QStringLiteral("found"), true);
                         out.insert(QStringLiteral("auth"), QJsonObject{{QStringLiteral("logged_in"), true},
                                                                        {QStringLiteral("auth_method"), QStringLiteral("api_key")},
@@ -1324,7 +1318,8 @@ private:
                                       {QStringLiteral("description"), m.description},
                                       {QStringLiteral("is_default"), m.isDefault},
                                       {QStringLiteral("supports_effort"), m.supportsEffort},
-                                      {QStringLiteral("supported_efforts"), se}});
+                                      {QStringLiteral("supported_efforts"), se},
+                                      {QStringLiteral("legacy"), m.legacy}});
         }
         return models;
     }

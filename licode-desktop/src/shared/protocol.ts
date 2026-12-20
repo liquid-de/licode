@@ -52,6 +52,7 @@ export interface ModelInfo {
   is_default?: boolean;
   supports_effort: boolean;
   supported_efforts: string[];
+  legacy?: boolean;
 }
 
 export interface ApprovalOption {
