@@ -118,8 +118,9 @@ and under your KDE title bar buttons:
 - **Sidebar**: New chat, Open project… and Search (`Ctrl+K`), then the
   sessions grouped by project folder (chats last, each named after its first
   prompt), and a Settings menu at the bottom (Settings, Usage limits,
-  Developer mode). Below live sessions, **Saved sessions** lets you reopen or
-  delete saved conversations across restarts, **Recent folders** lists recently
+  Developer mode). Saved sessions that are not open sit in their project's
+  folder group, where you can reopen or delete them across restarts; loose
+  chats without a folder stay under **Chats**. **Recent folders** lists recently
   opened project folders (with remove), and **History** lists your own Claude
   Code and Codex sessions: open one to read its redacted transcript, and
   **Continue** to resume a copy of it in the same runtime (the folder dialog

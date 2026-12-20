@@ -201,7 +201,9 @@ body:not(.show-details) #details, body.no-session #details { visibility: hidden;
 .group-toggle .icon { width: 13px; height: 13px; transition: transform 0.12s, opacity 0.12s; }
 .group-toggle[aria-expanded="false"] .icon { transform: rotate(-90deg); }
 .group-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.group-items[hidden] { display: none; }
+.group-items[hidden], .session-item[hidden] { display: none; }
+.group-more { background: transparent; border: 0; color: var(--muted, var(--text)); font-size: 12px; padding: 4px 12px; margin: 1px 0; text-align: left; width: 100%; border-radius: 12px; opacity: 0.7; }
+.group-more:hover:not(:disabled) { background: var(--hover); opacity: 1; }
 .session-item { position: relative; display: flex; align-items: center; border-radius: 12px; margin: 1px 0; }
 .session-item:hover { background: var(--hover); }
 .session-item.active { background: var(--selected); }
