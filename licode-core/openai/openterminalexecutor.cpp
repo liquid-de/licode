@@ -92,7 +92,8 @@ QJsonArray OpenTerminalExecutor::toolSchemas()
     QJsonArray tools;
     tools.append(makeToolSchema(
         QStringLiteral("read_file"),
-        QStringLiteral("Read the contents of a file in the project workspace."),
+        QStringLiteral("Read a file in the project workspace. Each output line starts with its line number and \": \"; "
+                       "that prefix is not part of the file. Pass start_line/end_line for large files."),
         QJsonObject{
             {QStringLiteral("path"), QJsonObject{{QStringLiteral("type"), QStringLiteral("string")},
                                                  {QStringLiteral("description"), QStringLiteral("Relative or absolute path to the file.")}}},
@@ -127,7 +128,7 @@ QJsonArray OpenTerminalExecutor::toolSchemas()
 
     tools.append(makeToolSchema(
         QStringLiteral("write_file"),
-        QStringLiteral("Create or overwrite a file with the given text content."),
+        QStringLiteral("Create a new file with the given content. To change an existing file, use edit_file."),
         QJsonObject{
             {QStringLiteral("path"), QJsonObject{{QStringLiteral("type"), QStringLiteral("string")},
                                                  {QStringLiteral("description"), QStringLiteral("Path to the file to write.")}}},
@@ -138,12 +139,14 @@ QJsonArray OpenTerminalExecutor::toolSchemas()
 
     tools.append(makeToolSchema(
         QStringLiteral("edit_file"),
-        QStringLiteral("Replace an exact text snippet in an existing file."),
+        QStringLiteral("Replace one exact, unique text snippet in an existing file. new_text replaces old_text "
+                       "entirely: to insert code, repeat the old_text line in new_text."),
         QJsonObject{
             {QStringLiteral("path"), QJsonObject{{QStringLiteral("type"), QStringLiteral("string")},
                                                  {QStringLiteral("description"), QStringLiteral("Path to the file to edit.")}}},
             {QStringLiteral("old_text"), QJsonObject{{QStringLiteral("type"), QStringLiteral("string")},
-                                                     {QStringLiteral("description"), QStringLiteral("Exact existing text to replace.")}}},
+                                                     {QStringLiteral("description"), QStringLiteral("Exact existing text to replace, without the line-number prefixes read_file adds. "
+                                                                             "Must match exactly once; include a full line with an identifier.")}}},
             {QStringLiteral("new_text"), QJsonObject{{QStringLiteral("type"), QStringLiteral("string")},
                                                      {QStringLiteral("description"), QStringLiteral("Replacement text.")}}},
         },
@@ -151,7 +154,7 @@ QJsonArray OpenTerminalExecutor::toolSchemas()
 
     tools.append(makeToolSchema(
         QStringLiteral("run_command"),
-        QStringLiteral("Run a shell command in the project workspace directory."),
+        QStringLiteral("Run a POSIX sh command in the project workspace directory. Times out after 60 seconds."),
         QJsonObject{
             {QStringLiteral("command"), QJsonObject{{QStringLiteral("type"), QStringLiteral("string")},
                                                     {QStringLiteral("description"), QStringLiteral("Shell command to execute.")}}},

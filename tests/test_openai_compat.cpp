@@ -10,6 +10,7 @@
 #include "openai/openterminalexecutor.h"
 #include "privatefiles.h"
 #include "redactor.h"
+#include "skillsstore.h"
 
 #include <QDir>
 #include <QFile>
@@ -19,6 +20,7 @@
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QProcess>
+#include <QScopeGuard>
 #include <QSignalSpy>
 #include <QTcpServer>
 #include <QTcpSocket>
@@ -145,6 +147,7 @@ private Q_SLOTS:
     void testSideQuestionDuringTurn();
     void testOllamaManagerListPullCancelDelete();
     void testRepeatedToolCallGuard();
+    void testWorkerPromptOmitsSkills();
     void testHeadlessLocalCli();
     void testGeminiUsageTracker();
     void testGeminiSessionRequestUsage();
@@ -690,6 +693,76 @@ void TestOpenAICompat::testRepeatedToolCallGuard()
     }
     QCOMPARE(resultIds, callIds);
     session.stop();
+}
+
+void TestOpenAICompat::testWorkerPromptOmitsSkills()
+{
+    QTemporaryDir ws;
+    QVERIFY(ws.isValid());
+    QTemporaryDir cfg;
+    QVERIFY(cfg.isValid());
+    const QByteArray oldConfigHome = qgetenv("XDG_CONFIG_HOME");
+    const bool hadConfigHome = qEnvironmentVariableIsSet("XDG_CONFIG_HOME");
+    qputenv("XDG_CONFIG_HOME", cfg.path().toUtf8());
+    auto restore = qScopeGuard([&] {
+        if (hadConfigHome)
+            qputenv("XDG_CONFIG_HOME", oldConfigHome);
+        else
+            qunsetenv("XDG_CONFIG_HOME");
+    });
+    NativeSkill skill;
+    skill.name = QStringLiteral("Planner");
+    skill.content = QStringLiteral("Plan before coding.");
+    skill.enabled = true;
+    QString err;
+    QVERIFY2(saveSkill(skill, &err, cfg.path() + QStringLiteral("/licode")), qPrintable(err));
+
+    MockHttpServer server;
+    QVERIFY(server.start());
+    QStringList systemPrompts;
+    server.handler = [&](const MockHttpServer::Request &req, QTcpSocket *sock) {
+        if (req.path == QByteArrayLiteral("/api/tags")) {
+            MockHttpServer::sendJson(sock, 200, QJsonObject{
+                {QStringLiteral("models"), QJsonArray{QJsonObject{{QStringLiteral("name"), QStringLiteral("qwen2.5-coder:7b")}}}},
+            });
+            return;
+        }
+        if (req.path == QByteArrayLiteral("/v1/chat/completions")) {
+            const QJsonArray msgs = QJsonDocument::fromJson(req.body).object().value(QStringLiteral("messages")).toArray();
+            systemPrompts.append(msgs.first()[QStringLiteral("content")].toString());
+            MockHttpServer::sendSse(sock, {
+                QByteArrayLiteral("data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\n"),
+                QByteArrayLiteral("data: [DONE]\n\n"),
+            });
+            return;
+        }
+        MockHttpServer::sendJson(sock, 404, {{QStringLiteral("error"), QStringLiteral("not found")}});
+    };
+
+    for (const bool worker : {false, true}) {
+        OpenAICompatOptions opts;
+        opts.runtime = Runtime::Local;
+        opts.workingDirectory = ws.path();
+        opts.mode = PermissionMode::AcceptEdits;
+        opts.model = QStringLiteral("qwen2.5-coder:7b");
+        opts.systemPrompt = QStringLiteral("Worker rules");
+        opts.worker = worker;
+        opts.localBackend = QStringLiteral("ollama");
+        opts.ollamaUrl = server.baseUrl();
+        opts.baseUrl = server.baseUrl(QStringLiteral("/v1"));
+        OpenAICompatSession session(opts);
+        QSignalSpy readySpy(&session, &AgentSession::ready);
+        QSignalSpy finishedSpy(&session, &AgentSession::turnFinished);
+        session.start();
+        QVERIFY(readySpy.wait(5000));
+        QVERIFY(session.sendPrompt(QStringLiteral("hi")));
+        QVERIFY(finishedSpy.wait(5000));
+        session.stop();
+    }
+    QCOMPARE(systemPrompts.size(), 2);
+    QVERIFY(systemPrompts.at(0).contains(QStringLiteral("Plan before coding.")));
+    QVERIFY(systemPrompts.at(1).startsWith(QStringLiteral("Worker rules")));
+    QVERIFY(!systemPrompts.at(1).contains(QStringLiteral("<skills>")));
 }
 
 void TestOpenAICompat::testOllamaManagerListPullCancelDelete()

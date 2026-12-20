@@ -33,6 +33,9 @@ struct OpenAICompatOptions {
     QString model;
     QString systemPrompt;
     QString savedSessionId;
+    // Started by another session as a worker: the system prompt leaves out the
+    // enabled skills, which are written for the user's own conversations.
+    bool worker = false;
     QUrl baseUrl;        // OpenAI-compatible base URL (/v1beta/openai, /v1, or /api)
     QString apiKey;
     QString localBackend = QStringLiteral("ollama"); // "ollama" or "open-webui"
