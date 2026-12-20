@@ -783,9 +783,7 @@ private Q_SLOTS:
                 return QJsonObject{};
             return QJsonDocument::fromJson(client.readAllStandardOutput()).object().value(QStringLiteral("result")).toObject();
         };
-        QCOMPARE(confirm(close, false).value(QStringLiteral("approved")), QJsonValue(false));
-        QCOMPARE(s.result(QStringLiteral("session/list")).value(QStringLiteral("sessions")).toArray().size(), 5);
-        QCOMPARE(confirm(close, true).value(QStringLiteral("closed")), QJsonValue(true));
+        QCOMPARE(command(close).value(QStringLiteral("result")).toObject().value(QStringLiteral("closed")), QJsonValue(true));
         const auto closed = s.waitMethod("session/closed");
         QVERIFY(closed);
         QCOMPARE(closed->value(QStringLiteral("params")).toObject().value(QStringLiteral("session_id")).toString(), liveId);

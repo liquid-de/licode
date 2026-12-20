@@ -206,7 +206,7 @@ and the runtime keeps its restricted launch.
 | `turn/finished` | `{session_id, status, denials, usage, error_kind?, error_message?}` |
 | `session/ended` | `{session_id, exit_code, message, during_startup, stderr_tail}` (an exit before the runtime was ready reports `5`) |
 | `session/closed` | `{session_id}` when a live session is removed |
-| `session/confirmationRequested` | `{request_id, action, source_id, target_id, title, directory}` for an agent-requested close or delete |
+| `session/confirmationRequested` | `{request_id, action, source_id, target_id, title, directory}` for an agent-requested delete |
 | `session/confirmationCancelled` | `{request_id}` when the requesting turn or connection ends |
 | `saved/changed` | `{}` after a saved session is deleted |
 | `session/controlFailed` | a model, mode or effort change the runtime refused |
@@ -267,8 +267,8 @@ repeats the same tool call three times in a row).
 for an exact absolute launch directory, even if the directory no longer exists.
 Use `close` with a live session ID to stop it and retain its saved history.
 Use `delete` with a saved record ID to delete its saved history and runtime
-transcript and close any live session using that record. Both wait for desktop
-confirmation and return `approved: false` on decline. In Plan mode they are
+transcript and close any live session using that record. `close` acts at once;
+`delete` waits for desktop confirmation and returns `approved: false` on decline. In Plan mode they are
 unavailable. Close or delete the calling session last because that stops its turn.
 
 Workers run concurrently. By default they are nested under the requesting

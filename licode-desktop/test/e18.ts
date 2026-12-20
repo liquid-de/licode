@@ -788,19 +788,17 @@ async function main(): Promise<void> {
     const child = await command({ action: 'start', scratch: true });
     const added = await waitFor(async () => await childRows() === before + 1, 5000);
     const original = dialog.showMessageBox;
-    let confirmed = 0;
-    dialog.showMessageBox = async () => ({ response: confirmed++, checkboxChecked: false });
+    let prompted = 0;
+    dialog.showMessageBox = async () => ({ response: (prompted++, 0), checkboxChecked: false });
     try {
-      const close = { action: 'close', session_id: child.session_id };
-      const declined = (await command(close)).approved === false && await childRows() === before + 1;
-      const closed = (await command(close)).closed === true;
+      const closed = (await command({ action: 'close', session_id: child.session_id })).closed === true;
       const removed = await waitFor(async () => await childRows() === before, 5000);
-      check('agent-close-updates-sidebar-after-confirmation', added && declined && closed && removed && confirmed === 2);
+      check('agent-close-updates-sidebar-without-confirmation', added && closed && removed && prompted === 0);
     } finally {
       dialog.showMessageBox = original;
     }
   } else {
-    check('agent-close-updates-sidebar-after-confirmation', false);
+    check('agent-close-updates-sidebar-without-confirmation', false);
     check('assistant-image-inline-and-expanded', false);
     check('assistant-image-save', false);
   }

@@ -872,7 +872,15 @@ private:
             }
             return sessions;
         }
-        if (action == QLatin1String("close") || action == QLatin1String("delete"))
+        if (action == QLatin1String("close")) {
+            if (source->agent->mode() == PermissionMode::Plan)
+                throw RpcFailure{InvalidRequest, QStringLiteral("session changes are unavailable in plan mode")};
+            const QString targetId = session(p).id;
+            QJsonObject result = sessionClose({{{QStringLiteral("session_id"), targetId}}}).toObject();
+            result.insert(QStringLiteral("approved"), true);
+            return result;
+        }
+        if (action == QLatin1String("delete"))
             return requestSessionChange(p, *source, action == QLatin1String("delete"), socket, reply);
         if (action == QLatin1String("models")) {
             const Runtime runtime = runtimeParam(p, "runtime").value_or(source->launch.runtime);
@@ -2111,7 +2119,7 @@ private:
                 "Before specifying a model, run {\"action\":\"models\",\"runtime\":\"codex\"} for Codex or use \"claude\" for Claude. Use a returned model value, or omit model to use the runtime default. "
                 "{\"action\":\"list\"} lists live desktop sessions including your own (self=true), with their model and saved_id; optionally filter by absolute directory. "
                 "{\"action\":\"list_saved\",\"directory\":\"/absolute/path\"} lists saved records for that folder. {\"action\":\"close\",\"session_id\":\"s2\"} closes a live session and keeps its saved history. "
-                "{\"action\":\"delete\",\"id\":\"saved-record-id\"} deletes saved history and its runtime transcript and closes any associated live session. Both actions wait for desktop confirmation. Use only for user-requested changes, and handle your own session last because closing it stops your turn. "
+                "{\"action\":\"delete\",\"id\":\"saved-record-id\"} deletes saved history and its runtime transcript and closes any associated live session. Close acts immediately; delete waits for desktop confirmation. Use only for user-requested changes, and handle your own session last because closing it stops your turn. "
                 "{\"action\":\"status\",\"session_id\":\"s2\"} returns your worker's state and latest result; {\"action\":\"send\",\"session_id\":\"s2\",\"text\":\"follow-up\"} messages any session, including parents, siblings and other workers. Messages start a turn when idle or queue while busy. {\"action\":\"receive\"} reads and removes the oldest queued message during your turn (null when empty). Unread messages start a turn when you become idle. Runtime subagents can register a separate inbox with {\"action\":\"register\",\"label\":\"your name\"}; pass its returned agent_id on send and receive. To address a registered subagent, use its session_id and recipient_agent_id from list. Poll receive for your inbox; unregister with your agent_id when finished. "
                 "{\"action\":\"publish_image\",\"path\":\"path/to/image.png\",\"caption\":\"Short description\"} displays an existing PNG, JPEG, WebP, GIF or SVG inline in this chat. Relative paths resolve in the command's working directory. "
                 "{\"action\":\"generate_image\",\"prompt\":\"Describe the image\",\"caption\":\"Short description\"} requests a generated image from the configured provider and displays it inline when ready. "
