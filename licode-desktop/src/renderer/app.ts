@@ -726,12 +726,92 @@ function folderName(dir: string): string {
   return parts[parts.length - 1] ?? dir;
 }
 
-// Sessions grouped by project folder, chats last, as a tree.
+// Sidebar order, kept between runs: group keys, and item keys per group.
+// Anything not listed keeps its default place after the listed ones.
+interface SidebarOrder { groups: string[]; items: Record<string, string[]> }
+
+function loadOrder(): SidebarOrder {
+  try {
+    const o = JSON.parse(store('licode.sidebarOrder') ?? '');
+    if (o && Array.isArray(o.groups) && o.items && typeof o.items === 'object') return o;
+  } catch { /* no saved order */ }
+  return { groups: [], items: {} };
+}
+
+function byOrder<T>(list: T[], keys: string[] | undefined, key: (t: T) => string): T[] {
+  const order = keys ?? [];
+  const rank = (t: T): number => {
+    const i = order.indexOf(key(t));
+    return i < 0 ? order.length : i;
+  };
+  return list.map((t, i) => [t, i] as const).sort((a, b) => rank(a[0]) - rank(b[0]) || a[1] - b[1]).map(([t]) => t);
+}
+
+let dragging: { kind: 'group' | 'item'; group: string; key: string } | null = null;
+
+function clearDropMarks(): void {
+  document.querySelectorAll('.drop-before, .drop-after').forEach(n => n.classList.remove('drop-before', 'drop-after'));
+}
+
+// Makes el draggable among its siblings that carry data-drag-key. Items only
+// move inside their own group; groups only among groups.
+function dragSource(el: HTMLElement, kind: 'group' | 'item', group: string, key: string): void {
+  el.draggable = true;
+  el.dataset.dragKey = key;
+  const accepts = (): boolean => !!dragging && dragging.kind === kind && dragging.group === group && dragging.key !== key;
+  const placeAfter = (e: DragEvent): boolean => {
+    const r = el.getBoundingClientRect();
+    return e.clientY > r.top + r.height / 2;
+  };
+  el.addEventListener('dragstart', e => {
+    e.stopPropagation();
+    dragging = { kind, group, key };
+    if (e.dataTransfer) {
+      e.dataTransfer.effectAllowed = 'move';
+      e.dataTransfer.setData('text/plain', key);
+    }
+    el.classList.add('dragging');
+  });
+  el.addEventListener('dragend', () => {
+    dragging = null;
+    el.classList.remove('dragging');
+    clearDropMarks();
+  });
+  el.addEventListener('dragover', e => {
+    if (!accepts()) return;
+    e.preventDefault();
+    e.stopPropagation();
+    clearDropMarks();
+    el.classList.add(placeAfter(e) ? 'drop-after' : 'drop-before');
+  });
+  el.addEventListener('drop', e => {
+    if (!accepts() || !el.parentElement) return;
+    e.preventDefault();
+    e.stopPropagation();
+    const moved = dragging!.key;
+    const keys = [...el.parentElement.querySelectorAll<HTMLElement>(':scope > [data-drag-key]')]
+      .map(n => n.dataset.dragKey!)
+      .filter(k => k !== moved);
+    keys.splice(keys.indexOf(key) + (placeAfter(e) ? 1 : 0), 0, moved);
+    const order = loadOrder();
+    if (kind === 'group') order.groups = keys;
+    else order.items[group] = keys;
+    store('licode.sidebarOrder', JSON.stringify(order));
+    dragging = null;
+    clearDropMarks();
+    renderSidebar();
+  });
+}
+
+// Sessions grouped by project folder, chats last, as a tree. Groups and the
+// sessions inside them can be dragged into a saved order.
 function renderSidebar(): void {
+  const order = loadOrder();
   const list = $('#session-groups');
   clear(list);
   type SessionRow = [string, SessionUI, number];
-  type Group = { label: string; dir: string | null; items: SessionRow[]; saved: SavedSession[] };
+  type Unit = { key: string; rows?: SessionRow[]; saved?: SavedSession };
+  type Group = { label: string; dir: string | null; units: Unit[] };
   const groups = new Map<string, Group>();
   const children = new Map<string, [string, SessionUI][]>();
   for (const [id, ui] of sessions) {
@@ -749,18 +829,24 @@ function renderSidebar(): void {
     const s = ui.snap;
     if (s.parent_session_id && sessions.has(s.parent_session_id)) continue;
     const key = s.scratch ? '\u0000chats' : s.project.launch_dir;
-    if (!groups.has(key)) groups.set(key, { label: s.scratch ? 'Chats' : folderName(s.project.launch_dir), dir: s.scratch ? null : s.project.launch_dir, items: [], saved: [] });
-    appendBranch(groups.get(key)!.items, id, ui, 0);
+    if (!groups.has(key)) groups.set(key, { label: s.scratch ? 'Chats' : folderName(s.project.launch_dir), dir: s.scratch ? null : s.project.launch_dir, units: [] });
+    const rows: SessionRow[] = [];
+    appendBranch(rows, id, ui, 0);
+    groups.get(key)!.units.push({ key: s.saved_id ?? id, rows });
   }
   // Saved sessions that are not open live in their folder's group too.
   const live = new Set([...sessions.values()].map(ui => ui.snap.saved_id));
   for (const saved of savedSessions) {
     if (live.has(saved.id)) continue;
     const key = saved.directory;
-    if (!groups.has(key)) groups.set(key, { label: folderName(saved.directory), dir: saved.directory, items: [], saved: [] });
-    groups.get(key)!.saved.push(saved);
+    if (!groups.has(key)) groups.set(key, { label: folderName(saved.directory), dir: saved.directory, units: [] });
+    groups.get(key)!.units.push({ key: saved.id, saved });
   }
-  const ordered = [...groups.entries()].sort(([a], [b]) => (a.startsWith('\u0000') ? 1 : 0) - (b.startsWith('\u0000') ? 1 : 0));
+  const ordered = byOrder(
+    [...groups.entries()].sort(([a], [b]) => (a.startsWith('\u0000') ? 1 : 0) - (b.startsWith('\u0000') ? 1 : 0)),
+    order.groups,
+    ([key]) => key,
+  );
   for (const [key, g] of ordered) {
     const collapsed = collapsedGroups.has(key);
     const header = h(
@@ -794,7 +880,10 @@ function renderSidebar(): void {
     );
     const items = h('div', { class: 'group-items', role: 'group', hidden: collapsed });
     const rows: { el: HTMLElement; active: boolean }[] = [];
-    for (const [id, ui, depth] of g.items) {
+    for (const unit of byOrder(g.units, order.items[key], u => u.key)) {
+      const start = rows.length;
+      if (unit.saved) rows.push({ el: savedRow(unit.saved), active: false });
+      for (const [id, ui, depth] of unit.rows ?? []) {
       const s = ui.snap;
       const waiting = ui.approvals.length > 0;
       const row = h(
@@ -815,8 +904,9 @@ function renderSidebar(): void {
       if (depth) row.style.marginInlineStart = `${Math.min(depth, 8) * 12}px`;
       addSessionMenu(row, () => sessionActions(ui));
       rows.push({ el: row, active: id === current });
+      }
+      dragSource(rows[start].el, 'item', key, unit.key);
     }
-    for (const saved of g.saved) rows.push({ el: savedRow(saved), active: false });
     const expanded = expandedGroups.has(key);
     rows.forEach(({ el, active }, i) => {
       if (!expanded && i >= GROUP_LIMIT && !active) el.hidden = true;
@@ -832,7 +922,9 @@ function renderSidebar(): void {
         },
       }, expanded ? 'Show less' : 'Show more'));
     }
-    list.appendChild(h('div', { class: 'session-group', role: 'listitem' }, header, items));
+    const groupEl = h('div', { class: 'session-group', role: 'listitem' }, header, items);
+    dragSource(groupEl, 'group', '', key);
+    list.appendChild(groupEl);
   }
   renderRecent(list);
   renderImported(list);
