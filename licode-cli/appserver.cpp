@@ -438,6 +438,8 @@ struct ServerSession {
     QString initialPrompt;
     QString lastResult;
     QString lastStatus;
+    QString lastErrorKind;    // why the last turn ended with an error, e.g. "tool_loop_limit"
+    QString lastErrorMessage;
     QList<QJsonObject> inbox;
     QMap<QString, SessionMailbox> subagents;
     RuntimeLaunch launch;
@@ -920,12 +922,17 @@ private:
             ServerSession &target = session(p);
             if (target.creatorId != source->id && target.parentId != source->id)
                 throw RpcFailure{InvalidRequest, QStringLiteral("only sessions you launched or direct children can be accessed")};
-            return QJsonObject{{QStringLiteral("session_id"), target.id},
+            QJsonObject status{{QStringLiteral("session_id"), target.id},
                                {QStringLiteral("state"), sessionStateName(target.agent->state())},
                                {QStringLiteral("status"), target.lastStatus},
                                {QStringLiteral("pending_approvals"), int(target.agent->openApprovals().size())},
                                {QStringLiteral("result"), target.lastResult},
                                {QStringLiteral("ended"), snapshot(target).value(QStringLiteral("ended"))}};
+            if (!target.lastErrorKind.isEmpty())
+                status.insert(QStringLiteral("error_kind"), target.lastErrorKind);
+            if (!target.lastErrorMessage.isEmpty())
+                status.insert(QStringLiteral("error_message"), target.lastErrorMessage);
+            return status;
         }
         if (action != QLatin1String("start"))
             Params::bad(QStringLiteral("action must be %1").arg(QLatin1String(kSessionActions)));
@@ -1272,6 +1279,9 @@ private:
         QJsonArray problems;
         for (const ConfigProblem &pr : c.problems)
             problems.append(QJsonObject{{QStringLiteral("file"), pr.file}, {QStringLiteral("message"), pr.message}});
+        QJsonObject modelParams;
+        for (auto it = c.localModelParams.cbegin(); it != c.localModelParams.cend(); ++it)
+            modelParams.insert(it.key(), localModelParamsToJson(it.value()));
         return QJsonObject{
             {QStringLiteral("directory"), c.directory},
             {QStringLiteral("allow_bypass_permissions"), c.allowBypassPermissions},
@@ -1301,6 +1311,7 @@ private:
             {QStringLiteral("open_terminal_path"), c.openTerminalPath},
             {QStringLiteral("open_terminal_url"), c.openTerminalUrl},
             {QStringLiteral("open_terminal_api_key_set"), !c.openTerminalApiKey.isEmpty()},
+            {QStringLiteral("local_model_params"), modelParams},
             {QStringLiteral("problems"), problems},
             {QStringLiteral("warnings"), QJsonArray::fromStringList(c.warnings)},
         };
@@ -1394,6 +1405,29 @@ private:
         updateProviderStr("open_terminal_path", c.openTerminalPath, 4096);
         updateProviderStr("open_terminal_url", c.openTerminalUrl, 1024);
         updateProviderStr("open_terminal_api_key", c.openTerminalApiKey, 1024);
+        if (p.o.contains(QStringLiteral("local_model_params"))) {
+            // Replaces the whole map: model id ("*" = every local model) -> params.
+            const QJsonValue v = p.o.value(QStringLiteral("local_model_params"));
+            if (!v.isObject())
+                Params::bad(QStringLiteral("\"local_model_params\" must be an object"));
+            const QJsonObject mp = v.toObject();
+            if (mp.size() > 256)
+                Params::bad(QStringLiteral("\"local_model_params\" has too many models"));
+            QMap<QString, LocalModelParams> parsed;
+            for (auto it = mp.begin(); it != mp.end(); ++it) {
+                const QString model = it.key().trimmed();
+                if (model.isEmpty() || model.size() > 256 || !it.value().isObject())
+                    Params::bad(QStringLiteral("\"local_model_params\" entries must map a model name to an object"));
+                LocalModelParams params;
+                QString reason;
+                if (!parseLocalModelParams(it.value().toObject(), &params, &reason))
+                    Params::bad(QStringLiteral("local_model_params.%1: %2").arg(model, reason));
+                if (!params.isEmpty())
+                    parsed.insert(model, params);
+            }
+            c.localModelParams = parsed;
+            providerSettingsTouched = true;
+        }
         if (providerSettingsTouched) {
             if (!c.openTerminalPath.isEmpty() && !QDir::isAbsolutePath(c.openTerminalPath))
                 Params::bad(QStringLiteral("\"open_terminal_path\" must be an absolute path"));
@@ -2039,6 +2073,8 @@ private:
         s.ended.reset();
         s.lastResult.clear();
         s.lastStatus.clear();
+        s.lastErrorKind.clear();
+        s.lastErrorMessage.clear();
         s.inbox.clear();
         s.subagents.clear();
         ++s.conversation;
@@ -2188,6 +2224,8 @@ private:
             if (ServerSession *s = find()) {
                 s->lastResult.clear();
                 s->lastStatus.clear();
+                s->lastErrorKind.clear();
+                s->lastErrorMessage.clear();
                 publishState(*s);
             }
         });
@@ -2203,6 +2241,8 @@ private:
             if (ServerSession *s = find()) {
                 s->lastResult = o.resultText;
                 s->lastStatus = o.status;
+                s->lastErrorKind = o.errorKind;
+                s->lastErrorMessage = o.errorMessage;
                 if (s->saved)
                     savedTurnFinished(*s);
                 publishState(*s);

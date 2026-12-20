@@ -144,14 +144,18 @@ void OpenAICompatClient::sendChatCompletion(const OpenAIChatRequest &request)
         netReq.setRawHeader(QByteArrayLiteral("Authorization"), QByteArrayLiteral("Bearer ") + request.apiKey.toUtf8());
     netReq.setTransferTimeout(180000);
 
-    QJsonObject body;
+    QJsonObject body = request.extraBody;
     body.insert(QStringLiteral("model"), request.model);
     body.insert(QStringLiteral("messages"), request.messages);
     body.insert(QStringLiteral("stream"), request.stream);
     if (request.stream)
         body.insert(QStringLiteral("stream_options"), QJsonObject{{QStringLiteral("include_usage"), true}});
+    else
+        body.remove(QStringLiteral("stream_options"));
     if (!request.tools.isEmpty())
         body.insert(QStringLiteral("tools"), request.tools);
+    else
+        body.remove(QStringLiteral("tools"));
 
     const QByteArray payload = QJsonDocument(body).toJson(QJsonDocument::Compact);
     m_chatReply = m_nam.post(netReq, payload);

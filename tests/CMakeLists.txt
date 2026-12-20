@@ -37,6 +37,7 @@ licode_add_test(test_codex)         # 0.2: the Codex adapter against the fake co
 licode_add_test(test_import)        # 0.2: reading synthetic Claude Code and Codex stores
 licode_add_test(test_openai_compat) # Gemini & Local (Ollama/Open WebUI) streaming, tools, permissions, config
 licode_add_test(test_skills_store)  # Native skills, slash commands, and Open WebUI importer
+licode_add_test(test_local_model_params) # local model advanced params
 
 if(BUILD_DESKTOP)
     # E18: the Electron hardening of licode-desktop, checked in a real

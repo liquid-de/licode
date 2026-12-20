@@ -1110,6 +1110,24 @@ private Q_SLOTS:
         QCOMPARE(::stat(QFile::encodeName(s.sb.config + QStringLiteral("/licode")).constData(), &st), 0);
         QCOMPARE(st.st_mode & 0777, mode_t(0700));
 
+        // Local model params: replaced as a whole map, validated, empty entries dropped.
+        QVERIFY(c.value(QStringLiteral("local_model_params")).toObject().isEmpty());
+        const QJsonObject gemma{{QStringLiteral("num_ctx"), 32768}, {QStringLiteral("think"), false}};
+        c = s.result(QStringLiteral("config/write"), {{QStringLiteral("local_model_params"), QJsonObject{
+            {QStringLiteral("*"), QJsonObject{{QStringLiteral("temperature"), 0.65}}},
+            {QStringLiteral("gemma4:12b"), gemma},
+            {QStringLiteral("unset"), QJsonObject{}}}}});
+        const QJsonObject mp = c.value(QStringLiteral("local_model_params")).toObject();
+        QCOMPARE(mp.keys(), (QStringList{QStringLiteral("*"), QStringLiteral("gemma4:12b")}));
+        QCOMPARE(mp.value(QStringLiteral("gemma4:12b")).toObject(), gemma);
+        QCOMPARE(errorCode(s.call(QStringLiteral("config/write"), {{QStringLiteral("local_model_params"), QJsonObject{
+            {QStringLiteral("x"), QJsonObject{{QStringLiteral("temperature"), 9}}}}}})), -32602);
+        QCOMPARE(errorCode(s.call(QStringLiteral("config/write"), {{QStringLiteral("local_model_params"), 1}})), -32602);
+        c = s.result(QStringLiteral("config/read"));
+        QCOMPARE(c.value(QStringLiteral("local_model_params")).toObject().size(), 2); // a refused write changes nothing
+        c = s.result(QStringLiteral("config/write"), {{QStringLiteral("local_model_params"), QJsonObject{}}});
+        QVERIFY(c.value(QStringLiteral("local_model_params")).toObject().isEmpty());
+
         // The desktop app's appearance: system by default, light or dark.
         QCOMPARE(c.value(QStringLiteral("appearance")).toString(), QStringLiteral("system"));
         QCOMPARE(errorCode(s.call(QStringLiteral("config/write"), {{QStringLiteral("appearance"), QStringLiteral("sepia")}})), -32602);

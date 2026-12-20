@@ -23,6 +23,9 @@ namespace licode {
 namespace {
 
 constexpr int kMaxToolRoundsPerTurn = 25;
+// Identical consecutive tool-call steps allowed before the turn is stopped
+// (the first repeat gets a warning, the next one ends the turn).
+constexpr int kMaxIdenticalToolRepeats = 2;
 
 QString describeToolCall(const QString &tool, const QJsonObject &args, bool outsideWorkspace)
 {
@@ -347,6 +350,7 @@ OpenAICompatOptions openAICompatOptionsFromLaunch(const RuntimeLaunch &launch, P
     o.model = model;
     o.systemPrompt = systemPrompt;
     o.localBackend = launch.config.localBackend;
+    o.localModelParams = launch.config.localModelParams;
     o.ollamaUrl = QUrl(launch.config.ollamaUrl, QUrl::StrictMode);
     o.openWebUiUrl = QUrl(launch.config.openWebUiUrl, QUrl::StrictMode);
     o.openWebUiApiKey = launch.config.openWebUiApiKey;
@@ -499,6 +503,7 @@ OpenAICompatSession::OpenAICompatSession(const OpenAICompatOptions &options, QOb
                 }
 
                 m_pendingTools.clear();
+                QString signature;
                 for (const OpenAIToolCall &tc : toolCalls) {
                     PendingTool pt;
                     pt.call = tc;
@@ -506,7 +511,33 @@ OpenAICompatSession::OpenAICompatSession(const OpenAICompatOptions &options, QOb
                     if (argsDoc.isObject())
                         pt.parsedArgs = argsDoc.object();
                     m_pendingTools.append(pt);
+                    // Parsed and re-serialised so key order and whitespace do not matter.
+                    signature += tc.name + QLatin1Char('\n')
+                        + (argsDoc.isObject() ? QString::fromUtf8(QJsonDocument(pt.parsedArgs).toJson(QJsonDocument::Compact))
+                                              : tc.arguments)
+                        + QLatin1Char('\n');
                 }
+                if (signature == m_lastToolSignature) {
+                    ++m_toolRepeats;
+                } else {
+                    m_lastToolSignature = signature;
+                    m_toolRepeats = 0;
+                }
+                if (m_toolRepeats >= kMaxIdenticalToolRepeats) {
+                    // Every call needs a result, or the next request is invalid.
+                    for (const PendingTool &pt : std::as_const(m_pendingTools)) {
+                        m_messages.append(QJsonObject{
+                            {QStringLiteral("role"), QStringLiteral("tool")},
+                            {QStringLiteral("tool_call_id"), pt.call.id},
+                            {QStringLiteral("content"), QStringLiteral("Not run: identical to the previous calls.")},
+                        });
+                    }
+                    finishTurn(QStringLiteral("error"), safeText, QStringLiteral("repeated_tool_call"),
+                               QStringLiteral("Stopped: the model repeated the same tool call %1 times in a row")
+                                   .arg(m_toolRepeats + 1));
+                    return;
+                }
+                m_repeatNudgePending = m_toolRepeats > 0;
                 m_toolIndex = 0;
                 processNextTool();
             });
@@ -690,6 +721,9 @@ bool OpenAICompatSession::sendPrompt(const QString &text, const QList<PromptAtta
     m_stepUsage = QJsonObject{};
     m_turnDenials = 0;
     m_toolRounds = 0;
+    m_lastToolSignature.clear();
+    m_toolRepeats = 0;
+    m_repeatNudgePending = false;
     m_retriedWithoutTools = false;
     m_compacting = false;
 
@@ -756,6 +790,9 @@ bool OpenAICompatSession::requestCompact(QString *error)
     m_stepUsage = QJsonObject{};
     m_turnDenials = 0;
     m_toolRounds = 0;
+    m_lastToolSignature.clear();
+    m_toolRepeats = 0;
+    m_repeatNudgePending = false;
     m_compacting = true;
     Q_EMIT turnStarted();
 
@@ -770,6 +807,7 @@ bool OpenAICompatSession::requestCompact(QString *error)
     req.baseUrl = m_options.baseUrl;
     req.apiKey = m_options.apiKey;
     req.model = m_model;
+    req.extraBody = requestParams();
     req.messages = reqMessages;
     req.stream = true;
     m_client.sendChatCompletion(req);
@@ -893,6 +931,15 @@ static QJsonObject imageToolSchema(const QString &name, const QString &descripti
                                                     {QStringLiteral("parameters"), parameters}}}};
 }
 
+QJsonObject OpenAICompatSession::requestParams() const
+{
+    if (m_options.runtime != Runtime::Local)
+        return {};
+    const LocalModelParams params = mergeLocalModelParams(m_options.localModelParams.value(QStringLiteral("*")),
+                                                          m_options.localModelParams.value(m_model));
+    return localModelParamsRequestFields(params, m_options.localBackend);
+}
+
 void OpenAICompatSession::startModelStep()
 {
     if (m_state != State::Busy)
@@ -903,6 +950,7 @@ void OpenAICompatSession::startModelStep()
     req.baseUrl = m_options.baseUrl;
     req.apiKey = m_options.apiKey;
     req.model = m_model;
+    req.extraBody = requestParams();
     req.messages = buildRequestMessages();
     if (!m_toolsDisabled) {
         req.tools = OpenTerminalExecutor::toolSchemas();
@@ -930,6 +978,15 @@ void OpenAICompatSession::processNextTool()
             finishTurn(QStringLiteral("error"), {}, QStringLiteral("tool_loop_limit"),
                        QStringLiteral("Stopped after %1 tool rounds in one turn").arg(kMaxToolRoundsPerTurn));
             return;
+        }
+        if (m_repeatNudgePending) {
+            m_repeatNudgePending = false;
+            m_messages.append(QJsonObject{
+                {QStringLiteral("role"), QStringLiteral("user")},
+                {QStringLiteral("content"),
+                 QStringLiteral("Note: you just repeated your previous tool call exactly, and its result is above. "
+                                "Do not repeat it again: change your approach, or stop and report what is blocking you.")},
+            });
         }
         startModelStep();
         return;

@@ -244,6 +244,29 @@ UserConfig loadUserConfig(const QString &directory)
                 readStr("openTerminalPath", cfg.openTerminalPath);
                 readStr("openTerminalUrl", cfg.openTerminalUrl);
                 readStr("openTerminalApiKey", cfg.openTerminalApiKey);
+                const QJsonValue mpValue = entry.value(QStringLiteral("modelParams"));
+                if (entry.contains(QStringLiteral("modelParams")) && !mpValue.isObject()) {
+                    cfg.problems.append({QStringLiteral("providers.json"), QStringLiteral("local.modelParams must be an object")});
+                } else if (mpValue.isObject()) {
+                    const QJsonObject mp = mpValue.toObject();
+                    for (auto it = mp.begin(); it != mp.end(); ++it) {
+                        const QString model = it.key().trimmed();
+                        QString reason;
+                        LocalModelParams params;
+                        if (model.isEmpty() || model.size() > 256)
+                            reason = QStringLiteral("model name must be 1..256 characters");
+                        else if (!it.value().isObject())
+                            reason = QStringLiteral("must be an object");
+                        else
+                            parseLocalModelParams(it.value().toObject(), &params, &reason);
+                        if (!reason.isEmpty()) {
+                            cfg.problems.append({QStringLiteral("providers.json"), QStringLiteral("local.modelParams.%1: %2").arg(it.key(), reason)});
+                            continue;
+                        }
+                        if (!params.isEmpty())
+                            cfg.localModelParams.insert(model, params);
+                    }
+                }
             }
         }
     }
@@ -382,6 +405,13 @@ bool saveProviderSettings(const UserConfig &config, QString *error, const QStrin
         local.insert(QStringLiteral("openTerminalUrl"), config.openTerminalUrl.trimmed());
     if (!config.openTerminalApiKey.trimmed().isEmpty())
         local.insert(QStringLiteral("openTerminalApiKey"), config.openTerminalApiKey.trimmed());
+    QJsonObject modelParams;
+    for (auto it = config.localModelParams.cbegin(); it != config.localModelParams.cend(); ++it) {
+        if (!it.key().trimmed().isEmpty() && !it.value().isEmpty())
+            modelParams.insert(it.key().trimmed(), localModelParamsToJson(it.value()));
+    }
+    if (!modelParams.isEmpty())
+        local.insert(QStringLiteral("modelParams"), modelParams);
     obj.insert(QStringLiteral("local"), local);
 
     if (!config.geminiApiKey.trimmed().isEmpty())
@@ -399,6 +429,12 @@ QString effectiveGeminiApiKey(const UserConfig &config)
     if (!config.geminiApiKey.trimmed().isEmpty())
         return config.geminiApiKey.trimmed();
     return qEnvironmentVariable("GEMINI_API_KEY").trimmed();
+}
+
+LocalModelParams effectiveLocalModelParams(const UserConfig &config, const QString &model)
+{
+    return mergeLocalModelParams(config.localModelParams.value(QStringLiteral("*")),
+                                 config.localModelParams.value(model.trimmed()));
 }
 
 bool isLocalBackend(const QString &value)

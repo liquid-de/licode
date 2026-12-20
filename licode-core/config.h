@@ -3,7 +3,10 @@
 
 #pragma once
 
+#include "local/modelparams.h"
 #include "permissionmode.h"
+
+#include <QMap>
 
 #include <QString>
 #include <QStringList>
@@ -61,6 +64,9 @@ struct UserConfig {
     QString openTerminalPath;
     QString openTerminalUrl;
     QString openTerminalApiKey;
+    // providers.json local.modelParams: model id -> params; key "*" holds the
+    // defaults for every local model. Entries with empty params are not saved.
+    QMap<QString, LocalModelParams> localModelParams;
 
     // A file that exists but is not private or not valid. Its settings are
     // ignored and the problem is a critical configuration error.
@@ -101,6 +107,8 @@ bool saveProviderSettings(const UserConfig &config, QString *error,
 // Returns config.geminiApiKey if set, else the GEMINI_API_KEY environment variable.
 QString effectiveGeminiApiKey(const UserConfig &config);
 bool isLocalBackend(const QString &value);
+// mergeLocalModelParams(config.localModelParams["*"], config.localModelParams[model]).
+LocalModelParams effectiveLocalModelParams(const UserConfig &config, const QString &model);
 // Validates an HTTP(S) endpoint URL: allows http:// only on loopback
 // (localhost, 127.0.0.1, [::1]); requires https:// for remote hosts.
 // Returns an empty string when valid, or a human-readable error message.

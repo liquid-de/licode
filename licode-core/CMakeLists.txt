@@ -36,6 +36,7 @@ add_library(licode-core STATIC
     openai/openaicompatession.cpp openai/openaicompatession.h
     openai/geminiusagetracker.cpp openai/geminiusagetracker.h
     local/ollamamanager.cpp local/ollamamanager.h
+    local/modelparams.cpp local/modelparams.h
     skillsstore.cpp skillsstore.h
     import/runtimestores.cpp import/runtimestores.h
     diff/gitreader.cpp diff/gitreader.h

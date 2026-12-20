@@ -234,6 +234,43 @@ private Q_SLOTS:
         QVERIFY(!matched);
     }
 
+    void openWebUiTemplateVariables()
+    {
+        NativeCommand c;
+        c.name = QStringLiteral("orchestrate");
+        c.content = QStringLiteral("Mode: {{routing | select:options=[\"auto (a)\",\"light (b)\"]:default=\"auto (a)\"}}\nTask:\n{{task | textarea:required}}\nNotes: {{notes | textarea}}\nAgain: {{ task }} on {{CURRENT_DATE}}");
+        bool matched = false;
+        QCOMPARE(expandCommandText(QStringLiteral("/orchestrate fix the bug"), {c}, &matched),
+                 QStringLiteral("Mode: auto (a)\nTask:\nfix the bug\nNotes: \nAgain: fix the bug on {{CURRENT_DATE}}"));
+        QVERIFY(matched);
+    }
+
+    void openWebUiCurrentExportFormat()
+    {
+        // Shapes of current Open WebUI prompt and skill exports.
+        const QByteArray prompts("[{\"id\":\"b5\",\"command\":\"orchestrate\",\"name\":\"orchestrate\",\"content\":\"Routing: {{routing | select:options=[\\\"x\\\"]:default=\\\"x\\\"}}\\nTask:\\n{{task | textarea:required}}\",\"is_active\":true}]");
+        QString err;
+        OpenWebUiImportPreview p = parseOpenWebUiExportJson(prompts, {}, {}, &err);
+        QVERIFY(err.isEmpty());
+        QCOMPARE(p.commands.size(), 1);
+        QCOMPARE(p.commands.first().command.name, QStringLiteral("orchestrate"));
+        QCOMPARE(p.commands.first().command.argumentHint, QStringLiteral("<task>"));
+
+        const QByteArray skills("[{\"id\":\"task-orchestrator\",\"name\":\"Task Orchestrator\",\"description\":\"Plans tasks.\",\"files\":[{\"path\":\"SKILL.md\",\"content\":\"---\\nname: task-orchestrator\\ndescription: From frontmatter.\\n---\\n\\n# Task Orchestrator\\n\\nBody text.\"}],\"is_active\":true},{\"id\":\"no-desc\",\"name\":\"No Desc\",\"files\":[{\"path\":\"notes/SKILL.md\",\"content\":\"---\\ndescription: Only here.\\n---\\nBody two.\"}],\"is_active\":false},{\"id\":\"empty\",\"name\":\"Empty\",\"files\":[]}]");
+        p = parseOpenWebUiExportJson(skills, {}, {}, &err);
+        QVERIFY(err.isEmpty());
+        QCOMPARE(p.skills.size(), 2);
+        const NativeSkill &a = p.skills.at(0).skill;
+        QCOMPARE(a.slug, QStringLiteral("task-orchestrator"));
+        QCOMPARE(a.name, QStringLiteral("Task Orchestrator"));
+        QCOMPARE(a.description, QStringLiteral("Plans tasks."));
+        QCOMPARE(a.content, QStringLiteral("# Task Orchestrator\n\nBody text."));
+        const NativeSkill &b = p.skills.at(1).skill;
+        QCOMPARE(b.description, QStringLiteral("Only here."));
+        QCOMPARE(b.content, QStringLiteral("Body two."));
+        QVERIFY(!b.enabled);
+    }
+
     void openWebUiJsonImportAndRedaction()
     {
         NativeSkill existingSkill;

@@ -4,6 +4,7 @@
 #pragma once
 
 #include "agentsession.h"
+#include "local/modelparams.h"
 #include "local/ollamamanager.h"
 #include "openai/openaicompatclient.h"
 #include "openai/openterminalexecutor.h"
@@ -13,6 +14,7 @@
 #include <QJsonArray>
 #include <QJsonObject>
 #include <QList>
+#include <QMap>
 #include <QProcessEnvironment>
 #include <QString>
 #include <QUrl>
@@ -36,6 +38,8 @@ struct OpenAICompatOptions {
     QUrl ollamaUrl = QUrl(QStringLiteral("http://127.0.0.1:11434"));
     QUrl openWebUiUrl = QUrl(QStringLiteral("http://127.0.0.1:8080"));
     QString openWebUiApiKey;
+    // providers.json local.modelParams; applied per request for the current model.
+    QMap<QString, LocalModelParams> localModelParams;
     QString openTerminalPath;
     QString openTerminalUrl;
     QString openTerminalApiKey;
@@ -113,6 +117,8 @@ private:
     void failStartup(const QString &error);
 
     QJsonArray buildRequestMessages() const;
+    // Local runtime only: the merged "*" + current-model params for the backend.
+    QJsonObject requestParams() const;
     void startModelStep();
     void processNextTool();
     void executeCurrentTool();
@@ -143,6 +149,11 @@ private:
     QJsonObject m_stepUsage;
     int m_turnDenials = 0;
     int m_toolRounds = 0;
+    // Loop guard: the tool calls of the previous step and how many steps in a
+    // row repeated them exactly.
+    QString m_lastToolSignature;
+    int m_toolRepeats = 0;
+    bool m_repeatNudgePending = false;
     bool m_toolsDisabled = false;
     bool m_retriedWithoutTools = false;
     bool m_compacting = false;
