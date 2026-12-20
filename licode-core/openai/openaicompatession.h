@@ -32,6 +32,7 @@ struct OpenAICompatOptions {
     PermissionMode mode = PermissionMode::Manual;
     QString model;
     QString systemPrompt;
+    QString savedSessionId;
     QUrl baseUrl;        // OpenAI-compatible base URL (/v1beta/openai, /v1, or /api)
     QString apiKey;
     QString localBackend = QStringLiteral("ollama"); // "ollama" or "open-webui"
@@ -79,6 +80,8 @@ public:
     Runtime runtime() const override { return m_options.runtime; }
     void start() override;
     bool sendPrompt(const QString &text, const QList<PromptAttachment> &attachments = {}) override;
+    bool canRewind() const override { return true; }
+    bool rewindToTurn(int turn, QString *error) override;
     bool requestCompact(QString *error) override;
     bool answer(const QString &requestId, ApprovalChoice choice,
                 PermissionMode mode = PermissionMode::Manual, const QJsonArray &answers = {}) override;
@@ -104,7 +107,6 @@ public:
     QString runtimeSessionId() const override { return m_sessionId; }
     QList<Approval> openApprovals() const override;
     QStringList stderrTail() const override { return {}; }
-    int turnCount() const override { return m_turnCount; }
 
 private:
     struct PendingTool {
@@ -141,7 +143,6 @@ private:
     QString m_sessionId;
     QList<ModelInfo> m_models;
     bool m_modelsReported = false;
-    int m_turnCount = 0;
 
     QJsonArray m_messages;
     StreamRedactor m_streamRedactor;

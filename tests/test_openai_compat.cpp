@@ -316,6 +316,7 @@ void TestOpenAICompat::testMultiTurnToolLoopAndPermissions()
 
     int chatTurn = 0;
     bool sigReplayed = false;
+    QByteArray lastRequest;
     server.handler = [&](const MockHttpServer::Request &req, QTcpSocket *sock) {
         if (req.path == QByteArrayLiteral("/api/tags")) {
             MockHttpServer::sendJson(sock, 200, QJsonObject{
@@ -327,6 +328,7 @@ void TestOpenAICompat::testMultiTurnToolLoopAndPermissions()
             return;
         }
         if (req.path == QByteArrayLiteral("/v1/chat/completions")) {
+            lastRequest = req.body;
             ++chatTurn;
             if (chatTurn == 1) {
                 // Turn 1: ask to write_file (requires approval in Manual mode).
@@ -451,6 +453,21 @@ void TestOpenAICompat::testMultiTurnToolLoopAndPermissions()
     }
     QVERIFY(chatRequests >= 5);
 
+    QVERIFY(session.canRewind());
+    QVERIFY(session.rewindToTurn(2, &err));
+    QCOMPARE(session.turnCount(), 1);
+    QVERIFY(session.sendPrompt(QStringLiteral("Replacement prompt")));
+    QVERIFY(!session.rewindToTurn(1, &err));
+    QVERIFY(finishedSpy.wait(5000));
+    QVERIFY(lastRequest.contains("Replacement prompt"));
+    QVERIFY(lastRequest.contains("call_w1"));
+    QVERIFY(!lastRequest.contains("call_w2"));
+    QVERIFY(!lastRequest.contains("call_e1"));
+    QVERIFY(!lastRequest.contains("Try writing blocked.txt"));
+    QCOMPARE(session.turnCount(), 2);
+    QVERIFY(session.requestCompact(&err));
+    QVERIFY(finishedSpy.wait(5000));
+    QVERIFY(!session.rewindToTurn(2, &err));
     session.stop();
 }
 
@@ -1076,6 +1093,14 @@ void TestOpenAICompat::testGeminiSessionRequestUsage()
     }
     QVERIFY(foundRpm);
 
+    QVERIFY(session.rewindToTurn(1, &err));
+    QCOMPARE(session.turnCount(), 0);
+    QVERIFY(session.sendPrompt(QStringLiteral("Updated Gemini")));
+    QVERIFY(finishedSpy.wait(5000));
+    QCOMPARE(session.turnCount(), 1);
+    for (const Event &e : session.record().events())
+        if (e.type == EventType::TurnStarted)
+            QCOMPARE(e.data.value(QStringLiteral("text")).toString(), QStringLiteral("Updated Gemini"));
     session.stop();
 }
 

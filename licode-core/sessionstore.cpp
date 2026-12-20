@@ -187,7 +187,7 @@ bool SessionStore::saveEvents(const QString &id, const QJsonArray &events, QStri
                                    {{QStringLiteral("events"), kept}, {QStringLiteral("truncated"), first > 0}}, error);
 }
 
-QJsonArray SessionStore::readEvents(const QString &id, bool *truncated) const
+QJsonArray SessionStore::readEvents(const QString &id, bool *truncated, int turns) const
 {
     if (truncated)
         *truncated = false;
@@ -198,7 +198,17 @@ QJsonArray SessionStore::readEvents(const QString &id, bool *truncated) const
         return {};
     if (truncated)
         *truncated = r.object.value(QStringLiteral("truncated")).toBool();
-    return r.object.value(QStringLiteral("events")).toArray();
+    QJsonArray events = r.object.value(QStringLiteral("events")).toArray();
+    // Older versions restarted numbering on resume. The file may only
+    // contain a suffix, so number the prompts from the saved total.
+    for (qsizetype i = events.size(); turns > 0 && i-- > 0;) {
+        QJsonObject event = events.at(i).toObject();
+        if (event.value(QStringLiteral("type")) == QLatin1String("turn_started")) {
+            event.insert(QStringLiteral("turn"), turns--);
+            events.replace(i, event);
+        }
+    }
+    return events;
 }
 
 bool SessionStore::remove(const QString &id, QString *error) const

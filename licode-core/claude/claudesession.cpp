@@ -7,6 +7,7 @@
 #include "claude/claudeversion.h"
 
 #include <QJsonDocument>
+#include <QUuid>
 
 #include <cmath>
 
@@ -176,6 +177,8 @@ ClaudeSession::ClaudeSession(ClaudeRunOptions options, QObject *parent)
     , m_options(std::move(options))
 {
     m_options.includePartialMessages = true;
+    if (!m_options.forkSession)
+        m_runtimeSessionId = m_options.resumeSessionId;
     m_mode = m_options.mode;
     m_model = m_options.model;
     m_bypassLaunched = m_options.allowBypassPermissions;
@@ -247,7 +250,45 @@ void ClaudeSession::sendControl(const QString &id, const QJsonObject &request)
 
 void ClaudeSession::record(EventType type, QJsonObject data)
 {
-    emit eventRecorded(m_record.append(type, std::move(data)));
+    appendEvent(type, std::move(data));
+}
+
+void ClaudeSession::indexEvent(const Event &event)
+{
+    if (event.type == EventType::TurnStarted) {
+        if (m_turns == 1 || !QUuid(m_assistantUuid).isNull())
+            m_rewindPoints.insert(m_turns, m_assistantUuid);
+        m_assistantUuid.clear();
+    } else if (event.type == EventType::TurnCompleted) {
+        m_assistantUuid = str(event.data, "assistant_uuid");
+    } else if (event.type == EventType::Compaction) {
+        m_assistantUuid.clear();
+    }
+}
+
+bool ClaudeSession::rewindToTurn(int turn, QString *error)
+{
+    if (!canRewind() || m_state != State::Idle || !m_rewindPoints.contains(turn)
+        || (turn > 1 && m_runtimeSessionId.isEmpty()) || !m_pending.isEmpty()) {
+        if (error)
+            *error = QStringLiteral("Claude Code cannot resume at that message right now");
+        return false;
+    }
+    m_options.resumeSessionId = turn == 1 ? QString() : m_runtimeSessionId;
+    m_options.resumeSessionAt = m_rewindPoints.value(turn).toString();
+    m_options.forkSession = false;
+    m_options.mode = m_mode;
+    m_options.model = m_requestedModel.isEmpty() ? m_model : m_requestedModel;
+    m_options.effort = m_effort;
+    m_rewindTurn = turn;
+    m_restarting = true;
+    m_state = State::Starting;
+    m_acceptPromptSuggestion = false;
+    // Closing stdin lets the runtime finish flushing its transcript.
+    m_inputClosed = true;
+    m_process.closeWriteChannel();
+    m_killTimer.start(2000);
+    return true;
 }
 
 bool ClaudeSession::sendPrompt(const QString &text, const QList<PromptAttachment> &attachments)
@@ -344,7 +385,11 @@ void ClaudeSession::onStderr()
 
 void ClaudeSession::handleLine(const QByteArray &line)
 {
+    if (m_restarting)
+        return;
     const ClaudeTranslation t = ClaudeTranslator::translateLine(line);
+    if (isTurnActive() && t.assistantUuid)
+        m_assistantUuid = *t.assistantUuid;
 
     if (t.result) {
         if (m_state == State::Starting) {
@@ -391,7 +436,11 @@ void ClaudeSession::handleLine(const QByteArray &line)
             const QString rest = m_deltaRedactor.finish();
             if (!rest.isEmpty())
                 record(EventType::TextDelta, {{QStringLiteral("text"), rest}});
-            break;
+            QJsonObject completed = data;
+            if (canRewind() && !QUuid(m_assistantUuid).isNull())
+                completed.insert(QStringLiteral("assistant_uuid"), m_assistantUuid);
+            record(type, completed);
+            continue;
         }
         case EventType::PromptSuggestion:
             if (m_state != State::Idle || !m_acceptPromptSuggestion)
@@ -528,7 +577,12 @@ void ClaudeSession::handleInitialize(const QJsonObject &resp)
         return;
     }
     m_state = State::Idle;
-    emit ready();
+    if (m_rewindTurn) {
+        m_assistantUuid = m_options.resumeSessionAt;
+        completeRewind(std::exchange(m_rewindTurn, 0));
+    } else {
+        emit ready();
+    }
 }
 
 void ClaudeSession::handleControlResponse(const QJsonObject &message)
@@ -964,6 +1018,8 @@ void ClaudeSession::finishTurn(const QJsonObject &result)
 
 void ClaudeSession::stop()
 {
+    m_rewindTurn = 0;
+    m_restarting = false;
     if (m_state == State::Ended || m_state == State::NotStarted) {
         if (m_state == State::NotStarted)
             endSession(0, {});
@@ -1013,6 +1069,21 @@ void ClaudeSession::onProcessError(QProcess::ProcessError error)
 
 void ClaudeSession::onProcessFinished(int exitCode, QProcess::ExitStatus status)
 {
+    if (std::exchange(m_restarting, false)) {
+        m_killTimer.stop();
+        m_lines = {};
+        m_stderrPartial.clear();
+        m_models.clear();
+        m_commands = {};
+        m_closed.clear();
+        m_modelsReported = m_effortCapabilitiesReported = m_usageDetachedSupported = false;
+        m_planExitTarget.reset();
+        m_inputClosed = false;
+        m_runtimeSessionId = m_options.resumeSessionId;
+        m_state = State::NotStarted;
+        start();
+        return;
+    }
     onStdout();
     const QByteArray rest = m_lines.takeRemainder();
     if (!rest.isEmpty() && m_state != State::Ended)

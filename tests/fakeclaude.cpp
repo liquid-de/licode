@@ -154,6 +154,8 @@ int main(int argc, char **argv)
     QString lastRequestId;     // as sent by Licode
     QString recordedRequestId; // as in the fixture
     bool wroteOne = false;
+    int assistant = 0;
+    qsizetype prompt = 0;
     for (qsizetype i = 1; i < lines.size(); ++i) { // line 0 is the header
         if (lines.at(i).trimmed().isEmpty())
             continue;
@@ -174,6 +176,8 @@ int main(int argc, char **argv)
                 return exitCode;
             const QJsonObject got = QJsonDocument::fromJson(QByteArray::fromStdString(line)).object();
             const QString wantType = msg.value(QStringLiteral("type")).toString();
+            if (wantType == QLatin1String("user"))
+                prompt = i;
             const QString wantSub = msg.value(QStringLiteral("request")).toObject().value(QStringLiteral("subtype")).toString();
             const QString gotType = got.value(QStringLiteral("type")).toString();
             const QString gotSub = got.value(QStringLiteral("request")).toObject().value(QStringLiteral("subtype")).toString();
@@ -202,7 +206,11 @@ int main(int argc, char **argv)
             out("this line is not json {", false);
             out(R"({"type":"future_event_type","detail":{"x":1}})", false);
         }
+        if (mode == "rewind" && msg.value(QStringLiteral("type")) == QLatin1String("assistant"))
+            msg.insert(QStringLiteral("uuid"), QStringLiteral("00000000-0000-4000-8000-%1").arg(++assistant, 12, 10, QLatin1Char('0')));
         out(QJsonDocument(msg).toJson(QJsonDocument::Compact), chunked);
+        if (mode == "rewind" && prompt && msg.value(QStringLiteral("type")) == QLatin1String("result"))
+            i = prompt - 1; // repeat the one-turn fixture until EOF
         if (mode == "crash" && wroteOne)
             return 3;
         wroteOne = true;

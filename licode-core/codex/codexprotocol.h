@@ -17,6 +17,7 @@ inline constexpr const char *kInitialize = "initialize";
 inline constexpr const char *kThreadStart = "thread/start";
 inline constexpr const char *kThreadCompactStart = "thread/compact/start";
 inline constexpr const char *kThreadFork = "thread/fork";
+inline constexpr const char *kThreadRevert = "thread/revert";
 inline constexpr const char *kThreadResume = "thread/resume";
 inline constexpr const char *kTurnStart = "turn/start";
 inline constexpr const char *kTurnInterrupt = "turn/interrupt";
@@ -45,7 +46,7 @@ inline constexpr const char *kMcpElicitation = "mcpServer/elicitation/request";
 inline QStringList clientRequests()
 {
     return {QString::fromLatin1(kInitialize), QString::fromLatin1(kThreadStart), QString::fromLatin1(kThreadFork),
-            QString::fromLatin1(kThreadResume), QString::fromLatin1(kThreadCompactStart), QString::fromLatin1(kTurnStart), QString::fromLatin1(kTurnInterrupt), QString::fromLatin1(kModelList),
+            QString::fromLatin1(kThreadRevert), QString::fromLatin1(kThreadResume), QString::fromLatin1(kThreadCompactStart), QString::fromLatin1(kTurnStart), QString::fromLatin1(kTurnInterrupt), QString::fromLatin1(kModelList),
             QString::fromLatin1(kAccountRead), QString::fromLatin1(kAccountRateLimitsRead), QString::fromLatin1(kSkillsExtraRootsSet)};
 }
 inline QStringList serverNotifications()
@@ -81,6 +82,7 @@ inline QList<ParamUse> parameterUses()
         {"ThreadResumeParams", {QStringLiteral("threadId"), QStringLiteral("cwd"), QStringLiteral("approvalPolicy"),
                                 QStringLiteral("approvalsReviewer"), QStringLiteral("sandbox"), QStringLiteral("excludeTurns"),
                                 QStringLiteral("model"), QStringLiteral("config")}},
+        {"ThreadRevertParams", {QStringLiteral("threadId"), QStringLiteral("beforeTurnId")}},
         {"ThreadCompactStartParams", {QStringLiteral("threadId")}},
         {"TurnStartParams", {QStringLiteral("threadId"), QStringLiteral("input"), QStringLiteral("approvalPolicy"),
                              QStringLiteral("sandboxPolicy"), QStringLiteral("approvalsReviewer"), QStringLiteral("model"), QStringLiteral("effort")}},

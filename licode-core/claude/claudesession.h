@@ -57,6 +57,8 @@ public:
     void start() override;
     // Idle only. Returns false (and does nothing) otherwise.
     bool sendPrompt(const QString &text, const QList<PromptAttachment> &attachments = {}) override;
+    bool canRewind() const override { return m_options.persistSession; }
+    bool rewindToTurn(int turn, QString *error) override;
     bool requestCompact(QString *error) override;
     // Answers an open approval. `mode` is used with AllowAndSwitchMode.
     // Answers for a request that is no longer open are dropped.
@@ -92,7 +94,6 @@ public:
     QString runtimeSessionId() const override { return m_runtimeSessionId; }
     QList<Approval> openApprovals() const override { return m_open.values(); }
     QStringList stderrTail() const override { return m_stderrTail; }
-    int turnCount() const override { return m_turns; }
 
 private:
     struct Pending {
@@ -155,7 +156,10 @@ private:
     QSet<QString> m_closed;                 // request ids no longer open
     QMap<QString, Pending> m_pending;       // control request id -> change
     int m_nextId = 1;
-    int m_turns = 0;
+    void indexEvent(const Event &event) override;
+    int m_rewindTurn = 0;
+    bool m_restarting = false;
+    QString m_assistantUuid;
     int m_turnDenials = 0;
     bool m_interruptRequested = false;
     bool m_compactionRequested = false;

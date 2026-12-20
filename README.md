@@ -136,6 +136,13 @@ colours and window decorations.
   line each, opening to the input and result), and Copy with the time and
   tokens. Code blocks show their language and a Copy button. An empty chat
   shows a greeting with the composer in the middle.
+- **Edit a sent message** with the pencil beside Copy, or press `Esc` twice
+  in an empty composer to edit the last prompt. `Enter` sends, `Shift+Enter`
+  adds a line, and `Esc` cancels. Sending replaces that turn and all later
+  turns in the conversation. Files changed after this message are not reverted.
+  Edit is available between turns, after the last compaction, in saved Claude
+  and Codex sessions and for live Gemini and Local prompts. Attachments are
+  retained only while this window still has them.
 - **Composer** lets you queue prompts during a turn. **Send now** interrupts
   the turn to send a queued prompt, and `Esc` interrupts the current turn.
   Approval cards appear above the composer. Click the microphone to dictate.

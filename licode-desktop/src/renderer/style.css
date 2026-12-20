@@ -237,6 +237,9 @@ body:not(.show-details) #details, body.no-session #details { visibility: hidden;
   position: absolute; top: 0; right: 0; bottom: 0; width: 6px; cursor: col-resize; z-index: 2;
 }
 #sidebar-resizer:hover, body.resizing #sidebar-resizer { background: linear-gradient(to right, transparent 4px, var(--border-strong) 4px); }
+#details-resizer { position: absolute; top: 0; right: 0; bottom: 0; width: 6px; cursor: col-resize; z-index: 2; }
+body:not(.show-details) #details-resizer, body.no-session #details-resizer { display: none; }
+#details-resizer:hover, body.resizing #details-resizer { background: linear-gradient(to left, transparent 4px, var(--border-strong) 4px); }
 input.switch {
   appearance: none; width: 30px; height: 18px; border-radius: 9px; margin: 0; position: relative; cursor: pointer; flex: none;
   background: var(--border-strong); transition: background 0.12s;
@@ -343,6 +346,7 @@ body.empty-chat #composer { flex: none; }
 .msg:hover .msg-actions, .msg.latest .msg-actions, .msg-actions:focus-within { opacity: 1; }
 .msg.assistant:not(.done) .msg-actions { visibility: hidden; }
 .msg-actions .tool-button { width: 28px; height: 28px; }
+.msg-actions .edit-prompt[hidden] { display: none; }
 .msg-meta { font-size: 11px; font-variant-numeric: tabular-nums; margin-left: 6px; }
 .msg.user .msg-actions { justify-content: flex-end; }
 
@@ -452,7 +456,11 @@ pre.diff div, pre.hunk div { padding: 0 12px; white-space: pre-wrap; overflow-wr
 
 /* Composer: Open WebUI's rounded box, the mode pill and the send button inside. */
 #composer, .composer { padding: 0 max(24px, calc((100% - var(--column)) / 2)) 12px; }
-#welcome .composer { padding: 0; }
+#welcome .composer, .msg.user .composer { padding: 0; }
+.msg.user.editing { width: 90%; }
+.msg.user .composer { width: 100%; }
+.msg.user .composer textarea { width: 100%; field-sizing: content; max-height: 33vh; }
+.edit-warning { color: var(--muted); font-size: 12px; }
 #composer-queue {
   display: grid; gap: 4px; list-style: none; max-height: 22vh;
   margin: 0 0 8px; padding: 0; overflow-y: auto;

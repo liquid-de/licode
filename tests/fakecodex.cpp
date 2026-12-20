@@ -330,6 +330,14 @@ int appServer()
             result.insert(QStringLiteral("thread"), thread);
             threadId = thread.value(QStringLiteral("id")).toString();
             out({{QStringLiteral("id"), id}, {QStringLiteral("result"), result}});
+        } else if (method == QLatin1String("thread/revert")) {
+            if (!setting("FAKE_CODEX_REVERT_ERROR").isEmpty() || params.value(QStringLiteral("threadId")) != threadId
+                || params.value(QStringLiteral("beforeTurnId")).toString().isEmpty()) {
+                out({{QStringLiteral("id"), id}, {QStringLiteral("error"), QJsonObject{
+                    {QStringLiteral("code"), -32600}, {QStringLiteral("message"), QStringLiteral("cannot revert")}}}});
+            } else {
+                out({{QStringLiteral("id"), id}, {QStringLiteral("result"), syntheticThread(params, threadId)}});
+            }
         } else if (method == QLatin1String("turn/start") || method == QLatin1String("thread/compact/start")) {
             if (turnIndex < g_turns.size()) {
                 if (!replayTurn(g_turns.at(turnIndex++), id))

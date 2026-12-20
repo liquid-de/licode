@@ -178,6 +178,8 @@ ClaudeTranslation ClaudeTranslator::translate(const QJsonObject &m)
     if (type == QLatin1String("system")) {
         translateSystem(m, t);
     } else if (type == QLatin1String("assistant")) {
+        if (m.value(QStringLiteral("parent_tool_use_id")).toString().isEmpty())
+            t.assistantUuid = str(m, "uuid");
         translateAssistant(m, t);
     } else if (type == QLatin1String("user")) {
         translateUser(m, t);

@@ -38,6 +38,7 @@ struct ClaudeRunOptions {
     // Passed as `--resume <id> --fork-session`: with --no-session-persistence
     // the fork is never saved, so the original transcript is left as it is.
     QString resumeSessionId;
+    QString resumeSessionAt;
     // A session Licode saved (sessionstore.h): Claude Code keeps its
     // transcript (no --no-session-persistence), and resumeSessionId is
     // continued in place instead of forked.

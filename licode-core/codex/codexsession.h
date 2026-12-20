@@ -93,6 +93,8 @@ public:
     Runtime runtime() const override { return Runtime::Codex; }
     void start() override;
     bool sendPrompt(const QString &text, const QList<PromptAttachment> &attachments = {}) override;
+    bool canRewind() const override { return m_options.persistThread; }
+    bool rewindToTurn(int turn, QString *error) override;
     bool requestCompact(QString *error) override;
     bool answer(const QString &requestId, ApprovalChoice choice, PermissionMode mode = PermissionMode::Manual, const QJsonArray &answers = {}) override;
     void interrupt() override;
@@ -114,7 +116,6 @@ public:
     QString runtimeSessionId() const override { return m_threadId; }
     QList<Approval> openApprovals() const override;
     QStringList stderrTail() const override { return m_stderrTail; }
-    int turnCount() const override { return m_turns; }
 
 Q_SIGNALS:
     void imageGenerated(const QJsonObject &item);
@@ -183,7 +184,9 @@ private:
     QMap<QString, QJsonObject> m_items;   // item id -> started item (for file-change descriptions)
     int m_nextId = 1;
     int m_nextApproval = 1;
-    int m_turns = 0;
+    void indexEvent(const Event &event) override;
+    int m_rewindTurn = 0;
+    bool m_indexTurn = false;
     int m_turnDenials = 0;
     bool m_interruptRequested = false;
     bool m_compactionRequested = false;

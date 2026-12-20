@@ -331,7 +331,7 @@ void CodexSession::replyError(const QJsonValue &id, int code, const QString &mes
 
 void CodexSession::record(EventType type, QJsonObject data)
 {
-    emit eventRecorded(m_record.append(type, std::move(data)));
+    appendEvent(type, std::move(data));
 }
 
 void CodexSession::onStdout()
@@ -399,6 +399,16 @@ void CodexSession::handleResponse(const QJsonObject &message)
                                                    .value(QStringLiteral("message")).toString()).left(300);
     const QJsonObject result = message.value(QStringLiteral("result")).toObject();
 
+    if (purpose == QLatin1String("revert")) {
+        m_handshakeTimer.stop();
+        const int turn = std::exchange(m_rewindTurn, 0);
+        m_state = State::Idle;
+        if (isError || str(result.value(QStringLiteral("thread")).toObject(), "id") != m_threadId)
+            emit rewindFinished(errorText.isEmpty() ? QStringLiteral("Codex did not confirm the rewind") : errorText);
+        else
+            completeRewind(turn);
+        return;
+    }
     if (purpose == QLatin1String("initialize")) {
         if (isError) {
             fail(ExitBackendUnavailable, QStringLiteral("backend_unavailable"),
@@ -867,6 +877,36 @@ void CodexSession::closeApprovals(const QString &reason)
         record(EventType::ApprovalCancelled, {{QStringLiteral("request_id"), id}, {QStringLiteral("cancelled_by"), reason}});
         emit approvalClosed(id, reason);
     }
+}
+
+void CodexSession::indexEvent(const Event &event)
+{
+    if (event.type == EventType::TurnStarted)
+        m_indexTurn = true;
+    else if (event.type == EventType::Compaction)
+        m_indexTurn = false;
+    else if (event.type == EventType::TurnCompleted && m_indexTurn) {
+        const QString id = str(event.data, "turn_id");
+        if (!id.isEmpty())
+            m_rewindPoints.insert(m_turns, id);
+        m_indexTurn = false;
+    }
+}
+
+bool CodexSession::rewindToTurn(int turn, QString *error)
+{
+    if (!canRewind() || m_state != State::Idle || !m_rewindPoints.contains(turn)) {
+        if (error)
+            *error = QStringLiteral("Codex cannot revert that turn");
+        return false;
+    }
+    m_state = State::Starting;
+    m_rewindTurn = turn;
+    m_handshakeTimer.start(m_options.handshakeTimeoutMs);
+    sendRequest(method(codex::kThreadRevert),
+                {{QStringLiteral("threadId"), m_threadId}, {QStringLiteral("beforeTurnId"), m_rewindPoints.value(turn)}},
+                QStringLiteral("revert"));
+    return true;
 }
 
 void CodexSession::beginTurn(const QString &text, bool compact, const QList<PromptAttachment> &attachments)

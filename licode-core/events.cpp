@@ -48,4 +48,15 @@ const Event &SessionRecord::append(EventType type, QJsonObject data)
     return m_events.constLast();
 }
 
+void SessionRecord::truncateFromTurn(int turn)
+{
+    for (qsizetype i = m_events.size(); i-- > 0;) {
+        const Event &e = m_events.at(i);
+        if (e.type == EventType::TurnStarted && e.data.value(QStringLiteral("turn")).toInt() == turn) {
+            m_events.resize(i);
+            return; // Sequence numbers remain unique for live observers.
+        }
+    }
+}
+
 } // namespace licode
