@@ -3371,11 +3371,16 @@ private:
 
 int runSessionCommand(const QStringList &arguments)
 {
-    if (arguments.size() != 1 || arguments.first() == QLatin1String("--help")) {
-        diagnostic(QStringLiteral("Usage: licode session '<JSON object with action %1>'").arg(QLatin1String(kSessionActions)));
+    // Bare parameterless actions (`licode session list`) are accepted as shorthand;
+    // trailing flags such as --json are ignored.
+    static const QStringList bareActions{QStringLiteral("list"), QStringLiteral("models"), QStringLiteral("receive")};
+    const bool bare = !arguments.isEmpty() && bareActions.contains(arguments.first());
+    if (!bare && (arguments.size() != 1 || arguments.first() == QLatin1String("--help"))) {
+        diagnostic(QStringLiteral("Usage: licode session '<JSON object with action %1>', e.g. licode session '{\"action\":\"list\"}'").arg(QLatin1String(kSessionActions)));
         return arguments == QStringList{QStringLiteral("--help")} ? ExitSuccess : ExitInvalidArguments;
     }
-    const auto doc = QJsonDocument::fromJson(arguments.first().toUtf8());
+    const auto doc = bare ? QJsonDocument(QJsonObject{{QStringLiteral("action"), arguments.first()}})
+                          : QJsonDocument::fromJson(arguments.first().toUtf8());
     if (!doc.isObject()) {
         diagnostic(QStringLiteral("Expected a JSON object"));
         return ExitInvalidArguments;
