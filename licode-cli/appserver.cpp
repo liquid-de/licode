@@ -58,6 +58,7 @@
 #include <csignal>
 #include <fcntl.h>
 #include <functional>
+#include <limits>
 #include <map>
 #include <memory>
 #include <unistd.h>
@@ -2448,9 +2449,14 @@ private:
     {
         ServerSession &s = session(p);
         AgentSession &c = liveAgent(s);
-        if (!c.isTurnActive())
-            throw wrongState(QStringLiteral("no_turn"), QStringLiteral("no turn is running"));
-        c.interrupt();
+        const auto turn = p.integer("turn", 1, std::numeric_limits<int>::max());
+        if (!c.isTurnActive() || (turn && *turn != c.turnCount()))
+            throw wrongState(QStringLiteral("no_turn"), QStringLiteral("the requested turn is no longer running"));
+        if (!turn || c.state() != AgentSession::State::Interrupting) {
+            c.interrupt();
+            if (c.state() == AgentSession::State::Interrupting)
+                publishState(s);
+        }
         return QJsonObject{{QStringLiteral("state"), sessionStateName(c.state())}};
     }
 

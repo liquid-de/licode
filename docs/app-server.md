@@ -61,7 +61,7 @@ Every request except `initialize` needs an initialized connection.
 | `session/setEffort` | `session_id`, `effort` | `{session}` |
 | `session/requestUsage` | `session_id` | `{}`; the report arrives as `session/usage` |
 | `turn/start` | `session_id`, `text`, `attachments?` | `{turn}`; `text` may be empty when there are attachments |
-| `turn/interrupt` | `session_id` | `{}`; open approvals close, `turn/finished` follows |
+| `turn/interrupt` | `session_id`, optional `turn` (current turn count) | `{state}`; open approvals close and `turn/finished` follows. Supplying `turn` targets that turn and makes repeat requests while interrupting safe. |
 | `approval/answer` | `session_id`, `request_id`, `decision` (`allow`, `deny`, `allow_and_switch_mode`), `mode?`, `answers?` | Only the options listed in the approval are accepted. For question requests, `allow` requires one answer array per question, containing zero-based option indices or custom text strings. |
 | `import/list` | `what?` (`sessions`, default; `projects`; `skills`), `runtime?`, `limit?` (1–5000, default 200) | `{sessions, total}`, `{projects}` or `{skills}` from the user's own Claude Code and Codex stores, read only and redacted |
 | `import/read` | `ref` (`RUNTIME:ID`) | `{session, entries [{role, text, tool?, timestamp}], truncated}` |

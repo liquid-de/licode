@@ -147,7 +147,7 @@ export const BRIDGE_METHODS: Record<string, Record<string, Field>> = {
     text: { type: 'string', required: true, max: 1024 * 1024 },
     attachments: { type: 'attachments' },
   },
-  'turn/interrupt': { session_id: SESSION_ID },
+  'turn/interrupt': { session_id: SESSION_ID, turn: { type: 'integer' } },
   'approval/answer': {
     session_id: SESSION_ID,
     request_id: { type: 'string', required: true, max: 256 },

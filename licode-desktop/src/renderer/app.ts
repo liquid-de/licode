@@ -62,6 +62,12 @@ declare global {
 const bridge = window.licode;
 const MAX_DEBUG_EVENTS = 5000;
 
+interface QueuedPrompt {
+  text: string;
+  attachments: PromptAttachment[];
+  error?: string;
+}
+
 interface SessionUI {
   snap: SessionSnapshot;
   transcript: HTMLElement;
@@ -88,8 +94,10 @@ interface SessionUI {
   responseText: string[];
   activity: HTMLElement | null;
   compacting: boolean;
-  // A prompt typed before the session was ready, sent once it is.
-  pending: string | null;
+  promptQueue: QueuedPrompt[];
+  sendingPrompt: QueuedPrompt | null;
+  interruptingForPrompt: boolean;
+  submittingDraft: boolean;
   // Pasted pictures and files waiting in the composer.
   attachments: PromptAttachment[];
   // Attachments of prompts sent but not yet seen as turn_started: their
@@ -534,6 +542,8 @@ async function startSession(params: Record<string, unknown>, prompt?: string, at
       replaceSessionInOrder(replaceId, snap.session_id);
       ui.draft = draft;
       ui.attachments.push(...files);
+      ui.promptQueue.push(...old.promptQueue.filter((prompt) => prompt !== old.sendingPrompt));
+      old.promptQueue.length = 0;
       if (current === replaceId) current = snap.session_id;
       const dispose = old.snap.saved_id
         ? call('saved/delete', { id: old.snap.saved_id })
@@ -542,6 +552,7 @@ async function startSession(params: Record<string, unknown>, prompt?: string, at
       void refreshRecent();
       renderSidebar();
       renderMain();
+      void drainPromptQueue(ui);
       return;
     }
   }
@@ -561,12 +572,10 @@ async function startSession(params: Record<string, unknown>, prompt?: string, at
   void refreshSaved();
   void refreshRecent();
   if (prompt?.trim() || attachments.length) {
-    ui.pending = prompt ?? '';
-    ui.draft = prompt ?? '';
-    ui.attachments.push(...attachments);
+    ui.promptQueue.push({ text: prompt ?? '', attachments });
   }
   selectSession(snap.session_id);
-  sendPending(ui);
+  void drainPromptQueue(ui);
 }
 
 function registerSession(snap: SessionSnapshot): SessionUI {
@@ -593,7 +602,10 @@ function registerSession(snap: SessionSnapshot): SessionUI {
       responseText: [],
       activity: null,
       compacting: false,
-      pending: null,
+      promptQueue: [],
+      sendingPrompt: null,
+      interruptingForPrompt: false,
+      submittingDraft: false,
       attachments: [],
       outgoing: [],
     });
@@ -605,26 +617,6 @@ function registerSession(snap: SessionSnapshot): SessionUI {
   }
   const ui = sessions.get(snap.session_id)!;
   return ui;
-}
-
-// Sends the prompt typed on the welcome screen once the runtime is ready.
-function sendPending(ui: SessionUI): void {
-  if (ui.pending === null || ui.snap.state !== 'idle') return;
-  const text = ui.pending;
-  const files = ui.attachments.slice();
-  ui.pending = null;
-  ui.draft = '';
-  const input = ui.snap.session_id === current ? document.querySelector<HTMLTextAreaElement>('#composer-input') : null;
-  if (input) { input.value = ''; input.dispatchEvent(new Event('input')); }
-  void submitPrompt(ui, text, files).then((r) => {
-    if (r.ok) {
-      dropAttachments(ui, files);
-    } else {
-      ui.draft = text;
-      if (input) { input.value = text; input.dispatchEvent(new Event('input')); }
-      notice(ui, 'error', errorText(r.error));
-    }
-  });
 }
 
 function setBusyCursor(on: boolean): void {
@@ -1460,8 +1452,8 @@ function renderControls(ui: SessionUI): void {
     ]),
   );
   box.append(pill);
-  if (s.state !== 'idle' || ui.approvals.length || ui.pending !== null) {
-    box.append(h('span', { class: 'composer-status', 'aria-live': 'polite' }, ui.pending !== null ? `Starting ${rt(ui)}…` : stateLabel(s, ui)));
+  if (s.state !== 'idle' || ui.approvals.length) {
+    box.append(h('span', { class: 'composer-status', 'aria-live': 'polite' }, stateLabel(s, ui)));
   }
 }
 
@@ -1850,7 +1842,8 @@ async function submitPrompt(ui: SessionUI, text: string, attachments: PromptAtta
     // Queued before the call: turn_started may arrive before the answer.
     ui.outgoing.push(attachments);
     const r = await call('turn/start', { session_id, text, attachments });
-    if (!r.ok) ui.outgoing.splice(ui.outgoing.indexOf(attachments), 1);
+    const index = ui.outgoing.indexOf(attachments);
+    if (!r.ok && index !== -1) ui.outgoing.splice(index, 1);
     return r;
   }
   switch (text.trim()) {
@@ -1859,6 +1852,85 @@ async function submitPrompt(ui: SessionUI, text: string, attachments: PromptAtta
     case '/clear': return call('session/clear', { session_id });
     default: return call('turn/start', { session_id, text });
   }
+}
+
+function removeQueuedPrompt(ui: SessionUI, prompt: QueuedPrompt): void {
+  const index = ui.promptQueue.indexOf(prompt);
+  if (index !== -1) ui.promptQueue.splice(index, 1);
+}
+
+async function drainPromptQueue(ui: SessionUI): Promise<void> {
+  if (ui.snap.state !== 'idle' || ui.sendingPrompt || ui.interruptingForPrompt || serverDown) return;
+  const prompt = ui.promptQueue[0];
+  if (!prompt || prompt.error) return;
+  const snapshot = ui.snap;
+  ui.sendingPrompt = prompt;
+  renderPromptQueue(ui);
+  const r = await submitPrompt(ui, prompt.text, prompt.attachments);
+  ui.sendingPrompt = null;
+  if (r.ok) {
+    removeQueuedPrompt(ui, prompt);
+  } else if (r.error.data?.kind !== 'not_idle' || ui.snap === snapshot) {
+    prompt.error = errorText(r.error);
+  }
+  renderPromptQueue(ui);
+  // A started turn will publish a new state before more prompts can run.
+  if (r.ok && ui.snap === snapshot && (prompt.attachments.length || prompt.text.trim() !== '/plan')) return;
+  void drainPromptQueue(ui);
+}
+
+async function interruptTurn(ui: SessionUI): Promise<void> {
+  const r = await call('turn/interrupt', { session_id: ui.snap.session_id, turn: ui.snap.turn_count });
+  if (!r.ok && r.error.data?.kind !== 'no_turn') notice(ui, 'error', errorText(r.error));
+}
+
+async function sendQueuedPromptNow(ui: SessionUI, prompt: QueuedPrompt): Promise<void> {
+  if (ui.interruptingForPrompt || prompt === ui.sendingPrompt || ui.snap.state === 'ended' || serverDown) return;
+  removeQueuedPrompt(ui, prompt);
+  prompt.error = undefined;
+  ui.promptQueue.unshift(prompt);
+  if (ui.snap.state === 'busy') {
+    ui.interruptingForPrompt = true;
+    renderPromptQueue(ui);
+    await interruptTurn(ui);
+    ui.interruptingForPrompt = false;
+  }
+  renderPromptQueue(ui);
+  void drainPromptQueue(ui);
+}
+
+function renderPromptQueue(ui: SessionUI, list = document.getElementById('composer-queue')): void {
+  if (!list || ui.snap.session_id !== current) return;
+  list.hidden = ui.promptQueue.length === 0;
+  list.replaceChildren(...ui.promptQueue.map((prompt) => {
+    const sending = prompt === ui.sendingPrompt;
+    const label = [prompt.text.trim(), ...prompt.attachments.map((file) => file.name)].filter(Boolean).join(' · ');
+    const state = sending ? 'Sending…' : prompt.error ? 'Failed' : 'Queued';
+    const sendNow = h('button', {
+      class: 'small',
+      disabled: sending || ui.interruptingForPrompt || ui.snap.state === 'ended' || serverDown,
+      tooltip: prompt.error ?? (ui.snap.state === 'busy' ? 'Interrupt the current turn and send this prompt' : 'Send this prompt next'),
+      onclick: () => {
+        document.getElementById('composer-input')?.focus();
+        void sendQueuedPromptNow(ui, prompt);
+      },
+    }, 'Send now');
+    const remove = h('button', {
+      class: 'attachment-remove',
+      'aria-label': 'Remove queued prompt',
+      disabled: sending,
+      onclick: () => {
+        document.getElementById('composer-input')?.focus();
+        removeQueuedPrompt(ui, prompt);
+        renderPromptQueue(ui);
+        void drainPromptQueue(ui);
+      },
+    }, icon('close'));
+    return h('li', { class: 'queued-prompt' },
+      h('span', { class: 'composer-status', tooltip: prompt.error }, state),
+      h('span', { class: 'queued-prompt-text', tooltip: visibleText(label) }, visibleText(label)),
+      sendNow, remove);
+  }));
 }
 
 // Removes sent attachments from the composer.
@@ -1957,6 +2029,8 @@ function updateComposerPlaceholder(ui: SessionUI, input = document.querySelector
   if (!input || ui.snap.session_id !== current) return;
   if (ui.snap.state === 'ended') {
     input.placeholder = `${rt(ui)} has stopped. Start a new conversation to continue.`;
+  } else if (ui.snap.state === 'busy' || ui.snap.state === 'interrupting') {
+    input.placeholder = 'Queue a follow-up · Ctrl+Enter to send now';
   } else if (ui.snap.state === 'idle' && ui.promptSuggestion) {
     input.placeholder = `${ui.promptSuggestion} · Tab or →`;
   } else {
@@ -1976,60 +2050,41 @@ function renderComposer(ui: SessionUI): void {
   const input = h('textarea', {
     id: 'composer-input',
     'aria-label': `Message to ${rt(ui)}`,
-    disabled: s.state === 'ended' || busy,
+    disabled: s.state === 'ended' || serverDown,
   }) as HTMLTextAreaElement;
   updateComposerPlaceholder(ui, input);
   input.value = draft;
   const attach = attachmentTray(input, 'composer-attachments', () => ui.attachments, () => updateTray(ui), (message) => notice(ui, 'error', message));
-  let sending = false;
-  let composerEl: HTMLElement | null = null;
-  const setSendingUI = (on: boolean) => {
-    if (!composerEl) return;
-    composerEl.classList.toggle('sending', on);
-    input.readOnly = on;
-    for (const b of composerEl.querySelectorAll<HTMLButtonElement>('button')) {
-      if (on) {
-        if (!b.dataset.prevDisabled) b.dataset.prevDisabled = b.disabled ? '1' : '0';
-        b.disabled = true;
-      } else if (b.dataset.prevDisabled !== undefined) {
-        b.disabled = b.dataset.prevDisabled === '1';
-        delete b.dataset.prevDisabled;
-      }
-    }
-  };
-  const send = async () => {
-    if (sending) return;
-    sending = true;
-    setSendingUI(true);
+  const send = async (now = false) => {
+    if (ui.submittingDraft || input.disabled || (now && ui.interruptingForPrompt)) return;
+    ui.submittingDraft = true;
     try {
       await finishDictation(input);
-      const text = input.value;
+      if (serverDown || ui.snap.state === 'ended' || sessions.get(s.session_id) !== ui) return;
+      const active = s.session_id === current ? document.querySelector<HTMLTextAreaElement>('#composer-input') : null;
+      const text = active?.value ?? ui.draft;
       const files = ui.attachments.slice();
-      if ((!text.trim() && !files.length) || ui.snap.state !== 'idle') return;
-      input.disabled = true;
-      const r = await submitPrompt(ui, text, files);
-      if (r.ok) {
-        const active = s.session_id === current ? document.querySelector<HTMLTextAreaElement>('#composer-input') : null;
-        if (active?.value === text) {
-          active.value = '';
-          active.dispatchEvent(new Event('input'));
-        }
-        if (ui.draft === text) ui.draft = '';
-        dropAttachments(ui, files);
-      } else {
-        notice(ui, 'error', errorText(r.error));
+      if (!text.trim() && !files.length) {
+        const next = ui.promptQueue.find((prompt) => prompt !== ui.sendingPrompt);
+        if (now && next) void sendQueuedPromptNow(ui, next);
+        return;
+      }
+      const prompt = { text, attachments: files };
+      ui.promptQueue.push(prompt);
+      ui.draft = '';
+      if (active) {
+        active.value = '';
+        active.dispatchEvent(new Event('input'));
+      }
+      dropAttachments(ui, files);
+      if (now) void sendQueuedPromptNow(ui, prompt);
+      else {
+        renderPromptQueue(ui);
+        void drainPromptQueue(ui);
       }
     } finally {
-      sending = false;
-      if (composerEl?.isConnected) {
-        input.disabled = ui.snap.state === 'ended' || ui.snap.state === 'busy' || ui.snap.state === 'interrupting';
-        setSendingUI(false);
-      }
+      ui.submittingDraft = false;
     }
-  };
-  const interrupt = async () => {
-    const r = await call('turn/interrupt', { session_id: s.session_id });
-    if (!r.ok) notice(ui, 'error', errorText(r.error));
   };
   input.addEventListener('input', () => {
     if (input.value && ui.promptSuggestion) {
@@ -2044,17 +2099,18 @@ function renderComposer(ui: SessionUI): void {
       e.preventDefault();
       input.setRangeText(ui.promptSuggestion, 0, 0, 'end');
       input.dispatchEvent(new Event('input'));
-    } else if (e.key === 'Enter' && !e.shiftKey) {
+    } else if (e.key === 'Enter' && !e.shiftKey && !e.altKey) {
       e.preventDefault();
-      void send();
-    } else if (e.key === 'Escape' && busy) {
-      e.preventDefault();
-      void interrupt();
+      if (!e.repeat) void send(e.ctrlKey || e.metaKey);
     }
   });
-  const button = busy
-    ? h('button', { class: 'round-button stop', tooltip: 'Interrupt the turn (Esc)', 'aria-label': 'Interrupt', disabled: s.state === 'interrupting', onclick: () => void interrupt() }, icon('stop'))
-    : sendButton(s.state !== 'idle', () => void send());
+  const button = busy || s.state === 'starting'
+    ? h('button', { class: 'round-button send', tooltip: 'Queue prompt (Enter)', 'aria-label': 'Queue prompt', onclick: () => void send() }, icon('send'))
+    : sendButton(input.disabled, () => void send());
+  const stop = busy ? h('button', {
+    class: 'round-button stop', tooltip: 'Interrupt the current turn (Esc)', 'aria-label': 'Interrupt',
+    disabled: s.state === 'interrupting', onclick: () => void interruptTurn(ui),
+  }, icon('stop')) : null;
   const canSwitch = s.state === 'idle' || s.state === 'ended';
   const launch = s.scratch ? undefined : h(
     'button',
@@ -2086,11 +2142,12 @@ function renderComposer(ui: SessionUI): void {
     { label: 'Restricted', checked: !s.trusted, disabled: s.trusted && !canSwitch, run: () => void switchTrust(false) },
     { label: 'Trust project', checked: s.trusted, disabled: !s.trusted && !canSwitch, run: () => void switchTrust(true) },
   ], 'end'));
-  const composer = composerBox(input, h('div', { id: 'session-controls', class: 'session-controls' }), button, promptCommands(s), composerPickers(ui), launch, attach.tray);
-  composerEl = composer;
-  composer.classList.toggle('busy', busy);
+  const actions = h('div', { class: 'composer-actions' }, stop, button);
+  const composer = composerBox(input, h('div', { id: 'session-controls', class: 'session-controls' }), actions, promptCommands(s), composerPickers(ui), launch, attach.tray);
+  const queue = h('ul', { id: 'composer-queue', 'aria-label': 'Queued prompts' });
+  renderPromptQueue(ui, queue);
   attach.wire(composer);
-  box.append(composer);
+  box.append(queue, composer);
   renderControls(ui);
   if (hadFocus || (s.state !== 'ended' && !busy && !ui.approvals.length && !dialogEl.open)) input.focus();
 }
@@ -4370,7 +4427,7 @@ function onNotification(n: Notification): void {
       ui.approvals = ui.snap.open_approvals.slice();
       if (ui.snap.state === 'idle' || ui.snap.state === 'ended') finishActivity(ui);
       else updateActivity(ui);
-      sendPending(ui);
+      void drainPromptQueue(ui);
       renderSidebar();
       if (ui.snap.session_id === current) renderUsageIndicator();
       if (ui.snap.session_id === current) {
@@ -4656,7 +4713,7 @@ function init(): void {
       const ui = sessions.get(current);
       if (ui && ui.snap.state === 'busy') {
         e.preventDefault();
-        void call('turn/interrupt', { session_id: ui.snap.session_id });
+        void interruptTurn(ui);
         return;
       }
     }

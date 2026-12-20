@@ -436,6 +436,17 @@ pre.diff div, pre.hunk div { padding: 0 12px; white-space: pre-wrap; overflow-wr
 /* Composer: Open WebUI's rounded box, the mode pill and the send button inside. */
 #composer, .composer { padding: 0 max(24px, calc((100% - var(--column)) / 2)) 12px; }
 #welcome .composer { padding: 0; }
+#composer-queue {
+  display: grid; gap: 4px; list-style: none; max-height: 22vh;
+  margin: 0 0 8px; padding: 0; overflow-y: auto;
+}
+#composer-queue[hidden] { display: none; }
+.queued-prompt {
+  display: grid; grid-template-columns: auto minmax(0, 1fr) auto auto; align-items: center;
+  gap: 8px; padding: 4px 8px; border: 1px solid var(--hairline); border-radius: 12px; background: var(--raised);
+}
+.queued-prompt-text { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; font-size: 13px; }
+.composer-actions { display: flex; gap: 6px; }
 .composer-box {
   border: 1px solid var(--hairline); border-radius: 24px; background: var(--raised);
   backdrop-filter: blur(12px); box-shadow: var(--soft-shadow);
@@ -468,9 +479,9 @@ pre.diff div, pre.hunk div { padding: 0 12px; white-space: pre-wrap; overflow-wr
   outline: none; overflow-y: auto; font-size: 14.5px; border-radius: 0;
 }
 .composer textarea:disabled, #composer textarea:disabled,
-.composer-box.sending textarea, .composer-box.transcribing textarea { opacity: 0.55; cursor: default; }
-.composer-box.sending, .composer-box.transcribing, .composer-box.busy { background: color-mix(in srgb, var(--surface) 75%, var(--raised)); }
-.composer-box.sending .attachment-remove, .composer-box.transcribing .attachment-remove, .composer-box.busy .attachment-remove { pointer-events: none; opacity: 0.45; }
+.composer-box.transcribing textarea { opacity: 0.55; cursor: default; }
+.composer-box.transcribing { background: color-mix(in srgb, var(--surface) 75%, var(--raised)); }
+.composer-box.transcribing .attachment-remove { pointer-events: none; opacity: 0.45; }
 .composer textarea::placeholder, #composer textarea::placeholder { color: color-mix(in srgb, var(--muted) 85%, transparent); }
 .composer-tools { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; margin-left: -8px; }
 .composer-right, .composer-pickers { display: flex; align-items: center; gap: 6px; min-width: 0; }

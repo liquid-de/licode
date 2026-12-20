@@ -881,6 +881,69 @@ async function main(): Promise<void> {
   const focused = win.isFocused();
   const pasted = await js<{ name: string; size: number }[]>(`window.licode.clipboardFiles().then((f) => f.map((x) => ({ name: x.name, size: x.data.length })))`);
   check('clipboard-files', focused ? pasted.length === 1 && pasted[0]!.name === 'e18 paste.txt' && pasted[0]!.size === 11 : pasted.length === 0, { focused, pasted });
+  // Drive the queue through the real bridge with turns held open by the fake runtime.
+  const fakeConfigPath = path.join(process.env.E18_SCRATCH!, 'fake-claude.json');
+  const fakeConfig = JSON.parse(fs.readFileSync(fakeConfigPath, 'utf8'));
+  const recorded = fs.readFileSync(fakeConfig.FAKE_CLAUDE_FIXTURE, 'utf8').trim().split('\n').map((line) => JSON.parse(line));
+  const fixture = path.join(process.env.E18_SCRATCH!, 'prompt-queue.jsonl');
+  const user = { dir: 'in', msg: { type: 'user' } };
+  const interrupt = { dir: 'in', msg: { type: 'control_request', request: { subtype: 'interrupt' } } };
+  const result = recorded.find((line) => line.seq === 6);
+  const approval = recorded.find((line) => line.seq === 8);
+  const answer = { dir: 'in', msg: { type: 'control_response' } };
+  fs.writeFileSync(fixture, [
+    ...recorded.slice(0, 3),
+    user, approval, answer, result, user, result, user, result,
+    user, interrupt, result, user, result,
+    user, interrupt, result, user, result,
+  ].map((line) => JSON.stringify(line)).join('\n') + '\n');
+  fs.writeFileSync(fakeConfigPath, JSON.stringify({ ...fakeConfig, FAKE_CLAUDE_FIXTURE: fixture }));
+
+  await js(`document.getElementById('new-chat').click()`);
+  const queueSession = await waitFor(async () => js<boolean>(`(() => {
+    const input = document.getElementById('composer-input');
+    return input && !input.disabled && document.querySelector('.empty-hero .lead')?.textContent.includes('A private chat');
+  })()`), 5000);
+  const enterPrompt = (text: string, ctrlKey = false) => js(`(() => {
+    const input = document.getElementById('composer-input');
+    input.value = ${JSON.stringify(text)};
+    input.dispatchEvent(new Event('input'));
+    input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', ctrlKey: ${ctrlKey}, bubbles: true, cancelable: true }));
+  })()`);
+  const waitQueued = (count: number) => waitFor(() => js<boolean>(
+    `document.querySelectorAll('.queued-prompt').length === ${count}`), 5000);
+  const waitSent = (prompts: string[]) => waitFor(() => js<boolean>(`(() => {
+    const sent = [...document.querySelectorAll('.transcript .msg.user .msg-body')].map((el) => el.textContent);
+    return JSON.stringify(sent) === ${JSON.stringify(JSON.stringify(prompts))}
+      && document.getElementById('composer-queue').hidden && !document.querySelector('#composer button.stop');
+  })()`), 5000);
+  if (queueSession) {
+    await enterPrompt('Hold for approval');
+    const waiting = await waitFor(() => js<boolean>(`!!document.querySelector('#approval-area button[data-key]:not(.primary)')`), 5000);
+    await enterPrompt('Queued first');
+    await enterPrompt('Queued second');
+    const queued = await waitQueued(2);
+    const held = await js<boolean>(`document.querySelectorAll('.transcript .msg.user').length === 1`);
+    await js(`document.querySelector('#approval-area button[data-key]:not(.primary)')?.click()`);
+    const prompts = ['Hold for approval', 'Queued first', 'Queued second'];
+    const drained = await waitSent(prompts);
+    check('prompt-queue-drains-in-order', waiting && queued && held && drained);
+    for (const [label, useShortcut] of [['button', false], ['shortcut', true]] as const) {
+      await enterPrompt(`Hold for ${label}`);
+      const busy = await waitFor(() => js<boolean>(`!!document.querySelector('#composer button[aria-label="Interrupt"]:not(:disabled)')`), 5000);
+      await enterPrompt(`Send with ${label}`);
+      const queued = await waitQueued(1);
+      if (useShortcut) await enterPrompt('', true);
+      else await js(`document.querySelector('.queued-prompt button.small')?.click()`);
+      prompts.push(`Hold for ${label}`, `Send with ${label}`);
+      const sent = await waitSent(prompts);
+      check(`prompt-queue-send-now-${label}`, busy && queued && sent);
+    }
+  } else {
+    check('prompt-queue-opens-test-session', false);
+  }
+  fs.writeFileSync(fakeConfigPath, JSON.stringify(fakeConfig));
+
   // Save a completed conversation through the desktop bridge, then restart
   // the server and reload the renderer as on the next launch.
   const savedStart = await req('session/start', { directory: real, runtime: 'codex', save: true });
