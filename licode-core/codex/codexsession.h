@@ -116,8 +116,13 @@ public:
     int turnCount() const override { return m_turns; }
 
 private:
+    // After a Plan turn that delivered a plan: an ExitPlanMode-style
+    // approval, answered between turns.
+    void requestPlanReview();
+    bool answerPlanReview(const QString &requestId, ApprovalChoice choice, PermissionMode mode, const QString &message);
+
     struct OpenRequest {
-        QJsonValue rpcId;     // the server request's id, echoed in the reply
+        QJsonValue rpcId;     // the server request's id, echoed in the reply; null for a plan review
         QString method;
         QString turnId;
         Approval approval;
@@ -180,6 +185,8 @@ private:
     QMap<QString, QJsonObject> m_items;   // item id -> started item (for file-change descriptions)
     int m_nextId = 1;
     int m_nextApproval = 1;
+    // The mode /plan switched away from; an approved plan offers it first.
+    std::optional<PermissionMode> m_modeBeforePlan;
     int m_turns = 0;
     int m_turnDenials = 0;
     bool m_interruptRequested = false;

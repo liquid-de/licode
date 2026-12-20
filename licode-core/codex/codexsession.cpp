@@ -810,9 +810,11 @@ QList<Approval> CodexSession::openApprovals() const
     return out;
 }
 
-bool CodexSession::answer(const QString &requestId, ApprovalChoice choice, PermissionMode, const QJsonArray &answers,
-                          const QString &)
+bool CodexSession::answer(const QString &requestId, ApprovalChoice choice, PermissionMode mode, const QJsonArray &answers,
+                          const QString &message)
 {
+    if (m_open.contains(requestId) && m_open.value(requestId).method == QLatin1String("plan"))
+        return answerPlanReview(requestId, choice, mode, message);
     if (!m_open.contains(requestId) || m_state != State::Busy)
         return false; // closed already: a late answer is never sent
     const OpenRequest r = m_open.value(requestId);
@@ -844,6 +846,59 @@ bool CodexSession::answer(const QString &requestId, ApprovalChoice choice, Permi
     return true;
 }
 
+void CodexSession::requestPlanReview()
+{
+    Approval a;
+    a.runtime = Runtime::Codex;
+    a.requestId = QStringLiteral("codex-plan-%1").arg(m_nextApproval++);
+    a.tool = QStringLiteral("ExitPlanMode");
+    a.description = QStringLiteral("Codex proposed a plan");
+    a.input = {{QStringLiteral("plan"), m_lastPlan}};
+    a.requiresUserInteraction = true;
+    a.modeBeforePlan = m_modeBeforePlan;
+    m_open.insert(a.requestId, OpenRequest{QJsonValue(), QStringLiteral("plan"), QString(), a, a.input});
+    record(EventType::ApprovalRequested, {{QStringLiteral("request_id"), a.requestId},
+                                          {QStringLiteral("tool"), a.tool},
+                                          {QStringLiteral("input"), a.input}});
+    emit approvalRequested(a);
+}
+
+bool CodexSession::answerPlanReview(const QString &requestId, ApprovalChoice choice, PermissionMode mode,
+                                    const QString &message)
+{
+    if (m_state != State::Idle || m_options.mode != PermissionMode::Plan)
+        return false;
+    if (choice == ApprovalChoice::AllowAndSwitchMode) {
+        if (mode == PermissionMode::Plan || !codexModeSupport(mode, true).supported
+            || (mode == PermissionMode::Bypass && !m_options.allowBypassPermissions))
+            return false;
+    } else if (choice != ApprovalChoice::Deny) {
+        return false;
+    }
+    const OpenRequest r = m_open.take(requestId);
+    const bool allow = choice != ApprovalChoice::Deny;
+    QJsonObject d{{QStringLiteral("request_id"), requestId},
+                  {QStringLiteral("tool"), r.approval.tool},
+                  {QStringLiteral("decided_by"), QStringLiteral("user")}};
+    if (choice == ApprovalChoice::AllowAndSwitchMode)
+        d.insert(QStringLiteral("then_mode"), permissionModeName(mode));
+    record(allow ? EventType::ApprovalAllowed : EventType::ApprovalDenied, d);
+    emit approvalClosed(requestId, allow ? QStringLiteral("allowed") : QStringLiteral("denied"));
+    // Like Codex's own "Implement this plan?": leave Plan mode, then ask
+    // for the implementation. Feedback goes back as the next Plan turn.
+    if (allow) {
+        QString why;
+        if (choice == ApprovalChoice::AllowAndSwitchMode && mode != m_options.mode && !requestMode(mode, &why)) {
+            emit controlFailed(why);
+            return true;
+        }
+        sendPrompt(QStringLiteral("Implement the plan."));
+    } else if (const QString feedback = message.trimmed(); !feedback.isEmpty()) {
+        sendPrompt(feedback);
+    }
+    return true;
+}
+
 void CodexSession::setBypassPermissionsAllowed(bool allowed)
 {
     // The sandbox is chosen per turn, so the opt-in applies from the next one.
@@ -862,6 +917,8 @@ void CodexSession::closeApprovals(const QString &reason)
 
 void CodexSession::beginTurn(const QString &text, bool compact, const QList<PromptAttachment> &attachments)
 {
+    // A new prompt supersedes an unanswered plan review.
+    closeApprovals(QStringLiteral("turn_ended"));
     m_compactionRequested = compact;
     m_compactionSeen = false;
     m_state = State::Busy;
@@ -983,6 +1040,9 @@ void CodexSession::finishTurn(const QJsonObject &turn)
     m_state = State::Idle;
     m_interruptRequested = false;
     m_turnId.clear();
+    if (o.status == QLatin1String("success") && o.planDelivered
+        && m_options.mode == PermissionMode::Plan && !m_options.headless)
+        requestPlanReview();
     emit turnFinished(o);
 }
 
@@ -1062,9 +1122,13 @@ bool CodexSession::requestMode(PermissionMode mode, QString *error)
         return refuse(support.reason);
     if (mode == m_options.mode)
         return refuse(QStringLiteral("already in %1").arg(permissionModeName(mode)));
+    if (mode == PermissionMode::Plan)
+        m_modeBeforePlan = m_options.mode;
     m_options.mode = mode;
     record(EventType::ModeChanged, {{QStringLiteral("mode"), permissionModeName(mode)},
                                     {QStringLiteral("applies"), QStringLiteral("next_turn")}});
+    if (mode != PermissionMode::Plan)
+        closeApprovals(QStringLiteral("mode_changed"));
     emit modeChanged(mode);
     return true;
 }

@@ -276,8 +276,11 @@ at once, and whatever you were typing stays in the prompt:
 - `y` allow, `n` deny.
 - `a` allow, then switch to Claude's suggested mode (such as Accept edits)
   when the turn ends, when Claude offers that.
-- A plan (Plan mode): `y` approve and continue in Manual, `a` approve and
-  continue in Accept edits, `n` keep planning.
+- A plan (Plan mode, Claude and Codex): `y` approve and continue in the mode
+  you were in before `/plan`; `a`, `e`, `m` approve and continue in Auto,
+  Accept edits or Manual; `n` keep planning; `r` type what to change and send
+  it back (the runtime revises the plan). The desktop app shows the plan with
+  the same buttons and a feedback box.
 - Rule suggestions that would change Claude's settings files are shown as
   not offered: Licode doesn't change Claude's settings.
 
@@ -373,7 +376,7 @@ Licode also offers them to Codex as an extra skill folder.
 |---|---|---|
 | `manual` (default) | Licode asks you before anything that needs approval. | Read-only tools run; anything that needs approval is denied. |
 | `accept-edits` | Project edits run. Codex also runs sandboxed commands. Other approvals ask. | The same sandbox applies and outstanding approvals are denied. |
-| `plan` | The runtime plans. Approve the plan in Claude, or switch modes to execute it in Codex. | Plans without changing files. A delivered plan counts as success (`plan_delivered: true`). |
+| `plan` | The runtime plans, then asks you to approve the plan, pick the mode to continue in, or send feedback to revise it. | Plans without changing files. A delivered plan counts as success (`plan_delivered: true`). |
 | `auto` | The runtime’s automatic permission reviewer. | Automatic review, with remaining host approval requests denied. |
 | `bypass` | Full access; requires `allowBypassPermissions` (exit `3` without it). | Same as interactive. |
 

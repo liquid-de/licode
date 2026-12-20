@@ -98,6 +98,7 @@ interface SessionUI {
   sendingPrompt: QueuedPrompt | null;
   interruptingForPrompt: boolean;
   submittingDraft: boolean;
+  answeringPlan?: boolean;
   // Pasted pictures and files waiting in the composer.
   attachments: PromptAttachment[];
   // Attachments of prompts sent but not yet seen as turn_started: their
@@ -2126,7 +2127,8 @@ function removeQueuedPrompt(ui: SessionUI, prompt: QueuedPrompt): void {
 }
 
 async function drainPromptQueue(ui: SessionUI): Promise<void> {
-  if (ui.snap.state !== 'idle' || ui.sendingPrompt || ui.interruptingForPrompt || serverDown) return;
+  if (ui.snap.state !== 'idle' || ui.sendingPrompt || ui.interruptingForPrompt
+      || ui.approvals.length || ui.answeringPlan || serverDown) return;
   const prompt = ui.promptQueue[0];
   if (!prompt || prompt.error) return;
   const snapshot = ui.snap;
@@ -2984,11 +2986,15 @@ function renderQuestions(ui: SessionUI, a: Approval, questions: UserQuestion[], 
 // keeps the typed feedback.
 function renderPlanApproval(ui: SessionUI, a: Approval, area: HTMLElement): void {
   const send = async (o: ApprovalOption, message?: string) => {
+    if (ui.answeringPlan) return;
+    ui.answeringPlan = true;
     const params: Record<string, unknown> = { session_id: ui.snap.session_id, request_id: a.request_id, decision: o.decision };
     if (o.mode) params.mode = o.mode;
     if (message) params.message = message;
     const r = await call('approval/answer', params);
+    ui.answeringPlan = false;
     if (!r.ok) notice(ui, 'error', `Plan: ${errorText(r.error)}`);
+    void drainPromptQueue(ui);
   };
   const capital = (t: string) => t.charAt(0).toUpperCase() + t.slice(1);
   const approve = a.options.filter((o) => o.decision !== 'deny');

@@ -1,0 +1,16 @@
+{"fixture":"synthetic-plan-codex","runtime":"codex","synthetic":true,"note":"plan turn, revised plan turn, implementation turn"}
+{"seq":1,"dir":"in","msg":{"id":1,"method":"turn/start","params":{"threadId":"fake-thread-1"}}}
+{"seq":2,"dir":"out","msg":{"id":1,"result":{"turn":{"id":"plan-1","status":"inProgress","items":[],"error":null}}}}
+{"seq":3,"dir":"out","msg":{"method":"turn/started","params":{"threadId":"fake-thread-1","turn":{"id":"plan-1","status":"inProgress","items":[],"error":null}}}}
+{"seq":4,"dir":"out","msg":{"method":"item/completed","params":{"threadId":"fake-thread-1","turnId":"plan-1","item":{"type":"plan","id":"p1","text":"# Plan\n1. Edit hello.txt"}}}}
+{"seq":5,"dir":"out","msg":{"method":"turn/completed","params":{"threadId":"fake-thread-1","turn":{"id":"plan-1","status":"completed","items":[],"error":null}}}}
+{"seq":6,"dir":"in","msg":{"id":2,"method":"turn/start","params":{"threadId":"fake-thread-1"}}}
+{"seq":7,"dir":"out","msg":{"id":2,"result":{"turn":{"id":"plan-2","status":"inProgress","items":[],"error":null}}}}
+{"seq":8,"dir":"out","msg":{"method":"turn/started","params":{"threadId":"fake-thread-1","turn":{"id":"plan-2","status":"inProgress","items":[],"error":null}}}}
+{"seq":9,"dir":"out","msg":{"method":"item/completed","params":{"threadId":"fake-thread-1","turnId":"plan-2","item":{"type":"plan","id":"p2","text":"# Plan\n1. Edit hello.txt\n2. Add a test"}}}}
+{"seq":10,"dir":"out","msg":{"method":"turn/completed","params":{"threadId":"fake-thread-1","turn":{"id":"plan-2","status":"completed","items":[],"error":null}}}}
+{"seq":11,"dir":"in","msg":{"id":3,"method":"turn/start","params":{"threadId":"fake-thread-1"}}}
+{"seq":12,"dir":"out","msg":{"id":3,"result":{"turn":{"id":"impl-1","status":"inProgress","items":[],"error":null}}}}
+{"seq":13,"dir":"out","msg":{"method":"turn/started","params":{"threadId":"fake-thread-1","turn":{"id":"impl-1","status":"inProgress","items":[],"error":null}}}}
+{"seq":14,"dir":"out","msg":{"method":"item/completed","params":{"threadId":"fake-thread-1","turnId":"impl-1","item":{"type":"agentMessage","id":"m1","text":"Done."}}}}
+{"seq":15,"dir":"out","msg":{"method":"turn/completed","params":{"threadId":"fake-thread-1","turn":{"id":"impl-1","status":"completed","items":[],"error":null}}}}

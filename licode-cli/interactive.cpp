@@ -410,6 +410,17 @@ private:
             handleQuestionKey(k);
             return;
         }
+        if (!m_approvals.isEmpty() && m_planFeedback) {
+            handlePlanFeedbackKey(k);
+            return;
+        }
+        if (!m_approvals.isEmpty() && m_approvals.constFirst().tool == QLatin1String("ExitPlanMode")
+            && k.type == Key::Text && k.text == QLatin1String("r")) {
+            m_planFeedback = true;
+            m_questionEditor.setText({});
+            render();
+            return;
+        }
         // An approval takes its keys at once; the draft stays as typed.
         if (!m_approvals.isEmpty() && k.type == Key::Text && k.text.size() == 1) {
             for (const Choice &c : choicesFor(m_approvals.constFirst())) {
@@ -1082,6 +1093,7 @@ private:
         }
         m_approvals.clear();
         m_questionAnswers = {};
+        m_planFeedback = false;
         m_questionEditor.setText({});
         m_queue.clear();
         m_toolNames.clear();
@@ -1167,7 +1179,7 @@ private:
 
     void sendQueued()
     {
-        if (!m_queue.isEmpty() && m_session && m_session->state() == AgentSession::State::Idle) {
+        if (!m_queue.isEmpty() && m_approvals.isEmpty() && m_session && m_session->state() == AgentSession::State::Idle) {
             const QString next = m_queue.takeFirst();
             m_session->sendPrompt(next);
         }
@@ -1240,6 +1252,7 @@ private:
         flushPartial();
         m_approvals.clear();
         m_questionAnswers = {};
+        m_planFeedback = false;
         m_questionEditor.setText({});
         if (!m_everReady) {
             // Claude never became ready: leave with the headless exit code.
@@ -1342,13 +1355,46 @@ private:
         }
     }
 
-    void answerApproval(const Choice &c)
+    void answerApproval(const Choice &c, const QString &message = {})
     {
         const ClaudeApproval a = m_approvals.takeFirst();
-        QString what = c.label;
+        m_planFeedback = false;
+        QString what = message.isEmpty() ? c.label : QStringLiteral("revise plan: %1").arg(sanitizeForTerminal(message));
         printRows({(c.choice == ApprovalChoice::Deny ? sgr(style::red) + QStringLiteral("  ✗ ") : sgr(style::green) + QStringLiteral("  ✓ "))
                    + what});
-        m_session->answer(a.requestId, c.choice, c.mode);
+        m_session->answer(a.requestId, c.choice, c.mode, {}, message);
+        sendQueued();
+        render();
+    }
+
+    // r on a plan: one line of feedback, sent with "keep planning".
+    void handlePlanFeedbackKey(const Key &k)
+    {
+        if (k.type == Key::Escape) {
+            m_planFeedback = false;
+            m_questionEditor.setText({});
+        } else if (k.type == Key::Control && k.ctrl == 'c') {
+            ctrlC();
+            return;
+        } else if (k.type == Key::Text || k.type == Key::Paste) {
+            m_questionEditor.insert(k.text);
+        } else if (k.type == Key::Backspace) {
+            m_questionEditor.backspace();
+        } else if (k.type == Key::Enter) {
+            const QString text = m_questionEditor.text().trimmed();
+            if (text.isEmpty() || text.size() > 20000)
+                return;
+            const QList<Choice> choices = choicesFor(m_approvals.constFirst());
+            for (const Choice &c : choices) {
+                if (c.choice == ApprovalChoice::Deny) {
+                    m_questionEditor.setText({});
+                    answerApproval(c, text);
+                    return;
+                }
+            }
+            return;
+        }
+        render();
     }
 
     void onApprovalClosed(const QString &id, const QString &reason)
@@ -1357,6 +1403,7 @@ private:
             if (m_approvals.at(i).requestId == id) {
                 if (i == 0) {
                     m_questionAnswers = {};
+                    m_planFeedback = false;
                     m_questionEditor.setText({});
                 }
                 m_approvals.removeAt(i);
@@ -1608,7 +1655,10 @@ private:
         switch (m_session->state()) {
         case AgentSession::State::NotStarted:
         case AgentSession::State::Starting: return QStringLiteral("starting…");
-        case AgentSession::State::Idle: return m_queue.isEmpty() ? QStringLiteral("ready") : QStringLiteral("sending…");
+        case AgentSession::State::Idle:
+            if (!m_approvals.isEmpty())
+                return QStringLiteral("plan ready · waiting for you");
+            return m_queue.isEmpty() ? QStringLiteral("ready") : QStringLiteral("sending…");
         case AgentSession::State::Busy:
             return m_approvals.isEmpty() ? QStringLiteral("working · Ctrl+C interrupts") : QStringLiteral("waiting for you");
         case AgentSession::State::Interrupting: return QStringLiteral("interrupting…");
@@ -1666,12 +1716,22 @@ private:
                     live.cursorColumn = layout.cursorColumn;
                 }
             }
+        } else if (!m_approvals.isEmpty() && m_planFeedback) {
+            live.rows << sgr(style::yellow) + sgr(style::bold) + elide(QStringLiteral("What should %1 change in the plan?").arg(rt()), width);
+            live.rows << elide(QStringLiteral("Enter sends · Esc back"), width);
+            const int top = int(live.rows.size());
+            const auto layout = m_questionEditor.layout(QStringLiteral("› "), QStringLiteral("  "), width);
+            live.rows += layout.rows;
+            live.cursorRow = top + layout.cursorRow;
+            live.cursorColumn = layout.cursorColumn;
         } else {
             if (!m_approvals.isEmpty()) {
                 const ClaudeApproval &a = m_approvals.constFirst();
                 QStringList parts;
                 for (const Choice &c : choicesFor(a))
                     parts << QStringLiteral("%1 %2").arg(c.key).arg(c.label);
+                if (a.tool == QLatin1String("ExitPlanMode"))
+                    parts << QStringLiteral("r revise");
                 const QString head = a.tool == QLatin1String("ExitPlanMode")
                     ? QStringLiteral("Start implementing this plan?")
                     : QStringLiteral("Allow %1 %2?").arg(sanitizeForTerminal(a.tool), toolSummary(a.tool, a.input));
@@ -1730,6 +1790,8 @@ private:
     LineEditor m_editor;
     LineEditor m_questionEditor;
     QJsonArray m_questionAnswers;
+    // Typing feedback for the open plan approval (r), sent with "keep planning".
+    bool m_planFeedback = false;
     CommandCompleter m_completer;
     InputDecoder m_decoder;
     QTimer m_escTimer;

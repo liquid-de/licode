@@ -2636,7 +2636,7 @@ private:
         if (!message.isEmpty() && option->choice != ApprovalChoice::Deny)
             Params::bad(QStringLiteral("\"message\" is only accepted with \"deny\""));
         if (!s.agent->answer(requestId, option->choice, option->mode, answers, message))
-            Params::bad(QStringLiteral("Provide a valid answer for each question"));
+            Params::bad(QStringLiteral("Provide a valid answer for the request"));
         return QJsonObject{{QStringLiteral("decision"), approvalChoiceName(option->choice)}};
     }
 
