@@ -114,6 +114,12 @@ UserConfig loadUserConfig(const QString &directory)
                 else
                     cfg.warnings << QStringLiteral("settings.json: desktopAppearance must be \"system\", \"light\" or \"dark\"; "
                                                    "following the system");
+            } else if (it.key() == QLatin1String("userName")) {
+                if (it->isString() && it->toString().size() <= kMaxUserNameChars)
+                    cfg.userName = it->toString().trimmed();
+                else
+                    cfg.warnings << QStringLiteral("settings.json: userName must be a string of at most %1 characters")
+                                        .arg(kMaxUserNameChars);
             } else if (it.key() == QLatin1String("shareSystemPrompt")) {
                 if (it->isBool())
                     cfg.shareSystemPrompt = it->toBool();
@@ -173,6 +179,8 @@ bool saveUserSettings(const UserConfig &config, QString *error, const QString &d
     QJsonObject obj;
     if (isDesktopAppearance(config.desktopAppearance) && config.desktopAppearance != QLatin1String("system"))
         obj.insert(QStringLiteral("desktopAppearance"), config.desktopAppearance);
+    if (!config.userName.trimmed().isEmpty())
+        obj.insert(QStringLiteral("userName"), config.userName.trimmed());
     obj.insert(QStringLiteral("allowBypassPermissions"), config.allowBypassPermissions);
     if (config.diffMaxFileBytes > 0)
         obj.insert(QStringLiteral("diffMaxFileBytes"), double(config.diffMaxFileBytes));

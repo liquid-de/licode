@@ -207,13 +207,73 @@ function updateGreetingHeadings(): void {
   if (emptyTitle) emptyTitle.textContent = text;
 }
 
+function setGreetingName(name: string | null | undefined): void {
+  const clean = typeof name === 'string' ? visibleText(name.trim()) : '';
+  greetingName = clean || null;
+  updateGreetingHeadings();
+}
+
+let promptedForName = false;
+
+async function promptForProfileName(): Promise<void> {
+  if (promptedForName) return;
+  const dialog = document.getElementById('dialog') as HTMLDialogElement | null;
+  if (dialog?.open) return;
+  promptedForName = true;
+  let suggestion = '';
+  try {
+    const osName = await bridge.userName();
+    if (typeof osName === 'string' && osName.trim()) suggestion = visibleText(osName.trim());
+  } catch {
+    // No OS suggestion available.
+  }
+  const chosen = await showDialog<string | null>(
+    'Welcome to Licode',
+    (_body, close) => {
+      const input = h('input', { type: 'text', id: 'profile-name-prompt' }) as HTMLInputElement;
+      input.maxLength = 64;
+      input.placeholder = suggestion ? `e.g. ${suggestion}` : 'Your name';
+      const submit = () => {
+        const val = input.value.trim();
+        if (val) close(val);
+      };
+      input.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter') {
+          e.preventDefault();
+          submit();
+        }
+      });
+      queueMicrotask(() => input.focus());
+      return [
+        h('p', null, 'What should Licode call you?'),
+        input,
+        h('p', { class: 'muted small' }, 'Saved in your Licode profile. You can change it anytime in Settings.'),
+        buttonRow(
+          h('button', { type: 'button', onclick: () => close(null) }, 'Skip'),
+          h('button', { type: 'button', class: 'primary', onclick: submit }, 'Save'),
+        ),
+      ];
+    },
+    null,
+  );
+  if (!chosen) return;
+  const clean = visibleText(chosen.trim());
+  if (!clean) return;
+  const saved = await call<UserConfig>('config/write', { user_name: clean });
+  if (saved.ok) setGreetingName(saved.result.user_name ?? clean);
+  else setGreetingName(clean);
+}
+
 async function refreshUserName(): Promise<void> {
   try {
-    const name = await bridge.userName();
-    if (typeof name === 'string' && name.trim()) {
-      greetingName = visibleText(name.trim());
-      updateGreetingHeadings();
+    const r = await call<UserConfig>('config/read', {});
+    if (!r.ok) return;
+    const saved = typeof r.result.user_name === 'string' ? r.result.user_name.trim() : '';
+    if (saved) {
+      setGreetingName(saved);
+      return;
     }
+    await promptForProfileName();
   } catch {
     // Fall back to the anonymous time-of-day greeting.
   }
@@ -2880,6 +2940,9 @@ async function openSettings(initialTab = 'general'): Promise<void> {
   await showDialog<void>(
     'Settings',
     (_body, close) => {
+      const profileName = h('input', { type: 'text', id: 'profile-name', value: c.user_name ?? '' }) as HTMLInputElement;
+      profileName.maxLength = 64;
+      profileName.placeholder = 'Your name';
       const path = h('input', { type: 'text', id: 'claude-path', value: c.claude_path }) as HTMLInputElement;
       path.placeholder = 'Search PATH and the usual folders';
       const status = h('div', { class: 'runtime-status', 'aria-live': 'polite' });
@@ -2923,6 +2986,7 @@ async function openSettings(initialTab = 'general'): Promise<void> {
       const save = async () => {
         clear(message);
         const r = await call<UserConfig>('config/write', {
+          user_name: profileName.value.trim(),
           claude_path: path.value.trim(),
           allow_bypass_permissions: bypass.checked,
           diff_max_file_bytes: Math.max(1, Number(maxFile.value) || 1) * 1024 * 1024,
@@ -2934,6 +2998,7 @@ async function openSettings(initialTab = 'general'): Promise<void> {
         });
         if (!r.ok) message.appendChild(h('p', { class: 'notice error' }, errorText(r.error)));
         else {
+          setGreetingName(r.result.user_name ?? profileName.value);
           close(undefined);
           void refreshWelcome();
         }
@@ -2967,6 +3032,10 @@ async function openSettings(initialTab = 'general'): Promise<void> {
           'General',
           'gear',
           [
+            h('h3', null, 'Profile'),
+            h('label', { for: 'profile-name' }, 'Name'),
+            profileName,
+            h('p', { class: 'muted small' }, 'Shown in the welcome greeting.'),
             h('h3', null, 'Appearance'),
             appearance,
             h('p', { class: 'muted small' }, 'System follows the desktop’s light or dark colours. Colours, fonts and the title bar come from your KDE colour scheme and window decoration.'),

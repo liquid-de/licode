@@ -11,6 +11,7 @@
 namespace licode {
 
 inline constexpr qsizetype kMaxSystemPromptChars = 32768;
+inline constexpr qsizetype kMaxUserNameChars = 64;
 
 // User configuration shared by the CLI and (later) the desktop app.
 // Lives only in the user's config directory: Licode reads no
@@ -35,6 +36,7 @@ struct UserConfig {
     // licode-desktop's colours: "system" (follow the desktop), "light" or
     // "dark". A wrong value is only a warning: it changes nothing but looks.
     QString desktopAppearance = QStringLiteral("system");
+    QString userName;
     bool shareSystemPrompt = true;
     QString sharedSystemPrompt;
     QString claudeSystemPrompt;

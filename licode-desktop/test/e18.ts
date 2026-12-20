@@ -138,15 +138,25 @@ async function main(): Promise<void> {
   check('bridge-is-fixed-list', globals[4] === 'object' && globals[5] === 'chooseDirectory,clipboardFiles,copyText,decoration,initialDirectory,onNotification,openExternal,prepareDictation,reconnect,request,transcribeAudio,userName,windowControl,windowState', globals[5]);
   const frozen = await js<boolean>(`(() => { try { window.licode.request = () => 1; } catch {} return Object.isFrozen(window.licode); })()`);
   check('bridge-is-frozen', frozen);
-  const userName = await js<string | null>(`window.licode.userName()`);
+  // Profile name prompt: when no name is saved in the profile, Licode asks
+  // for one and uses it in the welcome greeting.
+  const promptOpened = await waitFor(async () => js<boolean>(`!!document.querySelector('#dialog[open] #profile-name-prompt')`), 5000);
+  if (promptOpened) {
+    await js(`(() => {
+      const input = document.querySelector('#profile-name-prompt');
+      input.value = 'Mara';
+      document.querySelector('#dialog button.primary').click();
+    })()`);
+  }
   const greetingReady = await waitFor(async () => {
     const title = await js<string>(`document.getElementById('welcome-title')?.textContent ?? ''`);
-    return title.length > 0 && (userName === null || title.includes(userName));
+    return title.includes('Mara');
   }, 5000);
+  const savedCfg = await js<any>(`window.licode.request('config/read', {})`);
   const welcomeTitle = await js<string>(`document.getElementById('welcome-title')?.textContent ?? ''`);
   check('welcome-greeting-personalized',
-    (userName === null || (typeof userName === 'string' && userName.length > 0 && userName.length <= 40)) && greetingReady,
-    { userName, welcomeTitle });
+    promptOpened && greetingReady && savedCfg.ok && savedCfg.result?.user_name === 'Mara',
+    { promptOpened, savedName: savedCfg.ok ? savedCfg.result?.user_name : null, welcomeTitle });
 
   // --- Content Security Policy
   const index = desktop.serveAppFile('licode://app/index.html');
