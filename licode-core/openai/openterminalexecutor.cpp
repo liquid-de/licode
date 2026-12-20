@@ -675,7 +675,15 @@ void OpenTerminalExecutor::runCommandViaOpenTerminal(const QString &callId, cons
         const QJsonDocument doc = QJsonDocument::fromJson(data);
         if (doc.isObject()) {
             const QJsonObject obj = doc.object();
-            const QString out = obj.value(QStringLiteral("output")).toString();
+            QString out;
+            const QJsonValue outputValue = obj.value(QStringLiteral("output"));
+            if (outputValue.isArray()) {
+                // Open Terminal returns output as an array of {type, data} entries.
+                for (const QJsonValue &entry : outputValue.toArray())
+                    out += entry.toObject().value(QStringLiteral("data")).toString();
+            } else {
+                out = outputValue.toString();
+            }
             const QString stdoutStr = obj.value(QStringLiteral("stdout")).toString();
             const QString stderrStr = obj.value(QStringLiteral("stderr")).toString();
             const int exitCode = obj.value(QStringLiteral("exit_code")).toInt(
