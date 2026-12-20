@@ -662,6 +662,8 @@ async function closeSession(id: string): Promise<void> {
 // ------------------------------------------------------------------ sidebar
 
 const collapsedGroups = new Set<string>();
+const expandedGroups = new Set<string>();
+const GROUP_LIMIT = 8;
 
 function sessionTitle(ui: SessionUI): string {
   return ui.title || (ui.snap.scratch ? ui.snap.label : 'New session');
@@ -677,7 +679,8 @@ function renderSidebar(): void {
   const list = $('#session-groups');
   clear(list);
   type SessionRow = [string, SessionUI, number];
-  const groups = new Map<string, { label: string; dir: string | null; items: SessionRow[] }>();
+  type Group = { label: string; dir: string | null; items: SessionRow[]; saved: SavedSession[] };
+  const groups = new Map<string, Group>();
   const children = new Map<string, [string, SessionUI][]>();
   for (const [id, ui] of sessions) {
     const parent = ui.snap.parent_session_id;
@@ -694,8 +697,16 @@ function renderSidebar(): void {
     const s = ui.snap;
     if (s.parent_session_id && sessions.has(s.parent_session_id)) continue;
     const key = s.scratch ? '\u0000chats' : s.project.launch_dir;
-    if (!groups.has(key)) groups.set(key, { label: s.scratch ? 'Chats' : folderName(s.project.launch_dir), dir: s.scratch ? null : s.project.launch_dir, items: [] });
+    if (!groups.has(key)) groups.set(key, { label: s.scratch ? 'Chats' : folderName(s.project.launch_dir), dir: s.scratch ? null : s.project.launch_dir, items: [], saved: [] });
     appendBranch(groups.get(key)!.items, id, ui, 0);
+  }
+  // Saved sessions that are not open live in their folder's group too.
+  const live = new Set([...sessions.values()].map(ui => ui.snap.saved_id));
+  for (const saved of savedSessions) {
+    if (live.has(saved.id)) continue;
+    const key = saved.directory;
+    if (!groups.has(key)) groups.set(key, { label: folderName(saved.directory), dir: saved.directory, items: [], saved: [] });
+    groups.get(key)!.saved.push(saved);
   }
   const ordered = [...groups.entries()].sort(([a], [b]) => (a.startsWith('\u0000') ? 1 : 0) - (b.startsWith('\u0000') ? 1 : 0));
   for (const [key, g] of ordered) {
@@ -730,6 +741,7 @@ function renderSidebar(): void {
       ),
     );
     const items = h('div', { class: 'group-items', role: 'group', hidden: collapsed });
+    const rows: { el: HTMLElement; active: boolean }[] = [];
     for (const [id, ui, depth] of g.items) {
       const s = ui.snap;
       const waiting = ui.approvals.length > 0;
@@ -750,11 +762,26 @@ function renderSidebar(): void {
       );
       if (depth) row.style.marginInlineStart = `${Math.min(depth, 8) * 12}px`;
       addSessionMenu(row, () => sessionActions(ui));
-      items.appendChild(row);
+      rows.push({ el: row, active: id === current });
+    }
+    for (const saved of g.saved) rows.push({ el: savedRow(saved), active: false });
+    const expanded = expandedGroups.has(key);
+    rows.forEach(({ el, active }, i) => {
+      if (!expanded && i >= GROUP_LIMIT && !active) el.hidden = true;
+      items.appendChild(el);
+    });
+    if (rows.length > GROUP_LIMIT) {
+      items.appendChild(h('button', {
+        class: 'group-more',
+        onclick: () => {
+          if (expanded) expandedGroups.delete(key);
+          else expandedGroups.add(key);
+          renderSidebar();
+        },
+      }, expanded ? 'Show less' : 'Show more'));
     }
     list.appendChild(h('div', { class: 'session-group', role: 'listitem' }, header, items));
   }
-  renderSaved(list);
   renderRecent(list);
   renderImported(list);
 }
@@ -766,32 +793,16 @@ async function refreshSaved(): Promise<void> {
   renderSidebar();
 }
 
-function renderSaved(list: HTMLElement): void {
-  const live = new Set([...sessions.values()].map(ui => ui.snap.saved_id));
-  const inactive = savedSessions.filter(s => !live.has(s.id));
-  if (!inactive.length) return;
-  const key = 'saved-sessions';
-  const collapsed = collapsedGroups.has(key);
-  const header = h('div', { class: 'group-header' }, h('button', {
-    class: 'group-toggle', 'aria-expanded': String(!collapsed), onclick: () => {
-      if (collapsed) collapsedGroups.delete(key);
-      else collapsedGroups.add(key);
-      renderSidebar();
-    },
-  }, h('span', { class: 'group-name' }, 'Saved sessions'), icon('chevron')));
-  const items = h('div', { class: 'group-items', role: 'group', hidden: collapsed });
-  for (const saved of inactive) {
-    const row = h('div', { class: 'session-item', role: 'listitem' }, h('button', {
-      class: 'session-open', tooltip: saved.directory,
-      onclick: () => void openSaved(saved), disabled: openingSaved.has(saved.id),
-    }, h('span', { class: 'session-name' }, visibleText(saved.title || folderName(saved.directory)))));
-    addSessionMenu(row, () => [
-      { label: 'Open session', run: () => void openSaved(saved) },
-      { label: 'Delete saved session…', icon: 'trash', danger: true, run: () => void deleteSaved(saved) },
-    ]);
-    items.appendChild(row);
-  }
-  list.appendChild(h('div', { class: 'session-group', role: 'listitem' }, header, items));
+function savedRow(saved: SavedSession): HTMLElement {
+  const row = h('div', { class: 'session-item', role: 'listitem' }, h('button', {
+    class: 'session-open', tooltip: saved.directory,
+    onclick: () => void openSaved(saved), disabled: openingSaved.has(saved.id),
+  }, h('span', { class: 'session-name' }, visibleText(saved.title || folderName(saved.directory)))));
+  addSessionMenu(row, () => [
+    { label: 'Open session', run: () => void openSaved(saved) },
+    { label: 'Delete saved session…', icon: 'trash', danger: true, run: () => void deleteSaved(saved) },
+  ]);
+  return row;
 }
 
 async function openSaved(saved: SavedSession): Promise<void> {
