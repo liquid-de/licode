@@ -40,6 +40,9 @@ struct OpenAIChatRequest {
     QJsonArray messages;
     QJsonArray tools;
     bool stream = true;
+    // Extra top-level body fields (e.g. sampling params). They never replace
+    // model, messages, stream, stream_options or tools.
+    QJsonObject extraBody;
 };
 
 // Qt6 Network streaming SSE client for OpenAI-compatible endpoints

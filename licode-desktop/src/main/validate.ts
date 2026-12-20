@@ -8,7 +8,7 @@
 
 import { ATTACHMENT_LIMITS, SIDE_QUESTION_LIMITS } from '../shared/protocol';
 
-type FieldType = 'string' | 'boolean' | 'integer' | 'string-or-null' | 'attachments' | 'answers' | 'side-history' | 'import-skills' | 'import-commands';
+type FieldType = 'string' | 'boolean' | 'integer' | 'string-or-null' | 'attachments' | 'answers' | 'side-history' | 'import-skills' | 'import-commands' | 'model-params';
 
 interface Field {
   type: FieldType;
@@ -56,6 +56,7 @@ export const BRIDGE_METHODS: Record<string, Record<string, Field>> = {
     open_terminal_path: { type: 'string', max: 4096 },
     open_terminal_url: { type: 'string', max: 4096 },
     open_terminal_api_key: { type: 'string', max: 4096 },
+    local_model_params: { type: 'model-params' },
   },
   'runtime/check': {
     runtime: { type: 'string', values: RUNTIMES },
@@ -252,6 +253,40 @@ function validateSideHistory(value: unknown): { question: string; response: stri
   });
 }
 
+// Shape only; licode checks the ranges and refuses bad values itself.
+const MODEL_PARAM_KEYS = new Set(['think', 'reasoning_effort', 'temperature', 'top_p', 'top_k', 'min_p', 'repeat_penalty', 'num_ctx', 'max_tokens', 'seed', 'stop']);
+function validateModelParams(value: unknown): Record<string, unknown> {
+  if (!isPlainObject(value)) throw new BridgeRejection('"local_model_params" must be an object');
+  const models = Object.keys(value);
+  if (models.length > 256) throw new BridgeRejection('too many models in "local_model_params"');
+  const out: Record<string, unknown> = {};
+  for (const model of models) {
+    if (!model.trim() || model.length > 256) throw new BridgeRejection('a model name in "local_model_params" is empty or too long');
+    const params = value[model];
+    if (!isPlainObject(params)) throw new BridgeRejection('model params must be an object');
+    const copy: Record<string, unknown> = {};
+    for (const key of Object.keys(params)) {
+      if (!MODEL_PARAM_KEYS.has(key)) throw new BridgeRejection(`unexpected model param "${key}"`);
+      const v = params[key];
+      if (key === 'think') {
+        if (typeof v !== 'boolean') throw new BridgeRejection('"think" must be a boolean');
+      } else if (key === 'reasoning_effort') {
+        if (typeof v !== 'string' || v.length > 16) throw new BridgeRejection('"reasoning_effort" must be a string');
+      } else if (key === 'stop') {
+        if (!Array.isArray(v) || v.length > 8 || !v.every((x) => typeof x === 'string' && x.length <= 64))
+          throw new BridgeRejection('"stop" must be up to 8 short strings');
+        copy[key] = [...v];
+        continue;
+      } else if (typeof v !== 'number' || !Number.isFinite(v)) {
+        throw new BridgeRejection(`model param "${key}" must be a number`);
+      }
+      copy[key] = v;
+    }
+    out[model] = copy;
+  }
+  return out;
+}
+
 function validateImportCommands(value: unknown): Record<string, unknown>[] {
   if (!Array.isArray(value)) throw new BridgeRejection('"commands" must be a list');
   if (value.length > 200) throw new BridgeRejection('too many commands to import');
@@ -329,6 +364,9 @@ export function validateRequest(
         continue;
       case 'import-commands':
         out[key] = validateImportCommands(value);
+        continue;
+      case 'model-params':
+        out[key] = validateModelParams(value);
         continue;
     }
     out[key] = value;

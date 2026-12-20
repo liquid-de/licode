@@ -869,6 +869,33 @@ dialog.editor .dialog-body { flex: 1; min-height: 0; display: flex; flex-directi
 .local-model-info { flex: 1; min-width: 0; }
 .local-model-name { font-weight: 500; font-size: 13px; overflow-wrap: anywhere; }
 .local-model-actions { display: flex; align-items: center; gap: 6px; flex: none; }
+.model-params {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
+  gap: 8px 16px;
+  padding: 8px 10px;
+  margin: 4px 0 8px;
+  background: var(--surface);
+  border: 1px solid var(--hairline);
+  border-radius: 12px;
+}
+.model-param { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+.model-param p { margin: 0; }
+.model-param-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.model-param-label { font-size: 12.5px; }
+.model-param-control { display: flex; align-items: center; gap: 8px; font-size: 12.5px; }
+.model-param-control input[type=range] { flex: 1; min-width: 0; }
+.model-param-control input[type=text] { flex: 1; min-width: 0; }
+.model-param-number { width: 84px; }
+.link-button {
+  background: none;
+  border: none;
+  padding: 0 2px;
+  color: var(--muted, inherit);
+  cursor: pointer;
+  font-size: 12px;
+}
+.link-button:hover { color: inherit; text-decoration: underline; }
 .local-pulls-list { display: flex; flex-direction: column; gap: 6px; margin: 6px 0; }
 .local-pull-card {
   display: flex;

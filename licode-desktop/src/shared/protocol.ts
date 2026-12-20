@@ -305,8 +305,25 @@ export interface UserConfig {
   open_terminal_path: string;
   open_terminal_url: string;
   open_terminal_api_key_set: boolean;
+  // Model id ("*" = every local model) -> params; unset keys use the provider default.
+  local_model_params: Record<string, LocalModelParams>;
   problems: { file: string; message: string }[];
   warnings: string[];
+}
+
+// Advanced params for local models (see licode-core/local/modelparams.h).
+export interface LocalModelParams {
+  think?: boolean;
+  reasoning_effort?: 'low' | 'medium' | 'high';
+  temperature?: number;    // 0..2
+  top_p?: number;          // 0..1
+  top_k?: number;          // integer 0..1000
+  min_p?: number;          // 0..1
+  repeat_penalty?: number; // 0..2
+  num_ctx?: number;        // integer 256..1048576
+  max_tokens?: number;     // integer 1..1048576
+  seed?: number;           // integer
+  stop?: string[];         // 1..8 strings, each 1..64 chars
 }
 
 export interface RuntimeCheck {

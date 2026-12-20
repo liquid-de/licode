@@ -542,6 +542,24 @@ Licode searches each absolute `PATH` entry, then `~/.local/bin`,
 `~/.npm-global/bin`, `/usr/local/bin` and `/usr/bin`, and skips any candidate
 inside the project (including through symlinks).
 
+Local models (Ollama or Open WebUI) can get advanced params, like Open WebUI's,
+in Settings → Models (**Advanced params for all local models**, and **Params**
+on each installed model), or in `providers.json` under `local.modelParams`.
+`"*"` applies to every local model; a model's own values win:
+
+```json
+{ "local": { "backend": "open-webui",
+             "modelParams": { "*": { "temperature": 0.65, "min_p": 0.05 },
+                              "gemma4:12b": { "num_ctx": 32768, "think": false } } } }
+```
+
+Keys: `think`, `reasoning_effort` (`low`/`medium`/`high`), `temperature`,
+`top_p`, `top_k`, `min_p`, `repeat_penalty`, `num_ctx`, `max_tokens`, `seed`,
+`stop`. Unset keys are not sent, so Open WebUI's own model settings still apply.
+With the Ollama backend (OpenAI-compatible `/v1`), `top_k`, `min_p`,
+`repeat_penalty` and `num_ctx` are ignored by Ollama; set them in Open WebUI or a
+Modelfile instead. Changes apply to new sessions.
+
 `settings.json` (every key optional):
 
 ```json

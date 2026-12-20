@@ -385,6 +385,10 @@ void TestOpenAICompat::testMultiTurnToolLoopAndPermissions()
     opts.localBackend = QStringLiteral("ollama");
     opts.ollamaUrl = server.baseUrl();
     opts.baseUrl = server.baseUrl(QStringLiteral("/v1"));
+    opts.localModelParams[QStringLiteral("*")].temperature = 0.3;
+    opts.localModelParams[QStringLiteral("qwen2.5-coder:7b")].think = false;
+    opts.localModelParams[QStringLiteral("qwen2.5-coder:7b")].numCtx = 8192;
+    opts.localModelParams[QStringLiteral("other:1b")].temperature = 1.5;
 
     OpenAICompatSession session(opts);
     QSignalSpy readySpy(&session, &AgentSession::ready);
@@ -430,6 +434,21 @@ void TestOpenAICompat::testMultiTurnToolLoopAndPermissions()
     QFile edited(ws.path() + QStringLiteral("/hello.txt"));
     QVERIFY(edited.open(QIODevice::ReadOnly));
     QCOMPARE(QString::fromUtf8(edited.readAll()), QStringLiteral("edited line\n"));
+
+    // Local model params: "*" merged with the current model's, Ollama /v1 fields only.
+    int chatRequests = 0;
+    for (const MockHttpServer::Request &r : server.requests) {
+        if (!r.path.endsWith("/chat/completions"))
+            continue;
+        ++chatRequests;
+        const QJsonObject body = QJsonDocument::fromJson(r.body).object();
+        QCOMPARE(body.value(QStringLiteral("temperature")).toDouble(), 0.3);
+        QCOMPARE(body.value(QStringLiteral("reasoning_effort")).toString(), QStringLiteral("none"));
+        QVERIFY(!body.contains(QStringLiteral("num_ctx")));
+        QCOMPARE(body.value(QStringLiteral("model")).toString(), QStringLiteral("qwen2.5-coder:7b"));
+        QVERIFY(body.value(QStringLiteral("messages")).isArray());
+    }
+    QVERIFY(chatRequests >= 5);
 
     session.stop();
 }

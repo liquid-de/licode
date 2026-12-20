@@ -347,6 +347,7 @@ OpenAICompatOptions openAICompatOptionsFromLaunch(const RuntimeLaunch &launch, P
     o.model = model;
     o.systemPrompt = systemPrompt;
     o.localBackend = launch.config.localBackend;
+    o.localModelParams = launch.config.localModelParams;
     o.ollamaUrl = QUrl(launch.config.ollamaUrl, QUrl::StrictMode);
     o.openWebUiUrl = QUrl(launch.config.openWebUiUrl, QUrl::StrictMode);
     o.openWebUiApiKey = launch.config.openWebUiApiKey;
@@ -770,6 +771,7 @@ bool OpenAICompatSession::requestCompact(QString *error)
     req.baseUrl = m_options.baseUrl;
     req.apiKey = m_options.apiKey;
     req.model = m_model;
+    req.extraBody = requestParams();
     req.messages = reqMessages;
     req.stream = true;
     m_client.sendChatCompletion(req);
@@ -893,6 +895,15 @@ static QJsonObject imageToolSchema(const QString &name, const QString &descripti
                                                     {QStringLiteral("parameters"), parameters}}}};
 }
 
+QJsonObject OpenAICompatSession::requestParams() const
+{
+    if (m_options.runtime != Runtime::Local)
+        return {};
+    const LocalModelParams params = mergeLocalModelParams(m_options.localModelParams.value(QStringLiteral("*")),
+                                                          m_options.localModelParams.value(m_model));
+    return localModelParamsRequestFields(params, m_options.localBackend);
+}
+
 void OpenAICompatSession::startModelStep()
 {
     if (m_state != State::Busy)
@@ -903,6 +914,7 @@ void OpenAICompatSession::startModelStep()
     req.baseUrl = m_options.baseUrl;
     req.apiKey = m_options.apiKey;
     req.model = m_model;
+    req.extraBody = requestParams();
     req.messages = buildRequestMessages();
     if (!m_toolsDisabled) {
         req.tools = OpenTerminalExecutor::toolSchemas();

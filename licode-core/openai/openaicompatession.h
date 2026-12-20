@@ -4,6 +4,7 @@
 #pragma once
 
 #include "agentsession.h"
+#include "local/modelparams.h"
 #include "local/ollamamanager.h"
 #include "openai/openaicompatclient.h"
 #include "openai/openterminalexecutor.h"
@@ -13,6 +14,7 @@
 #include <QJsonArray>
 #include <QJsonObject>
 #include <QList>
+#include <QMap>
 #include <QProcessEnvironment>
 #include <QString>
 #include <QUrl>
@@ -36,6 +38,8 @@ struct OpenAICompatOptions {
     QUrl ollamaUrl = QUrl(QStringLiteral("http://127.0.0.1:11434"));
     QUrl openWebUiUrl = QUrl(QStringLiteral("http://127.0.0.1:8080"));
     QString openWebUiApiKey;
+    // providers.json local.modelParams; applied per request for the current model.
+    QMap<QString, LocalModelParams> localModelParams;
     QString openTerminalPath;
     QString openTerminalUrl;
     QString openTerminalApiKey;
@@ -113,6 +117,8 @@ private:
     void failStartup(const QString &error);
 
     QJsonArray buildRequestMessages() const;
+    // Local runtime only: the merged "*" + current-model params for the backend.
+    QJsonObject requestParams() const;
     void startModelStep();
     void processNextTool();
     void executeCurrentTool();

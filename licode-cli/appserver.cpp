@@ -1272,6 +1272,9 @@ private:
         QJsonArray problems;
         for (const ConfigProblem &pr : c.problems)
             problems.append(QJsonObject{{QStringLiteral("file"), pr.file}, {QStringLiteral("message"), pr.message}});
+        QJsonObject modelParams;
+        for (auto it = c.localModelParams.cbegin(); it != c.localModelParams.cend(); ++it)
+            modelParams.insert(it.key(), localModelParamsToJson(it.value()));
         return QJsonObject{
             {QStringLiteral("directory"), c.directory},
             {QStringLiteral("allow_bypass_permissions"), c.allowBypassPermissions},
@@ -1301,6 +1304,7 @@ private:
             {QStringLiteral("open_terminal_path"), c.openTerminalPath},
             {QStringLiteral("open_terminal_url"), c.openTerminalUrl},
             {QStringLiteral("open_terminal_api_key_set"), !c.openTerminalApiKey.isEmpty()},
+            {QStringLiteral("local_model_params"), modelParams},
             {QStringLiteral("problems"), problems},
             {QStringLiteral("warnings"), QJsonArray::fromStringList(c.warnings)},
         };
@@ -1394,6 +1398,29 @@ private:
         updateProviderStr("open_terminal_path", c.openTerminalPath, 4096);
         updateProviderStr("open_terminal_url", c.openTerminalUrl, 1024);
         updateProviderStr("open_terminal_api_key", c.openTerminalApiKey, 1024);
+        if (p.o.contains(QStringLiteral("local_model_params"))) {
+            // Replaces the whole map: model id ("*" = every local model) -> params.
+            const QJsonValue v = p.o.value(QStringLiteral("local_model_params"));
+            if (!v.isObject())
+                Params::bad(QStringLiteral("\"local_model_params\" must be an object"));
+            const QJsonObject mp = v.toObject();
+            if (mp.size() > 256)
+                Params::bad(QStringLiteral("\"local_model_params\" has too many models"));
+            QMap<QString, LocalModelParams> parsed;
+            for (auto it = mp.begin(); it != mp.end(); ++it) {
+                const QString model = it.key().trimmed();
+                if (model.isEmpty() || model.size() > 256 || !it.value().isObject())
+                    Params::bad(QStringLiteral("\"local_model_params\" entries must map a model name to an object"));
+                LocalModelParams params;
+                QString reason;
+                if (!parseLocalModelParams(it.value().toObject(), &params, &reason))
+                    Params::bad(QStringLiteral("local_model_params.%1: %2").arg(model, reason));
+                if (!params.isEmpty())
+                    parsed.insert(model, params);
+            }
+            c.localModelParams = parsed;
+            providerSettingsTouched = true;
+        }
         if (providerSettingsTouched) {
             if (!c.openTerminalPath.isEmpty() && !QDir::isAbsolutePath(c.openTerminalPath))
                 Params::bad(QStringLiteral("\"open_terminal_path\" must be an absolute path"));

@@ -14,6 +14,7 @@ import type {
   ImportedTranscript,
   LocalModelPullProgress,
   LocalModelPullResult,
+  LocalModelParams,
   LocalModelsListResult,
   ModelInfo,
   NativeCommand,
@@ -51,6 +52,7 @@ import { icon } from './icons';
 import { appIcon, modelIcon, runtimeIcon } from './modelicons';
 import { TitleBar } from './titlebar';
 import { commandInput } from './promptcommands';
+import { cleanedParams, countModified, modelParamsEditor } from './modelparams';
 import { finishDictation, dictationControl } from './dictation';
 import { hideTooltip, initTooltips } from './tooltip';
 import { parseBtw, SidePane } from './sidequestions';
@@ -3676,6 +3678,30 @@ async function openSettings(initialTab = 'general'): Promise<void> {
 
       const localStatus = h('div', { class: 'runtime-status', 'aria-live': 'polite' });
       const installedBox = h('div', { class: 'local-models-list' });
+
+      // Advanced params: "*" applies to every local model, a model's own entry wins.
+      const modelParams: Record<string, LocalModelParams> = {};
+      for (const [k, v] of Object.entries(c.local_model_params ?? {})) modelParams[k] = cleanedParams(v);
+      const paramsStatus = h('p', { class: 'muted small', 'aria-live': 'polite' });
+      let paramsSaveTimer: ReturnType<typeof setTimeout> | undefined;
+      let openParamsModel: string | null = null;
+      const saveModelParams = () => {
+        clearTimeout(paramsSaveTimer);
+        paramsSaveTimer = setTimeout(async () => {
+          const payload: Record<string, LocalModelParams> = {};
+          for (const [k, v] of Object.entries(modelParams)) if (countModified(v)) payload[k] = v;
+          const r = await call<UserConfig>('config/write', { local_model_params: payload });
+          paramsStatus.textContent = r.ok ? 'Saved. Applies to new local sessions.' : errorText(r.error);
+        }, 400);
+      };
+      const paramsEditorFor = (model: string) => modelParamsEditor(modelParams[model] ?? {}, localBackend.value, (p) => {
+        modelParams[model] = p;
+        saveModelParams();
+      });
+      const defaultParamsBox = h('details', { class: 'open-terminal-details' },
+        h('summary', null, 'Advanced params for all local models'),
+        h('p', { class: 'muted small' }, 'Sent with every local model request unless a model sets its own value. "Default" leaves it to the backend (and to the model’s own settings in Open WebUI).'),
+        paramsEditorFor('*'));
       const pullsBox = h('div', { class: 'local-pulls-list', 'aria-live': 'polite' });
       const catalogBox = h('div', { class: 'local-models-list' });
       const customModelInput = h('input', { type: 'text', id: 'custom-local-model' }) as HTMLInputElement;
@@ -3807,6 +3833,16 @@ async function openSettings(initialTab = 'general'): Promise<void> {
               }, 'Cancel'),
             );
           } else {
+            const modified = countModified(modelParams[m.name] ?? {});
+            actions.push(h('button', {
+              type: 'button',
+              class: 'small',
+              'aria-expanded': String(openParamsModel === m.name),
+              onclick: () => {
+                openParamsModel = openParamsModel === m.name ? null : m.name;
+                renderInstalled(data);
+              },
+            }, modified ? `Params (${modified})` : 'Params'));
             actions.push(h('button', {
               type: 'button',
               class: 'small danger-outline',
@@ -3824,6 +3860,7 @@ async function openSettings(initialTab = 'general'): Promise<void> {
                 meta ? h('div', { class: 'muted small' }, visibleText(meta)) : null),
               h('div', { class: 'local-model-actions' }, ...actions)),
           );
+          if (openParamsModel === m.name) installedBox.appendChild(paramsEditorFor(m.name));
         }
       };
 
@@ -4524,8 +4561,10 @@ async function openSettings(initialTab = 'general'): Promise<void> {
               h('div', { class: 'row' }, openTerminalUrl),
               h('label', { for: 'open-terminal-api-key' }, 'Open Terminal API key (optional)'),
               h('div', { class: 'row' }, openTerminalKey, clearOpenTerminalKeyBtn)),
+            defaultParamsBox,
             h('h4', { class: 'models-subheading' }, 'Installed Models'),
             installedBox,
+            paramsStatus,
             h('h4', { class: 'models-subheading' }, 'Install Local Models'),
             pullsBox,
             customPullMsg,
