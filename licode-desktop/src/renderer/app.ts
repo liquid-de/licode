@@ -37,6 +37,7 @@ import type {
 } from '../shared/protocol';
 import { acceptFiles, addFiles, renderTray, sentChips } from './attachments';
 import { $, append, Child, clear, h, visibleText } from './dom';
+import { formatGreeting } from './greetings';
 import { copyButton, renderMarkdown } from './markdown';
 import { icon } from './icons';
 import { appIcon, modelIcon, runtimeIcon } from './modelicons';
@@ -189,12 +190,33 @@ async function copyText(text: string): Promise<boolean> {
   }
 }
 
+// One stable random seed per app launch so the welcome screen and empty chat
+// hero stay consistent and smoothly personalize once the user's name arrives.
+const greetingSeed = Math.random();
+let greetingName: string | null = null;
+
 function greeting(): string {
-  const hour = new Date().getHours();
-  if (hour >= 5 && hour < 12) return 'Good morning';
-  if (hour >= 12 && hour < 18) return 'Good afternoon';
-  if (hour >= 18 && hour < 23) return 'Good evening';
-  return 'Hello';
+  return formatGreeting(new Date().getHours(), greetingName, greetingSeed);
+}
+
+function updateGreetingHeadings(): void {
+  const text = greeting();
+  const welcomeTitle = document.getElementById('welcome-title');
+  if (welcomeTitle) welcomeTitle.textContent = text;
+  const emptyTitle = document.querySelector<HTMLElement>('.empty-hero .hero h1');
+  if (emptyTitle) emptyTitle.textContent = text;
+}
+
+async function refreshUserName(): Promise<void> {
+  try {
+    const name = await bridge.userName();
+    if (typeof name === 'string' && name.trim()) {
+      greetingName = visibleText(name.trim());
+      updateGreetingHeadings();
+    }
+  } catch {
+    // Fall back to the anonymous time-of-day greeting.
+  }
 }
 
 // The offered model in use: by its value or resolved name, else by an
@@ -3438,6 +3460,7 @@ function init(): void {
   });
   renderSidebar();
   renderMain();
+  void refreshUserName();
   void refreshSaved();
   void refreshRecent();
   void refreshWelcome();

@@ -374,6 +374,8 @@ export interface LicodeBridge {
   clipboardFiles(): Promise<ClipboardFile[]>;
   prepareDictation(): Promise<void>;
   transcribeAudio(audio: Uint8Array): Promise<string>;
+  // Sanitized display name for the current OS user, for welcome greetings.
+  userName(): Promise<string | null>;
 }
 
 export const MAX_COPY_CHARS = 1024 * 1024;

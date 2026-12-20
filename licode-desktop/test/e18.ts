@@ -135,9 +135,18 @@ async function main(): Promise<void> {
     `[typeof require, typeof process, typeof module, typeof Buffer, typeof window.licode, Object.keys(window.licode).sort().join(',')]`,
   );
   check('renderer-has-no-node', globals[0] === 'undefined' && globals[1] === 'undefined' && globals[2] === 'undefined' && globals[3] === 'undefined', globals);
-  check('bridge-is-fixed-list', globals[4] === 'object' && globals[5] === 'chooseDirectory,clipboardFiles,copyText,decoration,initialDirectory,onNotification,openExternal,prepareDictation,reconnect,request,transcribeAudio,windowControl,windowState', globals[5]);
+  check('bridge-is-fixed-list', globals[4] === 'object' && globals[5] === 'chooseDirectory,clipboardFiles,copyText,decoration,initialDirectory,onNotification,openExternal,prepareDictation,reconnect,request,transcribeAudio,userName,windowControl,windowState', globals[5]);
   const frozen = await js<boolean>(`(() => { try { window.licode.request = () => 1; } catch {} return Object.isFrozen(window.licode); })()`);
   check('bridge-is-frozen', frozen);
+  const userName = await js<string | null>(`window.licode.userName()`);
+  const greetingReady = await waitFor(async () => {
+    const title = await js<string>(`document.getElementById('welcome-title')?.textContent ?? ''`);
+    return title.length > 0 && (userName === null || title.includes(userName));
+  }, 5000);
+  const welcomeTitle = await js<string>(`document.getElementById('welcome-title')?.textContent ?? ''`);
+  check('welcome-greeting-personalized',
+    (userName === null || (typeof userName === 'string' && userName.length > 0 && userName.length <= 40)) && greetingReady,
+    { userName, welcomeTitle });
 
   // --- Content Security Policy
   const index = desktop.serveAppFile('licode://app/index.html');

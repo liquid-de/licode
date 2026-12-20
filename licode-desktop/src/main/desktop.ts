@@ -47,6 +47,7 @@ import { readClipboardFiles } from './clipboardfiles';
 import { prepareDictation, transcribeAudio } from './dictation';
 import { readDecoration } from './decoration';
 import { loadWindowState, trackWindowState } from './windowstate';
+import { readUserDisplayName } from './user';
 import { BridgeRejection, validateRequest } from './validate';
 
 export const APP_ORIGIN = 'licode://app';
@@ -310,6 +311,10 @@ export class Desktop {
     ipcMain.handle('licode:transcribeAudio', (event, audio: unknown) => {
       if (!this.senderAllowed(event)) throw new Error('Dictation request refused.');
       return transcribeAudio(audio);
+    });
+    ipcMain.handle('licode:userName', (event) => {
+      if (!this.senderAllowed(event)) return null;
+      return readUserDisplayName();
     });
     ipcMain.handle('licode:copyText', async (event, text: unknown) => {
       if (!this.senderAllowed(event) || typeof text !== 'string' || text.length > MAX_COPY_CHARS) return false;
