@@ -19,6 +19,7 @@
   --muted: #78787d;
   --accent: #3a5a40;
   --accent-text: #ffffff;
+  --accent-secondary: #778da9;
   --link: #3a5a40;
   --danger: #da4453;
   --warn: #c86400;
@@ -48,6 +49,7 @@
     --muted: #8c8c8c;
     --accent: #588157;
     --accent-text: #ffffff;
+    --accent-secondary: #8a9fbd;
     --link: #a3b18a;
     --warn: #f67400;
     --ok: #a3b18a;
@@ -700,13 +702,13 @@ input[type="search"] { width: 100%; }
 .sidebar-footer { display: flex; align-items: center; gap: 3px; }
 .sidebar-footer .user-row { flex: 1; min-width: 0; }
 .usage-indicator { flex: none; width: 36px; height: 36px; margin-left: 0; border-radius: 12px; }
-.usage-rings { display: block; position: relative; width: 23px; height: 23px; }
+.usage-rings { display: block; position: relative; width: 27px; height: 27px; }
 .usage-ring {
   position: absolute; inset: 0; margin: auto; border-radius: 50%;
   background: conic-gradient(var(--ring-color, var(--accent)) var(--used, 0%), var(--border-strong) 0);
 }
-.usage-ring.outer { width: 23px; height: 23px; mask: radial-gradient(transparent 8.75px, #000 9.25px); }
-.usage-ring.inner { width: 15px; height: 15px; mask: radial-gradient(transparent 4.75px, #000 5.25px); }
+.usage-ring.outer { width: 27px; height: 27px; mask: radial-gradient(transparent 10.75px, #000 11.25px); }
+.usage-ring.inner { --ring-color: var(--accent-secondary); width: 18px; height: 18px; mask: radial-gradient(transparent 6.25px, #000 6.75px); }
 .usage-ring.warning { --ring-color: #b18700; }
 .usage-ring.critical { --ring-color: var(--danger); }
 .usage-popup {
