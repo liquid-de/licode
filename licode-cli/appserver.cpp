@@ -1896,7 +1896,8 @@ private:
             o.environment = environment;
             s.agent = std::make_unique<CodexSession>(o);
         } else if (s.launch.runtime == Runtime::Gemini || s.launch.runtime == Runtime::Local) {
-            const OpenAICompatOptions o = openAICompatOptionsFromLaunch(s.launch, s.mode, s.model, systemPrompt, false);
+            OpenAICompatOptions o = openAICompatOptionsFromLaunch(s.launch, s.mode, s.model, systemPrompt, false);
+            o.environment = environment;
             s.agent = std::make_unique<OpenAICompatSession>(o);
         } else {
             ClaudeRunOptions o;
