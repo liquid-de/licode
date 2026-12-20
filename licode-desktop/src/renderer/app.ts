@@ -3331,14 +3331,23 @@ function renderUsageIndicator(): void {
   const active = activeUsage();
   const button = $('#usage-indicator');
   const popup = $('#usage-popup');
-  const used = active.limits.length ? Math.max(0, Math.min(100, Math.max(...active.limits.map((l) => l.used_percent)))) : null;
+  const peak = (ls: UsageLimit[]) => ls.length ? Math.max(0, Math.min(100, Math.max(...ls.map((l) => l.used_percent)))) : null;
+  const isWeekly = (l: UsageLimit) => l.window_minutes === 10080 || l.kind === 'seven_day' || l.kind.startsWith('weekly_');
+  const session = peak(active.limits.filter((l) => !isWeekly(l)));
+  const weekly = peak(active.limits.filter(isWeekly));
+  const ring = (cls: string, used: number | null) => {
+    const el = h('span', { class: `usage-ring ${cls}` });
+    el.style.setProperty('--used', `${used ?? 0}%`);
+    el.classList.toggle('critical', used !== null && used >= 90);
+    el.classList.toggle('warning', used !== null && used >= 75 && used < 90);
+    return el;
+  };
   clear(button);
-  const ring = h('span', { class: 'usage-ring', 'aria-hidden': 'true' });
-  ring.style.setProperty('--used', `${used ?? 0}%`);
-  ring.classList.toggle('critical', used !== null && used >= 90);
-  ring.classList.toggle('warning', used !== null && used >= 75 && used < 90);
-  button.appendChild(ring);
-  button.setAttribute('aria-label', `${active.label} usage${used === null ? '' : `, ${Number(used.toFixed(1))}% used`}`);
+  button.appendChild(h('span', { class: 'usage-rings', 'aria-hidden': 'true' },
+    ring('outer', session), weekly !== null ? ring('inner', weekly) : null));
+  const pct = (n: number) => `${Number(n.toFixed(1))}%`;
+  const parts = [session !== null ? `5-hour ${pct(session)} used` : '', weekly !== null ? `weekly ${pct(weekly)} used` : ''].filter(Boolean);
+  button.setAttribute('aria-label', `${active.label} usage${parts.length ? `, ${parts.join(', ')}` : ''}`);
   const hints = active.limits.length ? active.limits.map((l) => `${limitLabel(l)} · ${remaining(l)}% remaining`) : [visibleText(usageStatus(active.state))];
   if (active.limits.length && active.state.error) hints.push('Refresh failed · last reported usage');
   button.dataset.tooltip = popup.hidden ? hints.join('\n') : '';
