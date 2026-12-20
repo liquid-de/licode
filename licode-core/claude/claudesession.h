@@ -51,6 +51,8 @@ public:
     explicit ClaudeSession(ClaudeRunOptions options, QObject *parent = nullptr);
     ~ClaudeSession() override;
 
+    using AgentSession::record;
+
     Runtime runtime() const override { return Runtime::Claude; }
     void start() override;
     // Idle only. Returns false (and does nothing) otherwise.
@@ -86,7 +88,6 @@ public:
     QString runtimeVersion() const override { return m_runtimeVersion; }
     QString runtimeSessionId() const override { return m_runtimeSessionId; }
     QList<Approval> openApprovals() const override { return m_open.values(); }
-    const SessionRecord &record() const override { return m_record; }
     QStringList stderrTail() const override { return m_stderrTail; }
     int turnCount() const override { return m_turns; }
 
@@ -121,7 +122,6 @@ private:
     ClaudeRunOptions m_options;
     bool m_bypassLaunched = false; // launched with --allow-dangerously-skip-permissions
     QProcess m_process;
-    SessionRecord m_record;
     LineSplitter m_lines;
     StreamRedactor m_deltaRedactor;
     bool m_deltaSeen = false;

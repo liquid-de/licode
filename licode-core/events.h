@@ -17,6 +17,7 @@ enum class EventType {
     SessionStarted,    // runtime reported its session: model, mode, runtime session id
     TurnStarted,       // Licode sent a user message (interactive sessions)
     Text,              // a complete assistant text block
+    Image,             // an assistant image stored separately from the transcript
     TextDelta,         // a partial text chunk (partial messages only)
     PromptSuggestion,  // a proposed next user prompt
     ToolCall,          // the model asked to run a tool

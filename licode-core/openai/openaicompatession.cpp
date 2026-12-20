@@ -782,6 +782,30 @@ QJsonArray OpenAICompatSession::buildRequestMessages() const
     return out;
 }
 
+static bool isImageTool(const QString &tool)
+{
+    return tool == QLatin1String("generate_image") || tool == QLatin1String("publish_image")
+        || tool == QLatin1String("image_status");
+}
+
+static QJsonObject imageToolSchema(const QString &name, const QString &description, const QString &required = {})
+{
+    const QJsonObject stringType{{QStringLiteral("type"), QStringLiteral("string")}};
+    QJsonObject properties;
+    QJsonArray requiredFields;
+    if (!required.isEmpty()) {
+        properties = {{required, stringType}, {QStringLiteral("caption"), stringType},
+                      {QStringLiteral("target"), QJsonObject{{QStringLiteral("type"), QStringLiteral("string")},
+                           {QStringLiteral("enum"), QJsonArray{QStringLiteral("self"), QStringLiteral("parent")}}}}};
+        requiredFields.append(required);
+    }
+    const QJsonObject parameters{{QStringLiteral("type"), QStringLiteral("object")},
+                                 {QStringLiteral("properties"), properties}, {QStringLiteral("required"), requiredFields}};
+    return {{QStringLiteral("type"), QStringLiteral("function")},
+            {QStringLiteral("function"), QJsonObject{{QStringLiteral("name"), name}, {QStringLiteral("description"), description},
+                                                    {QStringLiteral("parameters"), parameters}}}};
+}
+
 void OpenAICompatSession::startModelStep()
 {
     if (m_state != State::Busy)
@@ -793,8 +817,16 @@ void OpenAICompatSession::startModelStep()
     req.apiKey = m_options.apiKey;
     req.model = m_model;
     req.messages = buildRequestMessages();
-    if (!m_toolsDisabled)
+    if (!m_toolsDisabled) {
         req.tools = OpenTerminalExecutor::toolSchemas();
+        if (m_options.imageTool && m_mode != PermissionMode::Plan) {
+            req.tools.append(imageToolSchema(QStringLiteral("publish_image"),
+                QStringLiteral("Display a local workspace image inline. Use for exact charts and diagrams made with code."), QStringLiteral("path")));
+            req.tools.append(imageToolSchema(QStringLiteral("generate_image"),
+                QStringLiteral("Generate and display an AI image with the user's preferred image provider."), QStringLiteral("prompt")));
+            req.tools.append(imageToolSchema(QStringLiteral("image_status"), QStringLiteral("Check your latest image generation request.")));
+        }
+    }
     req.stream = true;
     m_client.sendChatCompletion(req);
 }
@@ -833,7 +865,9 @@ void OpenAICompatSession::processNextTool()
             outsideWorkspace = !m_executor.isPathInsideWorkspace(pathArg);
     }
 
-    const bool readOnly = OpenTerminalExecutor::isReadOnlyTool(tool);
+    const bool imageTool = m_options.imageTool && isImageTool(tool);
+    const bool readOnly = OpenTerminalExecutor::isReadOnlyTool(tool)
+        || (imageTool && tool != QLatin1String("generate_image"));
     const bool editTool = OpenTerminalExecutor::isEditTool(tool);
 
     bool autoAllow = false;
@@ -842,7 +876,7 @@ void OpenAICompatSession::processNextTool()
 
     switch (m_mode) {
     case PermissionMode::Plan:
-        if (readOnly && !outsideWorkspace) {
+        if (readOnly && !outsideWorkspace && !imageTool) {
             autoAllow = true;
         } else {
             autoDeny = true;
@@ -909,6 +943,22 @@ void OpenAICompatSession::executeCurrentTool()
     if (m_toolIndex >= m_pendingTools.size())
         return;
     const PendingTool &pt = m_pendingTools.at(m_toolIndex);
+    if (m_options.imageTool && isImageTool(pt.call.name)) {
+        const QString tool = pt.call.name;
+        const QString id = pt.call.id;
+        QJsonObject args = pt.parsedArgs;
+        if (tool == QLatin1String("publish_image")) {
+            QString path;
+            if (!m_executor.isPathInsideWorkspace(args.value(QStringLiteral("path")).toString(), &path)) {
+                appendToolResultAndContinue(id, tool, false, QStringLiteral("The image must be in the local workspace."));
+                return;
+            }
+            args.insert(QStringLiteral("path"), path);
+        }
+        const auto [ok, output] = m_options.imageTool(tool, args);
+        appendToolResultAndContinue(id, tool, ok, output);
+        return;
+    }
     m_executor.executeTool(pt.call.id, pt.call.name, pt.parsedArgs);
 }
 

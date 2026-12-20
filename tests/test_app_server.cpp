@@ -10,6 +10,7 @@
 
 #include "diff/gitreader.h"
 #include "sessioncontext.h"
+#include "sessionstore.h"
 #include "testutil.h"
 
 #include <QJsonArray>
@@ -1476,6 +1477,99 @@ private Q_SLOTS:
                 && e.value(QStringLiteral("trigger")).toString() == QLatin1String("manual");
         }
         QVERIFY(compacted);
+    }
+
+    void assistantImages()
+    {
+        Server s(fixture(synthetic("synthetic-interactive.jsonl")));
+        const QString png = QStringLiteral("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jR1cAAAAASUVORK5CYII=");
+        s.writeFakeCodex({{QStringLiteral("FAKE_CODEX_IMAGE"), png}});
+        QVERIFY(s.initialize());
+        QCOMPARE(s.result(QStringLiteral("config/read")).value(QStringLiteral("image_provider")).toString(), QStringLiteral("gpt"));
+        const QJsonObject preference{{QStringLiteral("image_provider"), QStringLiteral("gemini")},
+                                     {QStringLiteral("image_provider_fallback"), true}};
+        const auto configured = s.result(QStringLiteral("config/write"), preference);
+        QCOMPARE(configured.value(QStringLiteral("image_provider")), preference.value(QStringLiteral("image_provider")));
+        QVERIFY(configured.value(QStringLiteral("image_provider_fallback")).toBool());
+        const QJsonObject started = s.start({{QStringLiteral("save"), true}});
+        const QJsonObject snapshot = started.value(QStringLiteral("result")).toObject().value(QStringLiteral("session")).toObject();
+        const QString savedId = snapshot.value(QStringLiteral("saved_id")).toString();
+        QVERIFY(!savedId.isEmpty());
+        QVERIFY(s.waitState("idle"));
+        QProcessEnvironment env = s.sb.env();
+        for (const auto &line : s.sb.fakeLog()) {
+            const QJsonObject runtimeEnv = line.value(QStringLiteral("env")).toObject();
+            for (const QString &key : {QStringLiteral("LICODE_SESSION_SOCKET"), QStringLiteral("LICODE_SESSION_CAPABILITY")}) {
+                if (runtimeEnv.contains(key))
+                    env.insert(key, runtimeEnv.value(key).toString());
+            }
+        }
+        QVERIFY(env.contains(QStringLiteral("LICODE_SESSION_CAPABILITY")));
+        auto command = [&](const QJsonObject &request) {
+            QProcess client;
+            client.setProcessEnvironment(env);
+            client.start(testutil::licode(), {QStringLiteral("session"), QString::fromUtf8(QJsonDocument(request).toJson(QJsonDocument::Compact))});
+            if (!client.waitForFinished(5000))
+                return QJsonObject();
+            return QJsonDocument::fromJson(client.readAllStandardOutput()).object().value(QStringLiteral("result")).toObject();
+        };
+        const QJsonObject turn{{QStringLiteral("session_id"), QStringLiteral("s1")}, {QStringLiteral("text"), QStringLiteral("Draw a ring")}};
+        QVERIFY(!s.result(QStringLiteral("turn/start"), turn).isEmpty());
+        const auto approval = s.waitMethod("approval/requested");
+        QVERIFY(approval);
+
+        const QByteArray svg = R"SVG(<svg xmlns="http://www.w3.org/2000/svg"><circle r="20"/></svg>)SVG";
+        QFile file(s.sb.root.path() + QStringLiteral("/ring.svg"));
+        QVERIFY(file.open(QIODevice::WriteOnly));
+        QCOMPARE(file.write(svg), svg.size());
+        file.close();
+        const auto published = command({{QStringLiteral("action"), QStringLiteral("publish_image")},
+                                        {QStringLiteral("path"), file.fileName()}, {QStringLiteral("caption"), QStringLiteral("Ring")}});
+        QCOMPARE(published.value(QStringLiteral("media_type")).toString(), QStringLiteral("image/svg+xml"));
+        QVERIFY(!published.value(QStringLiteral("id")).toString().isEmpty());
+        QVERIFY(!published.contains(QStringLiteral("data")));
+        QVERIFY(file.remove());
+        const auto job = command({{QStringLiteral("action"), QStringLiteral("generate_image")},
+                                  {QStringLiteral("prompt"), QStringLiteral("One blue ring")}});
+        QCOMPARE(job.value(QStringLiteral("provider")).toString(), QStringLiteral("gpt"));
+        const auto nativeNote = s.waitNote([](const QJsonObject &note) {
+            const auto event = note.value(QStringLiteral("params")).toObject();
+            return note.value(QStringLiteral("method")) == QLatin1String("session/event")
+                && event.value(QStringLiteral("type")) == QLatin1String("image")
+                && event.value(QStringLiteral("media_type")) == QLatin1String("image/png");
+        });
+        QVERIFY2(nativeNote.has_value(), s.allOutput.constData());
+        const auto generated = nativeNote->value(QStringLiteral("params")).toObject();
+        QCOMPARE(generated.value(QStringLiteral("session_id")).toString(), QStringLiteral("s1"));
+
+        const auto requestId = approval->value(QStringLiteral("params")).toObject()
+                                   .value(QStringLiteral("approval")).toObject().value(QStringLiteral("request_id"));
+        s.result(QStringLiteral("approval/answer"), {{QStringLiteral("session_id"), QStringLiteral("s1")},
+                                                     {QStringLiteral("request_id"), requestId},
+                                                     {QStringLiteral("decision"), QStringLiteral("deny")}});
+        QVERIFY(s.waitMethod("turn/finished"));
+        s.result(QStringLiteral("shutdown"));
+        QVERIFY(s.waitExit(10000));
+        s.notes.clear();
+        s.p.start();
+        QVERIFY(s.p.waitForStarted(10000));
+        QVERIFY(s.initialize());
+        const auto restored = s.result(QStringLiteral("config/read"));
+        QCOMPARE(restored.value(QStringLiteral("image_provider")), preference.value(QStringLiteral("image_provider")));
+        QVERIFY(restored.value(QStringLiteral("image_provider_fallback")).toBool());
+        const auto history = s.result(QStringLiteral("saved/read"), {{QStringLiteral("id"), savedId}});
+        QVERIFY(QJsonDocument(history).toJson().contains("Ring"));
+        QVERIFY(!QJsonDocument(history).toJson().contains(png.toLatin1()));
+        QVERIFY(s.start({{QStringLiteral("resume"), QString(QStringLiteral("saved:") + savedId)}}).contains(QStringLiteral("result")));
+
+        for (const auto &image : {published, generated}) {
+            const auto stored = s.result(QStringLiteral("session/readImage"),
+                {{QStringLiteral("session_id"), QStringLiteral("s1")}, {QStringLiteral("id"), image.value(QStringLiteral("id"))}});
+            const QString expected = image == published ? QString::fromLatin1(svg.toBase64()) : png;
+            QCOMPARE(stored.value(QStringLiteral("data")).toString(), expected);
+        }
+        QVERIFY(!s.result(QStringLiteral("saved/delete"), {{QStringLiteral("id"), savedId}}).isEmpty());
+        QVERIFY(!QFileInfo::exists(licode::SessionStore(s.sb.home + QStringLiteral("/.local/share/licode/sessions")).imageDirectory(savedId)));
     }
 
     void savedSessionsRestart_data()

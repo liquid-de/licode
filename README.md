@@ -150,6 +150,17 @@ and under your KDE title bar buttons:
   and reasoning effort selectors; switching runtimes starts a new chat.
   **Compact context** in the session actions or panel runs the runtime’s own compaction between turns.
 
+Ask the assistant to show a chart, screenshot, or other image inline. It can
+publish PNG, JPEG, WebP, GIF, or SVG files up to 10 MiB. Click the preview to
+enlarge or save it. Saved chats keep their own copies of published images.
+
+For AI-generated images, **Settings → Models → Image generation** defaults to
+GPT Image. It uses `OPENAI_API_KEY` if set, or a temporary Codex session with
+native image generation. Choose Gemini (Nano Banana) to use the Gemini API key.
+The optional fallback tries the other provider if the preferred one is missing
+its local setup. For exact diagrams and charts, the assistant can publish
+an image it creates locally.
+
 The usage ring in the lower-left sidebar fills as the selected model uses its
 quota. It tracks the most-used limit and turns yellow at 75% and red at 90%.
 Hover for the limit summary, or click for reset times, credits

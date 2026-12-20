@@ -34,6 +34,7 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 
 import {
+  AssistantImage,
   BridgeResult,
   DecorationInfo,
   FORWARDED_NOTIFICATIONS,
@@ -295,6 +296,31 @@ export class Desktop {
       const dir = directoryArgument(r.filePaths[0]!, '/');
       if (dir) this.grantDirectory(dir);
       return dir;
+    });
+    ipcMain.handle('licode:saveImage', async (event, sessionId: unknown, imageId: unknown): Promise<BridgeResult> => {
+      const window = this.window;
+      if (!this.senderAllowed(event) || !window || !window.isFocused() || !this.server?.running)
+        return { ok: false, error: { code: -32097, message: 'Save image request refused' } };
+      try {
+        const { method, params } = validateRequest('session/readImage', { session_id: sessionId, id: imageId }, this.grantedDirectories);
+        const result = await this.server.request(method, params) as BridgeResult<AssistantImage>;
+        if (!result.ok) return result;
+        const extensions = new Map([
+          ['image/png', 'png'], ['image/jpeg', 'jpg'], ['image/gif', 'gif'], ['image/webp', 'webp'], ['image/svg+xml', 'svg'],
+        ]);
+        const extension = extensions.get(result.result.media_type);
+        if (!extension || window.isDestroyed()) throw new Error();
+        const choice = await dialog.showSaveDialog(window, {
+          title: 'Save Image',
+          defaultPath: `image.${extension}`,
+          filters: [{ name: 'Image', extensions: [extension] }],
+        });
+        if (!choice.canceled && choice.filePath)
+          await fs.promises.writeFile(choice.filePath, Buffer.from(result.result.data, 'base64'));
+        return { ok: true, result: {} };
+      } catch {
+        return { ok: false, error: { code: -32097, message: 'Could not save the image' } };
+      }
     });
     ipcMain.handle('licode:initialDirectory', (event) => {
       if (!this.senderAllowed(event)) return null;

@@ -36,6 +36,7 @@ import type {
   RpcError,
   RuntimeCheck,
   SessionContextInfo,
+  AssistantImage,
   SessionEvent,
   SessionSnapshot,
   TrustInfo,
@@ -2661,6 +2662,44 @@ function finishActivity(ui: SessionUI): void {
   ui.tools.clear();
 }
 
+function renderAssistantImage(ui: SessionUI, event: SessionEvent): void {
+  if (typeof event.id !== 'string') return;
+  const id = event.id;
+  const sessionId = ui.snap.session_id;
+  const caption = typeof event.caption === 'string' ? visibleText(event.caption) : '';
+  const figure = h('figure', { class: 'assistant-image' }, h('span', { class: 'muted' }, 'Loading image…'));
+  stickToBottom(ui, () => responseBody(ui).appendChild(figure));
+
+  void call<AssistantImage>('session/readImage', { session_id: sessionId, id }).then((result) => {
+    const unavailable = () => figure.replaceChildren(h('figcaption', { class: 'muted' },
+      caption ? `Image unavailable · ${caption}` : 'Image unavailable'));
+    if (!result.ok || !/^image\/(?:png|jpeg|gif|webp|svg\+xml)$/.test(result.result.media_type)) {
+      unavailable();
+      return;
+    }
+    const source = `data:${result.result.media_type};base64,${result.result.data}`;
+    const image = (className?: string) => {
+      const element = h('img', { class: className });
+      element.alt = caption || 'Assistant image';
+      element.src = source;
+      return element;
+    };
+    const preview = image();
+    preview.addEventListener('error', unavailable, { once: true });
+    const open = () => void showDialog(caption || 'Image', () => {
+      const error = h('span', { role: 'status' });
+      const save = h('button', { type: 'button', onclick: () => void window.licode.saveImage(sessionId, id).then((reply) => {
+        error.textContent = reply.ok ? '' : errorText(reply.error);
+      }) }, 'Save image');
+      return [image('assistant-image-full'), h('div', { class: 'dialog-actions' }, error, save)];
+    }, undefined, true);
+    stickToBottom(ui, () => figure.replaceChildren(
+      h('button', { class: 'assistant-image-preview', type: 'button', 'aria-label': 'View image', onclick: open }, preview),
+      ...(caption ? [h('figcaption', null, caption)] : []),
+    ));
+  });
+}
+
 function onEvent(ui: SessionUI, e: SessionEvent): void {
   ui.events.push(e);
   if (ui.events.length > MAX_DEBUG_EVENTS) ui.events.splice(0, ui.events.length - MAX_DEBUG_EVENTS);
@@ -2714,6 +2753,9 @@ function onEvent(ui: SessionUI, e: SessionEvent): void {
       }
       break;
     }
+    case 'image':
+      renderAssistantImage(ui, e);
+      break;
     case 'text_delta': {
       stickToBottom(ui, () => {
         if (!ui.stream) {
@@ -3822,6 +3864,13 @@ async function openSettings(initialTab = 'general'): Promise<void> {
 
       // Google Gemini settings controls
       let clearGeminiKey = false;
+      const imageProvider = h('select', { id: 'image-provider' },
+        h('option', { value: 'gpt' }, 'GPT Image'),
+        h('option', { value: 'gemini' }, 'Gemini (Nano Banana)'),
+      );
+      imageProvider.value = c.image_provider ?? 'gpt';
+      const imageFallback = h('input', { id: 'image-provider-fallback', type: 'checkbox' });
+      imageFallback.checked = c.image_provider_fallback ?? false;
       const geminiKey = h('input', { type: 'password', id: 'gemini-api-key' }) as HTMLInputElement;
       geminiKey.autocomplete = 'off';
       geminiKey.placeholder = c.gemini_api_key_set
@@ -3918,6 +3967,8 @@ async function openSettings(initialTab = 'general'): Promise<void> {
           local_system_prompt: localPrompt.value,
           gemini_base_url: geminiBaseUrl.value.trim(),
           gemini_default_model: geminiDefaultModel.value.trim(),
+          image_provider: imageProvider.value,
+          image_provider_fallback: imageFallback.checked,
           local_backend: localBackend.value,
           ollama_url: ollamaUrl.value.trim(),
           open_webui_url: openWebUiUrl.value.trim(),
@@ -4385,6 +4436,14 @@ async function openSettings(initialTab = 'general'): Promise<void> {
           'Models',
           'layers',
           [
+            h('h3', null, 'Image generation'),
+            h('label', { for: 'image-provider' }, 'Preferred provider'),
+            imageProvider,
+            h('label', { class: 'setting-row', for: 'image-provider-fallback' },
+              h('span', null, 'Try the other provider if the preferred provider is unavailable before sending'),
+              imageFallback,
+            ),
+            h('p', { class: 'muted small' }, 'GPT Image uses OPENAI_API_KEY when set, or a Codex session. Nano Banana uses your Gemini API key.'),
             h('h3', null, 'Local Models'),
             h('label', { for: 'local-backend' }, 'Backend'),
             h('div', { class: 'row' }, localBackend, h('button', { type: 'button', onclick: () => void checkLocal() }, 'Check')),

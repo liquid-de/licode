@@ -37,6 +37,8 @@ struct UserConfig {
     // "dark". A wrong value is only a warning: it changes nothing but looks.
     QString desktopAppearance = QStringLiteral("system");
     QString userName;
+    QString imageProvider = QStringLiteral("gpt");
+    bool imageProviderFallback = false;
     bool shareSystemPrompt = true;
     QString sharedSystemPrompt;
     QString claudeSystemPrompt;

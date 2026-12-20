@@ -122,6 +122,17 @@ UserConfig loadUserConfig(const QString &directory)
                 else
                     cfg.warnings << QStringLiteral("settings.json: userName must be a string of at most %1 characters")
                                         .arg(kMaxUserNameChars);
+            } else if (it.key() == QLatin1String("imageProvider")) {
+                const QString provider = it->toString();
+                if (provider == QLatin1String("gpt") || provider == QLatin1String("gemini"))
+                    cfg.imageProvider = provider;
+                else
+                    cfg.problems.append({QStringLiteral("settings.json"), QStringLiteral("imageProvider must be gpt or gemini")});
+            } else if (it.key() == QLatin1String("imageProviderFallback")) {
+                if (it->isBool())
+                    cfg.imageProviderFallback = it->toBool();
+                else
+                    cfg.problems.append({QStringLiteral("settings.json"), QStringLiteral("imageProviderFallback must be true or false")});
             } else if (it.key() == QLatin1String("shareSystemPrompt")) {
                 if (it->isBool())
                     cfg.shareSystemPrompt = it->toBool();
@@ -268,6 +279,10 @@ bool saveUserSettings(const UserConfig &config, QString *error, const QString &d
         obj.insert(QStringLiteral("diffMaxFileBytes"), double(config.diffMaxFileBytes));
     if (config.diffMaxTotalBytes > 0)
         obj.insert(QStringLiteral("diffMaxTotalBytes"), double(config.diffMaxTotalBytes));
+    if (config.imageProvider != QLatin1String("gpt"))
+        obj.insert(QStringLiteral("imageProvider"), config.imageProvider);
+    if (config.imageProviderFallback)
+        obj.insert(QStringLiteral("imageProviderFallback"), true);
     if (!config.shareSystemPrompt)
         obj.insert(QStringLiteral("shareSystemPrompt"), false);
     if (!config.sharedSystemPrompt.isEmpty())

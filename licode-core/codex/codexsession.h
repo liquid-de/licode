@@ -36,6 +36,7 @@ struct CodexRunOptions {
     bool headless = false;
     // Account-only query: initialize and list models without starting a thread.
     bool usageOnly = false;
+    bool imageWorker = false;
     // An existing thread in the user's CODEX_HOME to continue. It is forked
     // with `ephemeral: true`, so the original rollout file is never written
     // (verified, spikes/codex/user_home.py fork-ephemeral-path).
@@ -87,6 +88,8 @@ public:
     explicit CodexSession(CodexRunOptions options, QObject *parent = nullptr);
     ~CodexSession() override;
 
+    using AgentSession::record;
+
     Runtime runtime() const override { return Runtime::Codex; }
     void start() override;
     bool sendPrompt(const QString &text, const QList<PromptAttachment> &attachments = {}) override;
@@ -110,9 +113,11 @@ public:
     QString runtimeVersion() const override { return m_runtimeVersion; }
     QString runtimeSessionId() const override { return m_threadId; }
     QList<Approval> openApprovals() const override;
-    const SessionRecord &record() const override { return m_record; }
     QStringList stderrTail() const override { return m_stderrTail; }
     int turnCount() const override { return m_turns; }
+
+Q_SIGNALS:
+    void imageGenerated(const QJsonObject &item);
 
 private:
     struct OpenRequest {
@@ -150,7 +155,6 @@ private:
     CodexRunOptions m_options;
     bool m_planModeActive = false;
     QProcess m_process;
-    SessionRecord m_record;
     LineSplitter m_lines;
     StreamRedactor m_deltaRedactor;
     QString m_deltaItem;

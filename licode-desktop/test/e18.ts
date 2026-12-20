@@ -137,7 +137,7 @@ async function main(): Promise<void> {
     `[typeof require, typeof process, typeof module, typeof Buffer, typeof window.licode, Object.keys(window.licode).sort().join(',')]`,
   );
   check('renderer-has-no-node', globals[0] === 'undefined' && globals[1] === 'undefined' && globals[2] === 'undefined' && globals[3] === 'undefined', globals);
-  check('bridge-is-fixed-list', globals[4] === 'object' && globals[5] === 'chooseDirectory,clipboardFiles,copyText,decoration,initialDirectory,onNotification,openExternal,prepareDictation,reconnect,request,transcribeAudio,userName,windowControl,windowState', globals[5]);
+  check('bridge-is-fixed-list', globals[4] === 'object' && globals[5] === 'chooseDirectory,clipboardFiles,copyText,decoration,initialDirectory,onNotification,openExternal,prepareDictation,reconnect,request,saveImage,transcribeAudio,userName,windowControl,windowState', globals[5]);
   const frozen = await js<boolean>(`(() => { try { window.licode.request = () => 1; } catch {} return Object.isFrozen(window.licode); })()`);
   check('bridge-is-frozen', frozen);
   // Profile name prompt: when no name is saved in the profile, Licode asks
@@ -718,6 +718,30 @@ async function main(): Promise<void> {
       });
       return JSON.parse(stdout).result;
     };
+    const comparison = path.join(process.env.E18_SCRATCH!, 'comparison.svg');
+    fs.writeFileSync(comparison, '<svg xmlns="http://www.w3.org/2000/svg" width="60" height="60"><circle cx="30" cy="30" r="20" fill="green"/></svg>');
+    await command({ action: 'publish_image', path: comparison, caption: 'Ring comparison' });
+    const display = await waitFor(() => js<boolean>(`(() => {
+      const image = document.querySelector('.assistant-image-preview img[alt="Ring comparison"]');
+      return image?.naturalWidth === 60;
+    })()`), 5000);
+    const opened = display && await js<boolean>(`(() => {
+      document.querySelector('.assistant-image-preview').click();
+      const dialog = document.querySelector('#dialog');
+      return dialog.open && !!dialog.querySelector('.assistant-image-full');
+    })()`);
+    check('assistant-image-inline-and-expanded', opened);
+    const saveTo = path.join(process.env.E18_SCRATCH!, 'saved-comparison.svg');
+    const originalSave = dialog.showSaveDialog;
+    dialog.showSaveDialog = async () => ({ canceled: false, filePath: saveTo });
+    try {
+      if (opened) await js(`[...document.querySelectorAll('#dialog button')].find((button) => button.textContent === 'Save image')?.click()`);
+      const saved = opened && await waitFor(async () => fs.existsSync(saveTo), 5000);
+      check('assistant-image-save', saved && fs.readFileSync(saveTo).equals(fs.readFileSync(comparison)));
+    } finally {
+      dialog.showSaveDialog = originalSave;
+      if (opened) await js(`document.querySelector('#dialog').close()`);
+    }
     const childRows = () => js<number>(`[...document.querySelectorAll('.session-name')].filter(e => e.textContent.startsWith('↳ Chat ')).length`);
     const before = await childRows();
     const child = await command({ action: 'start', scratch: true });
@@ -736,6 +760,8 @@ async function main(): Promise<void> {
     }
   } else {
     check('agent-close-updates-sidebar-after-confirmation', false);
+    check('assistant-image-inline-and-expanded', false);
+    check('assistant-image-save', false);
   }
   const denied = followupTurn.ok && await waitFor(() => js<boolean>(`(() => {
     const deny = document.querySelector('#approval-area button[data-key]:not(.primary)');

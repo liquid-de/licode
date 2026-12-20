@@ -180,6 +180,16 @@ void syntheticTurn(const QJsonValue &requestId, const QString &threadId, int n)
     out({{QStringLiteral("id"), requestId}, {QStringLiteral("result"), QJsonObject{{QStringLiteral("turn"), turn}}}});
     out({{QStringLiteral("method"), QStringLiteral("turn/started")},
          {QStringLiteral("params"), QJsonObject{{QStringLiteral("threadId"), threadId}, {QStringLiteral("turn"), turn}}}});
+    const QString image = setting("FAKE_CODEX_IMAGE");
+    if (!image.isEmpty()) {
+        out({{QStringLiteral("method"), QStringLiteral("item/completed")},
+             {QStringLiteral("params"), QJsonObject{
+                 {QStringLiteral("threadId"), threadId}, {QStringLiteral("turnId"), turnId},
+                 {QStringLiteral("item"), QJsonObject{{QStringLiteral("type"), QStringLiteral("imageGeneration")},
+                                                      {QStringLiteral("id"), QStringLiteral("fake-image")},
+                                                      {QStringLiteral("status"), QStringLiteral("completed")},
+                                                      {QStringLiteral("result"), image}}}}}});
+    }
     const QString item = QStringLiteral("msg-%1").arg(n);
     for (const char *d : {"Hello ", "from fake ", "Codex."})
         out({{QStringLiteral("method"), QStringLiteral("item/agentMessage/delta")},
@@ -368,7 +378,8 @@ int main(int argc, char **argv)
         printf("codex-cli %s\n", qPrintable(v));
         return 0;
     }
-    if (args == QStringList{QStringLiteral("app-server")})
+    if (args == QStringList{QStringLiteral("app-server")}
+        || (args.value(0) == QLatin1String("app-server") && !setting("FAKE_CODEX_IMAGE").isEmpty()))
         return appServer();
     fprintf(stderr, "fake codex: unsupported arguments\n");
     return 2;

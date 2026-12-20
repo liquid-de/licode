@@ -9,6 +9,7 @@ import { contextBridge, ipcRenderer, IpcRendererEvent } from 'electron';
 import type { LicodeBridge, Notification } from '../shared/protocol';
 
 const bridge: LicodeBridge = {
+  saveImage: (sessionId, imageId) => ipcRenderer.invoke('licode:saveImage', sessionId, imageId),
   request: (method, params) => ipcRenderer.invoke('licode:request', String(method), params ?? {}),
   onNotification: (callback) => {
     const listener = (_event: IpcRendererEvent, n: Notification) => callback(n);
