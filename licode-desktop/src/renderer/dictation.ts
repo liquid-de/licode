@@ -67,14 +67,40 @@ export function dictationControl(input: HTMLTextAreaElement): DictationElements 
   let timer: number | undefined;
   let finishPromise: Promise<void> | undefined;
   let resolveFinish: (() => void) | undefined;
+  let transcribing = false;
   let generation = 0;
   let history: number[] = [];
   let smoothedLevel = 0;
   let lastSampleTime = 0;
 
   const observer = new MutationObserver(() => {
-    if (!input.isConnected || input.disabled || input.closest('[hidden]')) cancel();
+    if (!input.isConnected || (!transcribing && input.disabled) || input.closest('[hidden]')) cancel();
   });
+
+  function setTranscribingUI(on: boolean): void {
+    transcribing = on;
+    const composerBox = input.closest('.composer-box');
+    composerBox?.classList.toggle('transcribing', on);
+    if (on) {
+      if (input.dataset.prevDisabled === undefined) input.dataset.prevDisabled = input.disabled ? '1' : '0';
+      input.disabled = true;
+      for (const b of composerBox?.querySelectorAll<HTMLButtonElement>('button') ?? []) {
+        if (b.dataset.dictPrevDisabled === undefined) b.dataset.dictPrevDisabled = b.disabled ? '1' : '0';
+        b.disabled = true;
+      }
+    } else {
+      if (input.dataset.prevDisabled !== undefined) {
+        input.disabled = input.dataset.prevDisabled === '1';
+        delete input.dataset.prevDisabled;
+      }
+      for (const b of composerBox?.querySelectorAll<HTMLButtonElement>('button') ?? []) {
+        if (b.dataset.dictPrevDisabled !== undefined) {
+          b.disabled = b.dataset.dictPrevDisabled === '1';
+          delete b.dataset.dictPrevDisabled;
+        }
+      }
+    }
+  }
 
   function setDictatingUI(live: boolean): void {
     const composerBox = input.closest('.composer-box');
@@ -126,8 +152,9 @@ export function dictationControl(input: HTMLTextAreaElement): DictationElements 
     recorder = undefined;
     observer.disconnect();
     if (active?.cancel === cancel) active = undefined;
+    setTranscribingUI(false);
     setDictatingUI(false);
-    button.disabled = input.disabled;
+    button.disabled = input.disabled || !!input.closest('.composer-box.sending');
     settle();
   }
 
@@ -282,13 +309,15 @@ export function dictationControl(input: HTMLTextAreaElement): DictationElements 
         if (attempt !== generation) return;
         release();
         setDictatingUI(false);
-        button.disabled = true;
+        setTranscribingUI(true);
         input.classList.add('dictation-interim');
         status.textContent = 'Transcribing locally…';
         try {
           const bytes = new Uint8Array(await new Blob(chunks).arrayBuffer());
           const text = await window.licode.transcribeAudio(bytes);
-          if (attempt !== generation || !input.isConnected || input.disabled) return;
+          if (attempt !== generation || !input.isConnected) return;
+          setTranscribingUI(false);
+          if (input.disabled) return;
           if (text) {
             const start = input.selectionStart;
             const end = input.selectionEnd;

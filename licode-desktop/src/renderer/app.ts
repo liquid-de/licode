@@ -1219,6 +1219,7 @@ function renderControls(ui: SessionUI): void {
       'aria-haspopup': 'menu',
       'aria-label': `Permission mode: ${currentMode?.title ?? s.mode}`,
       tooltip: changeable ? 'Permission mode: changes apply between turns' : 'Permission mode: change between turns',
+      disabled: !changeable,
     },
     icon('shield'),
     h('span', null, visibleText(currentMode?.title ?? s.mode)),
@@ -1671,7 +1672,7 @@ function composerPickers(ui?: SessionUI): HTMLElement {
   const label = s ? modelLabel(s) : preferred.runtime === 'codex'
     ? codexModels.find((m) => m.value === preferred.model)?.display_name || preferred.model || 'Codex'
     : 'Claude Code';
-  const model = h('button', { class: 'pill composer-model', 'aria-haspopup': 'menu', 'aria-label': `Model: ${label}`, tooltip: 'Model' },
+  const model = h('button', { class: 'pill composer-model', 'aria-haspopup': 'menu', 'aria-label': `Model: ${label}`, tooltip: 'Model', disabled: !!s && s.state !== 'idle' },
     s ? modelIcon(`${s.model} ${label}`) : preferred.runtime === 'codex' ? modelIcon(`codex ${label}`) : runtimeIcon('claude-code'),
     h('span', null, visibleText(label)), icon('chevron'));
   model.addEventListener('click', () => showMenu(model, ui ? modelMenu(ui) : startMenu(), 'end'));
@@ -1731,20 +1732,37 @@ function renderComposer(ui: SessionUI): void {
   const input = h('textarea', {
     id: 'composer-input',
     'aria-label': `Message to ${rt(ui)}`,
-    disabled: s.state === 'ended',
+    disabled: s.state === 'ended' || busy,
   }) as HTMLTextAreaElement;
   updateComposerPlaceholder(ui, input);
   input.value = draft;
   const attach = attachmentTray(input, 'composer-attachments', () => ui.attachments, () => updateTray(ui), (message) => notice(ui, 'error', message));
   let sending = false;
+  let composerEl: HTMLElement | null = null;
+  const setSendingUI = (on: boolean) => {
+    if (!composerEl) return;
+    composerEl.classList.toggle('sending', on);
+    input.readOnly = on;
+    for (const b of composerEl.querySelectorAll<HTMLButtonElement>('button')) {
+      if (on) {
+        if (!b.dataset.prevDisabled) b.dataset.prevDisabled = b.disabled ? '1' : '0';
+        b.disabled = true;
+      } else if (b.dataset.prevDisabled !== undefined) {
+        b.disabled = b.dataset.prevDisabled === '1';
+        delete b.dataset.prevDisabled;
+      }
+    }
+  };
   const send = async () => {
     if (sending) return;
     sending = true;
+    setSendingUI(true);
     try {
       await finishDictation(input);
       const text = input.value;
       const files = ui.attachments.slice();
       if ((!text.trim() && !files.length) || ui.snap.state !== 'idle') return;
+      input.disabled = true;
       const r = await submitPrompt(ui, text, files);
       if (r.ok) {
         const active = s.session_id === current ? document.querySelector<HTMLTextAreaElement>('#composer-input') : null;
@@ -1759,6 +1777,10 @@ function renderComposer(ui: SessionUI): void {
       }
     } finally {
       sending = false;
+      if (composerEl?.isConnected) {
+        input.disabled = ui.snap.state === 'ended' || ui.snap.state === 'busy' || ui.snap.state === 'interrupting';
+        setSendingUI(false);
+      }
     }
   };
   const interrupt = async () => {
@@ -1789,13 +1811,13 @@ function renderComposer(ui: SessionUI): void {
   const button = busy
     ? h('button', { class: 'round-button stop', tooltip: 'Interrupt the turn (Esc)', 'aria-label': 'Interrupt', disabled: s.state === 'interrupting', onclick: () => void interrupt() }, icon('stop'))
     : sendButton(s.state !== 'idle', () => void send());
+  const canSwitch = s.state === 'idle' || s.state === 'ended';
   const launch = s.scratch ? undefined : h(
     'button',
-    { class: 'pill launch-mode', 'aria-haspopup': 'menu', tooltip: 'Project launch mode' },
+    { class: 'pill launch-mode', 'aria-haspopup': 'menu', tooltip: 'Project launch mode', disabled: !canSwitch },
     h('span', null, s.trusted ? 'Trusted' : 'Restricted'),
     icon('chevron'),
   );
-  const canSwitch = s.state === 'idle' || s.state === 'ended';
   const switchTrust = async (trusted: boolean) => {
     if (s.trusted === trusted) return;
     const confirmed = await showDialog<boolean>(
@@ -1821,10 +1843,12 @@ function renderComposer(ui: SessionUI): void {
     { label: 'Trust project', checked: s.trusted, disabled: !s.trusted && !canSwitch, run: () => void switchTrust(true) },
   ], 'end'));
   const composer = composerBox(input, h('div', { id: 'session-controls', class: 'session-controls' }), button, promptCommands(s), composerPickers(ui), launch, attach.tray);
+  composerEl = composer;
+  composer.classList.toggle('busy', busy);
   attach.wire(composer);
   box.append(composer);
   renderControls(ui);
-  if (hadFocus || (s.state !== 'ended' && !ui.approvals.length && !dialogEl.open)) input.focus();
+  if (hadFocus || (s.state !== 'ended' && !busy && !ui.approvals.length && !dialogEl.open)) input.focus();
 }
 
 // Where a chat started from the welcome screen runs: a private folder, or
@@ -1840,17 +1864,38 @@ function renderWelcome(): void {
   input.value = draft;
   const attach = attachmentTray(input, 'welcome-attachments', () => welcomeAttachments, () => showTray('welcome-attachments', () => welcomeAttachments), (message) => void showDialog<void>('Not attached', (_b, close) => [h('p', null, message), buttonRow(h('button', { class: 'primary', onclick: () => close() }, 'OK'))], undefined));
   let sending = false;
+  let composerEl: HTMLElement | null = null;
+  const setSendingUI = (on: boolean) => {
+    if (!composerEl) return;
+    composerEl.classList.toggle('sending', on);
+    input.readOnly = on;
+    for (const b of composerEl.querySelectorAll<HTMLButtonElement>('button')) {
+      if (on) {
+        if (!b.dataset.prevDisabled) b.dataset.prevDisabled = b.disabled ? '1' : '0';
+        b.disabled = true;
+      } else if (b.dataset.prevDisabled !== undefined) {
+        b.disabled = b.dataset.prevDisabled === '1';
+        delete b.dataset.prevDisabled;
+      }
+    }
+  };
   const send = async () => {
     if (sending) return;
     sending = true;
+    setSendingUI(true);
     try {
       await finishDictation(input);
       const text = input.value;
       if ((!text.trim() && !welcomeAttachments.length) || serverDown) return;
+      input.disabled = true;
       input.value = '';
-      void newChat(text, {}, takeWelcomeAttachments());
+      await newChat(text, {}, takeWelcomeAttachments());
     } finally {
       sending = false;
+      if (composerEl?.isConnected) {
+        input.disabled = serverDown;
+        setSendingUI(false);
+      }
     }
   };
   input.addEventListener('keydown', (e) => {
@@ -1861,6 +1906,7 @@ function renderWelcome(): void {
   });
   const place = h('div', { class: 'session-controls' }, h('span', { class: 'pill', tooltip: 'Chat without a project. Uses an empty temporary folder that is deleted when the chat closes. Messages go to the selected AI provider.' }, icon('chat'), h('span', null, 'Private chat')));
   const composer = composerBox(input, place, sendButton(serverDown, () => void send()), promptCommands(), composerPickers(), undefined, attach.tray);
+  composerEl = composer;
   attach.wire(composer);
   box.append(composer);
   if (!dialogEl.open) input.focus();
@@ -3365,6 +3411,14 @@ function init(): void {
   $('#user-menu').addEventListener('click', (e) => userMenu(e.currentTarget as HTMLElement));
   $('#welcome-settings').addEventListener('click', () => void openSettings());
   document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape' && !e.ctrlKey && !e.altKey && !e.shiftKey && !e.metaKey && !dialogEl.open && menuEl.hidden && current) {
+      const ui = sessions.get(current);
+      if (ui && ui.snap.state === 'busy') {
+        e.preventDefault();
+        void call('turn/interrupt', { session_id: ui.snap.session_id });
+        return;
+      }
+    }
     if (e.ctrlKey && !e.altKey && e.key.toLowerCase() === 'b') {
       e.preventDefault();
       togglePanel(e.shiftKey ? 'details' : 'sidebar');

@@ -460,6 +460,10 @@ pre.diff div, pre.hunk div { padding: 0 12px; white-space: pre-wrap; overflow-wr
   border: 0; background: transparent; padding: 4px 0; resize: none; min-height: 26px; line-height: 1.55;
   outline: none; overflow-y: auto; font-size: 14.5px; border-radius: 0;
 }
+.composer textarea:disabled, #composer textarea:disabled,
+.composer-box.sending textarea, .composer-box.transcribing textarea { opacity: 0.55; cursor: default; }
+.composer-box.sending, .composer-box.transcribing, .composer-box.busy { background: color-mix(in srgb, var(--surface) 75%, var(--raised)); }
+.composer-box.sending .attachment-remove, .composer-box.transcribing .attachment-remove, .composer-box.busy .attachment-remove { pointer-events: none; opacity: 0.45; }
 .composer textarea::placeholder, #composer textarea::placeholder { color: color-mix(in srgb, var(--muted) 85%, transparent); }
 .composer-tools { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; margin-left: -8px; }
 .composer-right, .composer-pickers { display: flex; align-items: center; gap: 6px; min-width: 0; }
