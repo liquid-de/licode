@@ -149,6 +149,11 @@ private:
     QJsonObject m_stepUsage;
     int m_turnDenials = 0;
     int m_toolRounds = 0;
+    // Loop guard: the tool calls of the previous step and how many steps in a
+    // row repeated them exactly.
+    QString m_lastToolSignature;
+    int m_toolRepeats = 0;
+    bool m_repeatNudgePending = false;
     bool m_toolsDisabled = false;
     bool m_retriedWithoutTools = false;
     bool m_compacting = false;

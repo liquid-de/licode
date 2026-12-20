@@ -558,7 +558,9 @@ Keys: `think`, `reasoning_effort` (`low`/`medium`/`high`), `temperature`,
 `stop`. Unset keys are not sent, so Open WebUI's own model settings still apply.
 With the Ollama backend (OpenAI-compatible `/v1`), `top_k`, `min_p`,
 `repeat_penalty` and `num_ctx` are ignored by Ollama; set them in Open WebUI or a
-Modelfile instead. Changes apply to new sessions.
+Modelfile instead. Changes apply to new sessions. A local model that repeats
+the same tool call gets a warning, and on the third identical call in a row
+the turn stops with `repeated_tool_call`.
 
 `settings.json` (every key optional):
 

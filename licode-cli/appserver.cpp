@@ -438,6 +438,8 @@ struct ServerSession {
     QString initialPrompt;
     QString lastResult;
     QString lastStatus;
+    QString lastErrorKind;    // why the last turn ended with an error, e.g. "tool_loop_limit"
+    QString lastErrorMessage;
     QList<QJsonObject> inbox;
     QMap<QString, SessionMailbox> subagents;
     RuntimeLaunch launch;
@@ -920,12 +922,17 @@ private:
             ServerSession &target = session(p);
             if (target.creatorId != source->id && target.parentId != source->id)
                 throw RpcFailure{InvalidRequest, QStringLiteral("only sessions you launched or direct children can be accessed")};
-            return QJsonObject{{QStringLiteral("session_id"), target.id},
+            QJsonObject status{{QStringLiteral("session_id"), target.id},
                                {QStringLiteral("state"), sessionStateName(target.agent->state())},
                                {QStringLiteral("status"), target.lastStatus},
                                {QStringLiteral("pending_approvals"), int(target.agent->openApprovals().size())},
                                {QStringLiteral("result"), target.lastResult},
                                {QStringLiteral("ended"), snapshot(target).value(QStringLiteral("ended"))}};
+            if (!target.lastErrorKind.isEmpty())
+                status.insert(QStringLiteral("error_kind"), target.lastErrorKind);
+            if (!target.lastErrorMessage.isEmpty())
+                status.insert(QStringLiteral("error_message"), target.lastErrorMessage);
+            return status;
         }
         if (action != QLatin1String("start"))
             Params::bad(QStringLiteral("action must be %1").arg(QLatin1String(kSessionActions)));
@@ -2066,6 +2073,8 @@ private:
         s.ended.reset();
         s.lastResult.clear();
         s.lastStatus.clear();
+        s.lastErrorKind.clear();
+        s.lastErrorMessage.clear();
         s.inbox.clear();
         s.subagents.clear();
         ++s.conversation;
@@ -2215,6 +2224,8 @@ private:
             if (ServerSession *s = find()) {
                 s->lastResult.clear();
                 s->lastStatus.clear();
+                s->lastErrorKind.clear();
+                s->lastErrorMessage.clear();
                 publishState(*s);
             }
         });
@@ -2230,6 +2241,8 @@ private:
             if (ServerSession *s = find()) {
                 s->lastResult = o.resultText;
                 s->lastStatus = o.status;
+                s->lastErrorKind = o.errorKind;
+                s->lastErrorMessage = o.errorMessage;
                 if (s->saved)
                     savedTurnFinished(*s);
                 publishState(*s);

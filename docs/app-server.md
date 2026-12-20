@@ -235,6 +235,10 @@ calling session's runtime. Omit `model` on `start` to use the runtime default.
 Requests made while one is running share its answer, and a successful list is
 reused for five minutes (until the settings change).
 Licode checks explicit Codex worker model IDs before starting a thread.
+`status` returns the worker's `state`, the last turn's `status` and `result`, and,
+when that turn ended with an error, `error_kind` and `error_message` (for example
+`tool_loop_limit` after 25 tool rounds, or `repeated_tool_call` when a local model
+repeats the same tool call three times in a row).
 
 `list` returns the live sessions, including their current model and a
 `saved_id` when they have saved history. `list_saved` returns saved records

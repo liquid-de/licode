@@ -144,6 +144,7 @@ private Q_SLOTS:
     void testSideQuestionMessages();
     void testSideQuestionDuringTurn();
     void testOllamaManagerListPullCancelDelete();
+    void testRepeatedToolCallGuard();
     void testHeadlessLocalCli();
     void testGeminiUsageTracker();
     void testGeminiSessionRequestUsage();
@@ -581,6 +582,96 @@ void TestOpenAICompat::testSideQuestionDuringTurn()
     QVERIFY(!last.contains("It is writing x.txt."));
     for (const Event &e : session.record().events())
         QVERIFY(!QJsonDocument(e.data).toJson().contains("What are you doing?"));
+    session.stop();
+}
+
+void TestOpenAICompat::testRepeatedToolCallGuard()
+{
+    QTemporaryDir ws;
+    QVERIFY(ws.isValid());
+    {
+        QFile f(ws.path() + QStringLiteral("/hello.txt"));
+        QVERIFY(f.open(QIODevice::WriteOnly));
+        f.write("hi\n");
+    }
+
+    MockHttpServer server;
+    QVERIFY(server.start());
+    int chatTurn = 0;
+    QList<QJsonArray> sentMessages;
+    server.handler = [&](const MockHttpServer::Request &req, QTcpSocket *sock) {
+        if (req.path == QByteArrayLiteral("/api/tags")) {
+            MockHttpServer::sendJson(sock, 200, QJsonObject{
+                {QStringLiteral("models"), QJsonArray{
+                     QJsonObject{{QStringLiteral("name"), QStringLiteral("qwen2.5-coder:7b")}},
+                 }},
+            });
+            return;
+        }
+        if (req.path == QByteArrayLiteral("/v1/chat/completions")) {
+            ++chatTurn;
+            sentMessages.append(QJsonDocument::fromJson(req.body).object().value(QStringLiteral("messages")).toArray());
+            // Same call every step; argument key order and spacing vary.
+            const QByteArray args = chatTurn % 2
+                ? QByteArrayLiteral("{\\\"path\\\":\\\"hello.txt\\\",\\\"start_line\\\":1}")
+                : QByteArrayLiteral("{ \\\"start_line\\\": 1, \\\"path\\\": \\\"hello.txt\\\" }");
+            MockHttpServer::sendSse(sock, {
+                QByteArrayLiteral("data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_")
+                    + QByteArray::number(chatTurn)
+                    + QByteArrayLiteral("\",\"type\":\"function\",\"function\":{\"name\":\"read_file\",\"arguments\":\"")
+                    + args + QByteArrayLiteral("\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n"),
+                QByteArrayLiteral("data: [DONE]\n\n"),
+            });
+            return;
+        }
+        MockHttpServer::sendJson(sock, 404, {{QStringLiteral("error"), QStringLiteral("not found")}});
+    };
+
+    OpenAICompatOptions opts;
+    opts.runtime = Runtime::Local;
+    opts.workingDirectory = ws.path();
+    opts.mode = PermissionMode::AcceptEdits;
+    opts.model = QStringLiteral("qwen2.5-coder:7b");
+    opts.localBackend = QStringLiteral("ollama");
+    opts.ollamaUrl = server.baseUrl();
+    opts.baseUrl = server.baseUrl(QStringLiteral("/v1"));
+
+    OpenAICompatSession session(opts);
+    QSignalSpy readySpy(&session, &AgentSession::ready);
+    QSignalSpy finishedSpy(&session, &AgentSession::turnFinished);
+    session.start();
+    QVERIFY(readySpy.wait(5000));
+
+    QVERIFY(session.sendPrompt(QStringLiteral("Read hello.txt")));
+    QVERIFY(finishedSpy.wait(5000));
+    const TurnOutcome out = qvariant_cast<TurnOutcome>(finishedSpy.takeFirst().at(0));
+    QCOMPARE(out.status, QStringLiteral("error"));
+    QCOMPARE(out.errorKind, QStringLiteral("repeated_tool_call"));
+    // Step 1 runs, step 2 runs and gets a warning, step 3 is stopped.
+    QCOMPARE(chatTurn, 3);
+    auto hasNudge = [](const QJsonArray &msgs) {
+        for (const QJsonValue &m : msgs) {
+            if (m[QStringLiteral("role")].toString() == QLatin1String("user")
+                && m[QStringLiteral("content")].toString().contains(QStringLiteral("repeated your previous tool call")))
+                return true;
+        }
+        return false;
+    };
+    QVERIFY(!hasNudge(sentMessages.at(1)));
+    QVERIFY(hasNudge(sentMessages.at(2)));
+
+    // Every tool call got a result, so the next turn's request is valid.
+    QVERIFY(session.sendPrompt(QStringLiteral("again")));
+    QVERIFY(finishedSpy.wait(5000));
+    const QJsonArray next = sentMessages.at(3);
+    QSet<QString> callIds, resultIds;
+    for (const QJsonValue &m : next) {
+        for (const QJsonValue &tc : m[QStringLiteral("tool_calls")].toArray())
+            callIds.insert(tc[QStringLiteral("id")].toString());
+        if (m[QStringLiteral("role")].toString() == QLatin1String("tool"))
+            resultIds.insert(m[QStringLiteral("tool_call_id")].toString());
+    }
+    QCOMPARE(resultIds, callIds);
     session.stop();
 }
 
