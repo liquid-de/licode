@@ -23,6 +23,9 @@ struct OpenAIToolCall {
     QString id;
     QString name;
     QString arguments;
+    // Provider data to send back unchanged with the call, e.g. Gemini's
+    // {"google":{"thought_signature":...}}, which Gemini requires on replay.
+    QJsonObject extraContent;
 };
 
 struct OpenAIModelEntry {

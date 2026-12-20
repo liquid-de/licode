@@ -178,14 +178,17 @@ OpenAICompatSession::OpenAICompatSession(const OpenAICompatOptions &options, QOb
                 if (!toolCalls.isEmpty()) {
                     QJsonArray tcArr;
                     for (const OpenAIToolCall &tc : toolCalls) {
-                        tcArr.append(QJsonObject{
+                        QJsonObject call{
                             {QStringLiteral("id"), tc.id},
                             {QStringLiteral("type"), QStringLiteral("function")},
                             {QStringLiteral("function"), QJsonObject{
                                  {QStringLiteral("name"), tc.name},
                                  {QStringLiteral("arguments"), tc.arguments.isEmpty() ? QStringLiteral("{}") : tc.arguments},
                              }},
-                        });
+                        };
+                        if (!tc.extraContent.isEmpty())
+                            call.insert(QStringLiteral("extra_content"), tc.extraContent);
+                        tcArr.append(call);
                     }
                     assistantMsg.insert(QStringLiteral("tool_calls"), tcArr);
                 }

@@ -258,6 +258,18 @@ void OpenAICompatClient::processJsonChunk(const QJsonObject &obj)
         OpenAIToolCall &slot = m_toolCalls[key];
         if (!id.isEmpty())
             slot.id = id;
+        const QJsonObject extra = tc.value(QStringLiteral("extra_content")).toObject();
+        for (auto e = extra.begin(); e != extra.end(); ++e) {
+            if (e->isObject() && slot.extraContent.value(e.key()).isObject()) {
+                QJsonObject merged = slot.extraContent.value(e.key()).toObject();
+                const QJsonObject add = e->toObject();
+                for (auto a = add.begin(); a != add.end(); ++a)
+                    merged.insert(a.key(), a.value());
+                slot.extraContent.insert(e.key(), merged);
+            } else {
+                slot.extraContent.insert(e.key(), e.value());
+            }
+        }
         if (!name.isEmpty())
             slot.name += name;
         const QJsonValue argsVal = fn.value(QStringLiteral("arguments"));

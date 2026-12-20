@@ -311,6 +311,7 @@ void TestOpenAICompat::testMultiTurnToolLoopAndPermissions()
     QVERIFY(server.start());
 
     int chatTurn = 0;
+    bool sigReplayed = false;
     server.handler = [&](const MockHttpServer::Request &req, QTcpSocket *sock) {
         if (req.path == QByteArrayLiteral("/api/tags")) {
             MockHttpServer::sendJson(sock, 200, QJsonObject{
@@ -326,11 +327,21 @@ void TestOpenAICompat::testMultiTurnToolLoopAndPermissions()
             if (chatTurn == 1) {
                 // Turn 1: ask to write_file (requires approval in Manual mode).
                 MockHttpServer::sendSse(sock, {
-                    QByteArrayLiteral("data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_w1\",\"type\":\"function\",\"function\":{\"name\":\"write_file\",\"arguments\":\"{\\\"path\\\":\\\"created.txt\\\",\\\"content\\\":\\\"hi from tool\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n"),
+                    QByteArrayLiteral("data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_w1\",\"type\":\"function\",\"extra_content\":{\"google\":{\"thought_signature\":\"sig-w1\"}},\"function\":{\"name\":\"write_file\",\"arguments\":\"{\\\"path\\\":\\\"created.txt\\\",\\\"content\\\":\\\"hi from tool\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n"),
                     QByteArrayLiteral("data: [DONE]\n\n"),
                 });
             } else if (chatTurn == 2) {
                 // Turn 2: after write_file completes, return final text.
+                // The thought signature from turn 1 is sent back with its call.
+                const QJsonArray msgs = QJsonDocument::fromJson(req.body).object().value(QStringLiteral("messages")).toArray();
+                bool replayed = false;
+                for (const QJsonValue &m : msgs) {
+                    for (const QJsonValue &tc : m.toObject().value(QStringLiteral("tool_calls")).toArray()) {
+                        if (tc[QStringLiteral("id")].toString() == QLatin1String("call_w1"))
+                            replayed = tc[QStringLiteral("extra_content")][QStringLiteral("google")][QStringLiteral("thought_signature")].toString() == QLatin1String("sig-w1");
+                    }
+                }
+                sigReplayed = replayed;
                 MockHttpServer::sendSse(sock, {
                     QByteArrayLiteral("data: {\"choices\":[{\"delta\":{\"content\":\"File created!\"},\"finish_reason\":\"stop\"}]}\n\n"),
                     QByteArrayLiteral("data: [DONE]\n\n"),
@@ -392,6 +403,7 @@ void TestOpenAICompat::testMultiTurnToolLoopAndPermissions()
     QVERIFY(created.exists());
     QVERIFY(created.open(QIODevice::ReadOnly));
     QCOMPARE(QString::fromUtf8(created.readAll()), QStringLiteral("hi from tool"));
+    QVERIFY(sigReplayed);
 
     // 2. Plan mode: write_file is blocked automatically without approvalRequested.
     QString err;
