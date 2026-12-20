@@ -1071,6 +1071,21 @@ private Q_SLOTS:
         QCOMPARE(c.value(QStringLiteral("appearance")).toString(), QStringLiteral("system"));
         QVERIFY(file.open(QIODevice::ReadOnly));
         QVERIFY(!QJsonDocument::fromJson(file.readAll()).object().contains(QStringLiteral("desktopAppearance"))); // the default is not written
+        file.close();
+
+        // Profile display name: persisted in settings.json, trimmed, capped.
+        QCOMPARE(c.value(QStringLiteral("user_name")).toString(), QString());
+        QCOMPARE(errorCode(s.call(QStringLiteral("config/write"), {{QStringLiteral("user_name"), 42}})), -32602);
+        QCOMPARE(errorCode(s.call(QStringLiteral("config/write"), {{QStringLiteral("user_name"), QString(65, QLatin1Char('a'))}})), -32602);
+        c = s.result(QStringLiteral("config/write"), {{QStringLiteral("user_name"), QStringLiteral("  Mara  ")}});
+        QCOMPARE(c.value(QStringLiteral("user_name")).toString(), QStringLiteral("Mara"));
+        QVERIFY(file.open(QIODevice::ReadOnly));
+        QCOMPARE(QJsonDocument::fromJson(file.readAll()).object().value(QStringLiteral("userName")).toString(), QStringLiteral("Mara"));
+        file.close();
+        c = s.result(QStringLiteral("config/write"), {{QStringLiteral("user_name"), QString()}});
+        QCOMPARE(c.value(QStringLiteral("user_name")).toString(), QString());
+        QVERIFY(file.open(QIODevice::ReadOnly));
+        QVERIFY(!QJsonDocument::fromJson(file.readAll()).object().contains(QStringLiteral("userName")));
     }
 
     void settingsBadAppearance()

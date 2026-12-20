@@ -934,6 +934,7 @@ private:
             {QStringLiteral("claude_path"), c.claudeOverrideSet ? c.claudePathOverride : QString()},
             {QStringLiteral("codex_path"), c.codexOverrideSet ? c.codexPathOverride : QString()},
             {QStringLiteral("appearance"), c.desktopAppearance},
+            {QStringLiteral("user_name"), c.userName},
             {QStringLiteral("share_system_prompt"), c.shareSystemPrompt},
             {QStringLiteral("shared_system_prompt"), c.sharedSystemPrompt},
             {QStringLiteral("claude_system_prompt"), c.claudeSystemPrompt},
@@ -973,6 +974,8 @@ private:
             if (!isDesktopAppearance(c.desktopAppearance))
                 Params::bad(QStringLiteral("\"appearance\" must be \"system\", \"light\" or \"dark\""));
         }
+        if (p.o.contains(QStringLiteral("user_name")))
+            c.userName = p.string("user_name", false, kMaxUserNameChars).trimmed();
         c.shareSystemPrompt = p.boolean("share_system_prompt").value_or(c.shareSystemPrompt);
         if (p.o.contains(QStringLiteral("shared_system_prompt")))
             c.sharedSystemPrompt = p.string("shared_system_prompt", true, kMaxSystemPromptChars);

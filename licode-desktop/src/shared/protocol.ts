@@ -269,6 +269,7 @@ export interface UserConfig {
   diff_max_total_bytes: number;
   claude_path: string;
   appearance: Appearance;
+  user_name?: string;
   share_system_prompt: boolean;
   shared_system_prompt: string;
   claude_system_prompt: string;
