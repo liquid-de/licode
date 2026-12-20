@@ -45,6 +45,13 @@ OpenAICompatOptions openAICompatOptionsFromLaunch(const RuntimeLaunch &launch, P
                                                   const QString &model, const QString &systemPrompt,
                                                   bool headless = false);
 
+// Filters out non-chat Gemini models, classifies flagship vs. legacy entries,
+// sorts them newest-first, and formats display names. Non-Google custom base
+// URLs are passed through unfiltered.
+QList<ModelInfo> classifyGeminiModels(const QList<OpenAIModelEntry> &entries,
+                                      const QUrl &baseUrl,
+                                      const QString &configuredDefault = {});
+
 // AgentSession implementation shared by Runtime::Gemini and Runtime::Local
 // (Ollama / Open WebUI). Drives OpenAICompatClient for streaming chat
 // completions and OpenTerminalExecutor for approval-gated coding tools.

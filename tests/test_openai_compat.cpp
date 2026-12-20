@@ -145,6 +145,7 @@ private Q_SLOTS:
     void testHeadlessLocalCli();
     void testGeminiUsageTracker();
     void testGeminiSessionRequestUsage();
+    void testGeminiModelClassification();
 };
 
 void TestOpenAICompat::testRuntimeParsing()
@@ -833,6 +834,100 @@ void TestOpenAICompat::testGeminiSessionRequestUsage()
     QVERIFY(foundRpm);
 
     session.stop();
+}
+
+void TestOpenAICompat::testGeminiModelClassification()
+{
+    const QUrl googleUrl(QStringLiteral("https://generativelanguage.googleapis.com/v1beta/openai"), QUrl::StrictMode);
+    const QList<OpenAIModelEntry> raw = {
+        {QStringLiteral("text-embedding-004"), QStringLiteral("text-embedding-004")},
+        {QStringLiteral("imagen-3.0-generate-002"), QStringLiteral("imagen-3.0-generate-002")},
+        {QStringLiteral("veo-2.0-generate-001"), QStringLiteral("veo-2.0-generate-001")},
+        {QStringLiteral("gemini-2.5-flash-preview-tts"), QStringLiteral("gemini-2.5-flash-preview-tts")},
+        {QStringLiteral("gemini-2.5-flash-image"), QStringLiteral("gemini-2.5-flash-image")},
+        {QStringLiteral("gemini-2.0-flash-live-001"), QStringLiteral("gemini-2.0-flash-live-001")},
+        {QStringLiteral("aqa"), QStringLiteral("aqa")},
+        {QStringLiteral("gemini-2.0-flash"), QStringLiteral("gemini-2.0-flash")},
+        {QStringLiteral("gemini-2.0-flash-001"), QStringLiteral("gemini-2.0-flash-001")},
+        {QStringLiteral("gemini-1.5-pro"), QStringLiteral("gemini-1.5-pro")},
+        {QStringLiteral("gemini-2.5-flash-lite"), QStringLiteral("gemini-2.5-flash-lite")},
+        {QStringLiteral("gemini-2.5-flash"), QStringLiteral("gemini-2.5-flash")},
+        {QStringLiteral("gemini-2.5-pro"), QStringLiteral("gemini-2.5-pro")},
+        {QStringLiteral("gemini-2.5-pro-preview-05-06"), QStringLiteral("gemini-2.5-pro-preview-05-06")},
+        {QStringLiteral("gemini-2.5-flash-preview"), QStringLiteral("gemini-2.5-flash-preview")}, // same ver as stable -> legacy
+        {QStringLiteral("gemini-3-flash-preview"), QStringLiteral("gemini-3-flash-preview")},
+        {QStringLiteral("gemini-3.1-pro-preview"), QStringLiteral("gemini-3.1-pro-preview")},
+        {QStringLiteral("gemini-flash-latest"), QStringLiteral("gemini-flash-latest")},
+        {QStringLiteral("gemma-3-27b-it"), QStringLiteral("gemma-3-27b-it")},
+    };
+
+    const QList<ModelInfo> classified = classifyGeminiModels(raw, googleUrl, QStringLiteral("gemini-2.5-flash"));
+
+    QStringList flagshipIds;
+    QStringList legacyIds;
+    QMap<QString, ModelInfo> byId;
+    for (const ModelInfo &m : classified) {
+        byId.insert(m.value, m);
+        if (m.legacy)
+            legacyIds << m.value;
+        else
+            flagshipIds << m.value;
+    }
+
+    // Non-chat modalities are dropped completely.
+    QVERIFY(!byId.contains(QStringLiteral("text-embedding-004")));
+    QVERIFY(!byId.contains(QStringLiteral("imagen-3.0-generate-002")));
+    QVERIFY(!byId.contains(QStringLiteral("veo-2.0-generate-001")));
+    QVERIFY(!byId.contains(QStringLiteral("gemini-2.5-flash-preview-tts")));
+    QVERIFY(!byId.contains(QStringLiteral("gemini-2.5-flash-image")));
+    QVERIFY(!byId.contains(QStringLiteral("gemini-2.0-flash-live-001")));
+    QVERIFY(!byId.contains(QStringLiteral("aqa")));
+
+    // Flagship ordering: newest version first, then Pro -> Flash -> Flash-Lite.
+    const QStringList expectedFlagship = {
+        QStringLiteral("gemini-3.1-pro-preview"),
+        QStringLiteral("gemini-3-flash-preview"),
+        QStringLiteral("gemini-2.5-pro"),
+        QStringLiteral("gemini-2.5-flash"),
+        QStringLiteral("gemini-2.5-flash-lite"),
+    };
+    QCOMPARE(flagshipIds, expectedFlagship);
+
+    // Older generations, same-version previews, dated snapshots, aliases, and Gemma go to Legacy.
+    QVERIFY(legacyIds.contains(QStringLiteral("gemini-2.0-flash")));
+    QVERIFY(legacyIds.contains(QStringLiteral("gemini-2.0-flash-001")));
+    QVERIFY(legacyIds.contains(QStringLiteral("gemini-1.5-pro")));
+    QVERIFY(legacyIds.contains(QStringLiteral("gemini-2.5-pro-preview-05-06")));
+    QVERIFY(legacyIds.contains(QStringLiteral("gemini-2.5-flash-preview")));
+    QVERIFY(legacyIds.contains(QStringLiteral("gemini-flash-latest")));
+    QVERIFY(legacyIds.contains(QStringLiteral("gemma-3-27b-it")));
+
+    // Display formatting and default marking.
+    QCOMPARE(byId.value(QStringLiteral("gemini-2.5-flash-lite")).displayName, QStringLiteral("Gemini 2.5 Flash-Lite"));
+    QCOMPARE(byId.value(QStringLiteral("gemini-3.1-pro-preview")).displayName, QStringLiteral("Gemini 3.1 Pro Preview"));
+    QCOMPARE(byId.value(QStringLiteral("gemma-3-27b-it")).displayName, QStringLiteral("Gemma 3 27B IT"));
+    QVERIFY(byId.value(QStringLiteral("gemini-2.5-flash")).isDefault);
+    QVERIFY(!byId.value(QStringLiteral("gemini-2.5-pro")).isDefault);
+
+    // Non-Google custom proxy passes all entries through as non-legacy.
+    const QUrl customProxy(QStringLiteral("https://proxy.example.com/v1"), QUrl::StrictMode);
+    const QList<ModelInfo> proxied = classifyGeminiModels(
+        {{QStringLiteral("custom-embedding-model"), QStringLiteral("Custom")},
+         {QStringLiteral("gemini-2.0-flash"), QStringLiteral("Gemini 2.0")}},
+        customProxy, QStringLiteral("custom-embedding-model"));
+    QCOMPARE(proxied.size(), 2);
+    QVERIFY(!proxied[0].legacy);
+    QVERIFY(!proxied[1].legacy);
+    QVERIFY(proxied[0].isDefault);
+
+    // Fallback when Google returns non-numeric codename models: never leave flagship empty.
+    const QList<ModelInfo> codenames = classifyGeminiModels(
+        {{QStringLiteral("gemini-neon"), QStringLiteral("Gemini Neon")},
+         {QStringLiteral("gemini-carbon"), QStringLiteral("Gemini Carbon")}},
+        googleUrl);
+    QCOMPARE(codenames.size(), 2);
+    QVERIFY(!codenames[0].legacy);
+    QVERIFY(!codenames[1].legacy);
 }
 
 QTEST_MAIN(TestOpenAICompat)

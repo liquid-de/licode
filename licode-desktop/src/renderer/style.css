@@ -550,7 +550,23 @@ span.pill { cursor: default; }
   position: fixed; z-index: 20; min-width: 220px; max-width: 340px; max-height: 70vh; overflow-y: auto; padding: 4px;
   border-radius: 16px; background: var(--panel); border: 0; box-shadow: var(--shadow); font-size: 13px;
 }
+#menu.searchable {
+  display: flex; flex-direction: column; overflow: hidden; padding: 0; min-width: 260px;
+}
 #menu[hidden] { display: none; }
+.menu-search {
+  display: flex; align-items: center; gap: 8px; padding: 8px 10px; flex: none;
+  border-bottom: 1px solid var(--hairline);
+}
+.menu-search .icon { width: 15px; height: 15px; color: var(--muted); flex: none; }
+.menu-search-input {
+  flex: 1; min-width: 0; border: 0; background: transparent; color: var(--text);
+  font: inherit; font-size: 13px; padding: 0; outline: none;
+}
+.menu-search-input::placeholder { color: var(--muted); }
+.menu-list {
+  flex: 1; min-height: 0; overflow-y: auto; padding: 4px;
+}
 .menu-item {
   display: flex; align-items: center; gap: 10px; width: 100%; text-align: left; border: 0; background: transparent;
   min-height: 32px; padding: 4px 10px; border-radius: 12px; font-size: 13px;
@@ -560,6 +576,12 @@ span.pill { cursor: default; }
 .menu-item .menu-label { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .menu-item .menu-check { color: var(--text); }
 .menu-item .menu-detail { display: block; font-size: 11.5px; color: var(--muted); white-space: normal; }
+.menu-collapse { color: var(--muted); font-size: 12.5px; }
+.menu-collapse .icon { transition: transform 120ms ease; }
+.menu-collapse[aria-expanded="true"] .icon { transform: rotate(90deg); }
+.menu-collapse-body { padding-left: 10px; }
+.menu-collapse-body[hidden] { display: none; }
+.menu-empty { padding: 14px 12px; text-align: center; color: var(--muted); font-size: 12.5px; }
 .menu-heading { font-size: 11.5px; color: var(--muted); padding: 8px 10px 4px; }
 .menu-separator { height: 1px; background: var(--hairline); margin: 4px 6px; }
 .danger-text, .danger-text .icon { color: var(--danger); }
@@ -664,7 +686,7 @@ input[type="search"] { width: 100%; }
 /* Account usage indicator and its overlays. */
 .sidebar-footer { display: flex; align-items: center; gap: 3px; }
 .sidebar-footer .user-row { flex: 1; min-width: 0; }
-.usage-indicator { flex: none; width: 36px; height: 36px; margin-left: 3px; border-radius: 12px; }
+.usage-indicator { flex: none; width: 36px; height: 36px; margin-left: 0; border-radius: 12px; }
 .usage-ring {
   display: block; width: 23px; height: 23px; border-radius: 50%;
   background: conic-gradient(var(--ring-color, var(--accent)) var(--used, 0%), var(--border-strong) 0);
