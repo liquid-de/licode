@@ -4,24 +4,22 @@
 /* The layout and proportions follow Open WebUI's chat interface (sidebar,
    centred conversation, rounded composer); the code here is Licode's own.
 
-   Colours: the KDE colour scheme for the mode in use, set on :root by
-   renderer/titlebar.ts (--bg, --sidebar, --panel, --code-bg, --text, --muted,
-   --accent, --accent-text, --link, --danger, --warn, --ok). These are the
-   fallbacks without one. Everything else is mixed from them. */
+   Colours: Licode's forest palette (#dad7cd, #a3b18a, #588157, #3a5a40,
+   #344e41) in light and dark modes. Everything else is mixed from them. */
 :root {
   color-scheme: light dark;
-  --bg: #ffffff;
-  --sidebar: #f4f4f5;
-  --panel: #ffffff;
-  --code-bg: #f2f2f3;
-  --text: #262626;
-  --muted: #78787d;
-  --accent: #3466ef;
+  --bg: #f5f4ee;
+  --sidebar: #ebe8df;
+  --panel: #faf9f5;
+  --code-bg: #e5e2d8;
+  --text: #22332a;
+  --muted: #52685a;
+  --accent: #3a5a40;
   --accent-text: #ffffff;
-  --link: #315bef;
-  --danger: #da4453;
-  --warn: #c86400;
-  --ok: #27ae60;
+  --link: #3a5a40;
+  --danger: #c0434c;
+  --warn: #b86b1b;
+  --ok: #588157;
   --sidebar-width: 245px;
   --details-width: 320px;
   --column: 880px;
@@ -39,15 +37,18 @@
 
 @media (prefers-color-scheme: dark) {
   :root {
-    --bg: #232323;
-    --sidebar: #1c1c1c;
-    --panel: #2c2c2c;
-    --code-bg: #2a2a2a;
-    --text: #dedede;
-    --muted: #8c8c8c;
-    --accent: #3466ef;
-    --link: #8fb0ff;
-    --warn: #f67400;
+    --bg: #1c2822;
+    --sidebar: #16201b;
+    --panel: #24342c;
+    --code-bg: #202f27;
+    --text: #dad7cd;
+    --muted: #a3b18a;
+    --accent: #588157;
+    --accent-text: #f5f4ee;
+    --link: #a3b18a;
+    --danger: #e06c75;
+    --warn: #e09f3e;
+    --ok: #a3b18a;
   }
 }
 
@@ -261,7 +262,11 @@ input.switch:checked::after { transform: translateX(12px); }
   width: 40px; height: 40px; border-radius: 25%;
   background: var(--surface); border: 1px solid var(--hairline); color: var(--accent);
 }
+.hero-avatar:has(.app-icon) {
+  width: 44px; height: 44px; background: transparent; border: 0;
+}
 .hero-avatar .icon, .hero-avatar .model-icon { width: 22px; height: 22px; }
+.hero-avatar .app-icon { width: 100%; height: 100%; object-fit: contain; }
 /* Model and runtime icons (Lobe Icons, renderer/modelicons.ts). */
 .model-icon { width: 16px; height: 16px; flex: none; object-fit: contain; }
 .menu-item .model-icon { width: 16px; height: 16px; }

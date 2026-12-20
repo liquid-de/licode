@@ -441,6 +441,7 @@ export class Desktop {
     };
     this.webPreferences = webPreferences;
     const saved = loadWindowState();
+    const iconPath = path.join(__dirname, 'icon.png');
     const windowOptions: Electron.BrowserWindowConstructorOptions = {
       width: saved.width,
       height: saved.height,
@@ -449,6 +450,7 @@ export class Desktop {
       minHeight: 480,
       show: false,
       title: 'Licode',
+      ...(fs.existsSync(iconPath) ? { icon: iconPath } : {}),
       backgroundColor: '#00000000',
       autoHideMenuBar: true,
       // The title bar is the app's own (renderer/titlebar.ts), with the KDE

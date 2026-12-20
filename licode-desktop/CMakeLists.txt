@@ -43,7 +43,7 @@ add_custom_command(
     VERBATIM)
 
 file(GLOB_RECURSE desktop_sources CONFIGURE_DEPENDS
-    ${DESKTOP_SRC}/src/*.ts ${DESKTOP_SRC}/src/*.html ${DESKTOP_SRC}/src/*.css ${DESKTOP_SRC}/test/*.ts)
+    ${DESKTOP_SRC}/src/*.ts ${DESKTOP_SRC}/src/*.html ${DESKTOP_SRC}/src/*.css ${DESKTOP_SRC}/src/*.svg ${DESKTOP_SRC}/src/*.png ${DESKTOP_SRC}/test/*.ts)
 add_custom_command(
     OUTPUT ${LICODE_DESKTOP_BUILD_APP_DIR}/main.js ${LICODE_DESKTOP_BUILD_APP_DIR}/preload.js
            ${LICODE_DESKTOP_BUILD_APP_DIR}/renderer/app.js ${LICODE_DESKTOP_E18_DIR}/main.js
@@ -79,3 +79,4 @@ install(DIRECTORY ${LICODE_DESKTOP_BUILD_APP_DIR}/ DESTINATION ${KDE_INSTALL_LIB
 install(PROGRAMS ${CMAKE_CURRENT_BINARY_DIR}/licode-desktop.install DESTINATION ${KDE_INSTALL_BINDIR}
         RENAME licode-desktop COMPONENT desktop)
 install(FILES ${CMAKE_SOURCE_DIR}/data/org.kde.licode.desktop DESTINATION ${KDE_INSTALL_APPDIR} COMPONENT desktop)
+install(FILES ${CMAKE_SOURCE_DIR}/data/org.kde.licode.svg DESTINATION ${KDE_INSTALL_ICONDIR}/hicolor/scalable/apps COMPONENT desktop)

@@ -32,7 +32,6 @@ import type {
   DecorationVariant,
   LicodeBridge,
   Notification,
-  Palette,
   WindowAction,
   WindowState,
 } from '../shared/protocol';
@@ -382,18 +381,13 @@ export class TitleBar {
     void this.render();
   }
 
-  // KDE's colour scheme for the mode in use; the stylesheet's own colours
-  // when there is none.
+  // Licode uses its own forest colour scheme from style.css in both light
+  // and dark modes; clear any inline overrides and record the active mode.
   private applyColors(): void {
-    const p: Palette | null | undefined = this.dark.matches ? this.decoration?.colors.dark : this.decoration?.colors.light;
     const css = document.documentElement.style;
-    const keys = ['bg', 'sidebar', 'panel', 'code_bg', 'text', 'muted', 'accent', 'accent_text', 'link', 'danger', 'warn', 'ok'] as const;
-    for (const k of keys) {
-      const name = `--${k.replace('_', '-')}`;
-      if (p) css.setProperty(name, p[k]);
-      else css.removeProperty(name);
-    }
-    document.documentElement.dataset.colorScheme = p?.scheme ?? 'built-in';
+    for (const name of ['bg', 'sidebar', 'panel', 'code-bg', 'text', 'muted', 'accent', 'accent-text', 'link', 'danger', 'warn', 'ok'])
+      css.removeProperty(`--${name}`);
+    document.documentElement.dataset.colorScheme = this.dark.matches ? 'licode-dark' : 'licode-light';
   }
 
   private themeParts(): ThemeParts | null {

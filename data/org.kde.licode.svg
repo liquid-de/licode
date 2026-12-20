@@ -1,0 +1,107 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
+  <title>Licode — Liquid Glass App Icon</title>
+  <defs>
+    <!-- Soft ambient shadow beneath the squircle -->
+    <filter id="dockShadow" x="-12%" y="-10%" width="124%" height="128%">
+      <feDropShadow dx="0" dy="14" stdDeviation="16" flood-color="#1e3127" flood-opacity="0.26"/>
+      <feDropShadow dx="0" dy="3" stdDeviation="4" flood-color="#344e41" flood-opacity="0.16"/>
+    </filter>
+
+    <!-- Soft green-tinted shadow beneath the frosted glass L< mark -->
+    <filter id="markShadow" x="-18%" y="-18%" width="136%" height="142%">
+      <feDropShadow dx="0" dy="14" stdDeviation="18" flood-color="#22382c" flood-opacity="0.42"/>
+      <feDropShadow dx="0" dy="4" stdDeviation="6" flood-color="#344e41" flood-opacity="0.26"/>
+    </filter>
+
+    <!-- Soft blur for inner glass thickness glow on the mark -->
+    <filter id="innerGlassBlur" x="-15%" y="-15%" width="130%" height="130%">
+      <feGaussianBlur stdDeviation="5.5"/>
+    </filter>
+    <filter id="squircleRimBlur" x="-10%" y="-10%" width="120%" height="120%">
+      <feGaussianBlur stdDeviation="4"/>
+    </filter>
+
+    <!-- Clean, rich vertical gradient following the Coolors forest palette -->
+    <linearGradient id="glassBody" x1="50%" y1="0%" x2="50%" y2="100%">
+      <stop offset="0%" stop-color="#588157"/>
+      <stop offset="58%" stop-color="#3a5a40"/>
+      <stop offset="100%" stop-color="#344e41"/>
+    </linearGradient>
+
+    <!-- Very subtle top-edge atmospheric lift (smooth, no hotspot) -->
+    <linearGradient id="topLift" x1="50%" y1="0%" x2="50%" y2="35%">
+      <stop offset="0%" stop-color="#a3b18a" stop-opacity="0.24"/>
+      <stop offset="100%" stop-color="#588157" stop-opacity="0"/>
+    </linearGradient>
+
+    <!-- Subtle luminous outer glass rim on the squircle -->
+    <linearGradient id="squircleRim" x1="50%" y1="0%" x2="50%" y2="100%">
+      <stop offset="0%" stop-color="#dad7cd" stop-opacity="0.58"/>
+      <stop offset="18%" stop-color="#a3b18a" stop-opacity="0.28"/>
+      <stop offset="50%" stop-color="#a3b18a" stop-opacity="0.08"/>
+      <stop offset="85%" stop-color="#a3b18a" stop-opacity="0.24"/>
+      <stop offset="100%" stop-color="#dad7cd" stop-opacity="0.44"/>
+    </linearGradient>
+
+    <!-- Translucent frosted-white glass fill for the L< mark:
+         bright creamy white at top, smoothly more translucent toward bottom
+         so the green background subtly glows through (FaceTime / Mail look) -->
+    <linearGradient id="frostedMarkFill" x1="50%" y1="0%" x2="50%" y2="100%">
+      <stop offset="0%" stop-color="#ffffff" stop-opacity="0.98"/>
+      <stop offset="38%" stop-color="#ffffff" stop-opacity="0.88"/>
+      <stop offset="76%" stop-color="#f2f1ec" stop-opacity="0.66"/>
+      <stop offset="100%" stop-color="#dad7cd" stop-opacity="0.50"/>
+    </linearGradient>
+
+    <!-- Luminous inner edge refraction around the frosted glass mark -->
+    <linearGradient id="markInnerGlow" x1="50%" y1="0%" x2="50%" y2="100%">
+      <stop offset="0%" stop-color="#ffffff" stop-opacity="0.95"/>
+      <stop offset="45%" stop-color="#ffffff" stop-opacity="0.38"/>
+      <stop offset="82%" stop-color="#ffffff" stop-opacity="0.58"/>
+      <stop offset="100%" stop-color="#ffffff" stop-opacity="0.92"/>
+    </linearGradient>
+
+    <!-- Crisp specular top & bottom edge highlight on the frosted mark -->
+    <linearGradient id="markRim" x1="50%" y1="0%" x2="50%" y2="100%">
+      <stop offset="0%" stop-color="#ffffff" stop-opacity="0.98"/>
+      <stop offset="48%" stop-color="#ffffff" stop-opacity="0.48"/>
+      <stop offset="100%" stop-color="#ffffff" stop-opacity="0.88"/>
+    </linearGradient>
+
+    <clipPath id="squircleClip">
+      <path d="M 653.602,64.000 C 741.828,64.000 785.941,64.000 833.426,79.015 C 885.273,97.886 926.114,138.727 944.985,190.574 C 960.000,238.059 960.000,282.172 960.000,370.398 L 960.000,653.602 C 960.000,741.828 960.000,785.941 944.985,833.426 C 926.114,885.273 885.273,926.114 833.426,944.985 C 785.941,960.000 741.828,960.000 653.602,960.000 L 370.398,960.000 C 282.172,960.000 238.059,960.000 190.574,944.985 C 138.727,926.114 97.886,885.273 79.015,833.426 C 64.000,785.941 64.000,741.828 64.000,653.602 L 64.000,370.398 C 64.000,282.172 64.000,238.059 79.015,190.574 C 97.886,138.727 138.727,97.886 190.574,79.015 C 238.059,64.000 282.172,64.000 370.398,64.000 Z"/>
+    </clipPath>
+    <clipPath id="markClip">
+      <path d="M 274.00,280.00 Q 274.00,264.00 290.00,264.00 L 354.00,264.00 Q 370.00,264.00 370.00,280.00 L 370.00,654.00 Q 370.00,664.00 380.00,664.00 L 740.00,664.00 Q 756.00,664.00 756.00,680.00 L 756.00,744.00 Q 756.00,760.00 740.00,760.00 L 294.00,760.00 Q 274.00,760.00 274.00,740.00 Z"/>
+      <path d="M 743.52,270.35 Q 756.00,264.00 756.00,278.00 L 756.00,337.28 Q 756.00,349.28 745.31,354.73 L 604.21,426.56 Q 593.52,432.00 604.21,437.44 L 745.31,509.27 Q 756.00,514.72 756.00,526.72 L 756.00,586.00 Q 756.00,600.00 743.52,593.65 L 485.62,462.35 Q 473.14,456.00 473.14,442.00 L 473.14,422.00 Q 473.14,408.00 485.62,401.65 Z"/>
+    </clipPath>
+  </defs>
+
+  <!-- Main Squircle with gentle shadow -->
+  <g filter="url(#dockShadow)">
+    <path d="M 653.602,64.000 C 741.828,64.000 785.941,64.000 833.426,79.015 C 885.273,97.886 926.114,138.727 944.985,190.574 C 960.000,238.059 960.000,282.172 960.000,370.398 L 960.000,653.602 C 960.000,741.828 960.000,785.941 944.985,833.426 C 926.114,885.273 885.273,926.114 833.426,944.985 C 785.941,960.000 741.828,960.000 653.602,960.000 L 370.398,960.000 C 282.172,960.000 238.059,960.000 190.574,944.985 C 138.727,926.114 97.886,885.273 79.015,833.426 C 64.000,785.941 64.000,741.828 64.000,653.602 L 64.000,370.398 C 64.000,282.172 64.000,238.059 79.015,190.574 C 97.886,138.727 138.727,97.886 190.574,79.015 C 238.059,64.000 282.172,64.000 370.398,64.000 Z" fill="url(#glassBody)"/>
+  </g>
+
+  <!-- Clipped interior -->
+  <g clip-path="url(#squircleClip)">
+    <path d="M 653.602,64.000 C 741.828,64.000 785.941,64.000 833.426,79.015 C 885.273,97.886 926.114,138.727 944.985,190.574 C 960.000,238.059 960.000,282.172 960.000,370.398 L 960.000,653.602 C 960.000,741.828 960.000,785.941 944.985,833.426 C 926.114,885.273 885.273,926.114 833.426,944.985 C 785.941,960.000 741.828,960.000 653.602,960.000 L 370.398,960.000 C 282.172,960.000 238.059,960.000 190.574,944.985 C 138.727,926.114 97.886,885.273 79.015,833.426 C 64.000,785.941 64.000,741.828 64.000,653.602 L 64.000,370.398 C 64.000,282.172 64.000,238.059 79.015,190.574 C 97.886,138.727 138.727,97.886 190.574,79.015 C 238.059,64.000 282.172,64.000 370.398,64.000 Z" fill="url(#topLift)"/>
+
+    <!-- Soft inner edge glow on the squircle -->
+    <path d="M 653.602,64.000 C 741.828,64.000 785.941,64.000 833.426,79.015 C 885.273,97.886 926.114,138.727 944.985,190.574 C 960.000,238.059 960.000,282.172 960.000,370.398 L 960.000,653.602 C 960.000,741.828 960.000,785.941 944.985,833.426 C 926.114,885.273 885.273,926.114 833.426,944.985 C 785.941,960.000 741.828,960.000 653.602,960.000 L 370.398,960.000 C 282.172,960.000 238.059,960.000 190.574,944.985 C 138.727,926.114 97.886,885.273 79.015,833.426 C 64.000,785.941 64.000,741.828 64.000,653.602 L 64.000,370.398 C 64.000,282.172 64.000,238.059 79.015,190.574 C 97.886,138.727 138.727,97.886 190.574,79.015 C 238.059,64.000 282.172,64.000 370.398,64.000 Z" fill="none" stroke="url(#squircleRim)" stroke-width="10" filter="url(#squircleRimBlur)" opacity="0.7"/>
+    <path d="M 653.602,64.000 C 741.828,64.000 785.941,64.000 833.426,79.015 C 885.273,97.886 926.114,138.727 944.985,190.574 C 960.000,238.059 960.000,282.172 960.000,370.398 L 960.000,653.602 C 960.000,741.828 960.000,785.941 944.985,833.426 C 926.114,885.273 885.273,926.114 833.426,944.985 C 785.941,960.000 741.828,960.000 653.602,960.000 L 370.398,960.000 C 282.172,960.000 238.059,960.000 190.574,944.985 C 138.727,926.114 97.886,885.273 79.015,833.426 C 64.000,785.941 64.000,741.828 64.000,653.602 L 64.000,370.398 C 64.000,282.172 64.000,238.059 79.015,190.574 C 97.886,138.727 138.727,97.886 190.574,79.015 C 238.059,64.000 282.172,64.000 370.398,64.000 Z" fill="none" stroke="url(#squircleRim)" stroke-width="4" opacity="0.85"/>
+
+    <!-- Translucent Frosted White Glass Licode Mark -->
+    <g filter="url(#markShadow)">
+      <path d="M 274.00,280.00 Q 274.00,264.00 290.00,264.00 L 354.00,264.00 Q 370.00,264.00 370.00,280.00 L 370.00,654.00 Q 370.00,664.00 380.00,664.00 L 740.00,664.00 Q 756.00,664.00 756.00,680.00 L 756.00,744.00 Q 756.00,760.00 740.00,760.00 L 294.00,760.00 Q 274.00,760.00 274.00,740.00 Z" fill="url(#frostedMarkFill)"/>
+      <path d="M 743.52,270.35 Q 756.00,264.00 756.00,278.00 L 756.00,337.28 Q 756.00,349.28 745.31,354.73 L 604.21,426.56 Q 593.52,432.00 604.21,437.44 L 745.31,509.27 Q 756.00,514.72 756.00,526.72 L 756.00,586.00 Q 756.00,600.00 743.52,593.65 L 485.62,462.35 Q 473.14,456.00 473.14,442.00 L 473.14,422.00 Q 473.14,408.00 485.62,401.65 Z" fill="url(#frostedMarkFill)"/>
+    </g>
+
+    <!-- Inner glass edge refraction clipped tightly inside the L< shapes -->
+    <g clip-path="url(#markClip)">
+      <path d="M 274.00,280.00 Q 274.00,264.00 290.00,264.00 L 354.00,264.00 Q 370.00,264.00 370.00,280.00 L 370.00,654.00 Q 370.00,664.00 380.00,664.00 L 740.00,664.00 Q 756.00,664.00 756.00,680.00 L 756.00,744.00 Q 756.00,760.00 740.00,760.00 L 294.00,760.00 Q 274.00,760.00 274.00,740.00 Z" fill="none" stroke="url(#markInnerGlow)" stroke-width="14" filter="url(#innerGlassBlur)" opacity="0.82"/>
+      <path d="M 743.52,270.35 Q 756.00,264.00 756.00,278.00 L 756.00,337.28 Q 756.00,349.28 745.31,354.73 L 604.21,426.56 Q 593.52,432.00 604.21,437.44 L 745.31,509.27 Q 756.00,514.72 756.00,526.72 L 756.00,586.00 Q 756.00,600.00 743.52,593.65 L 485.62,462.35 Q 473.14,456.00 473.14,442.00 L 473.14,422.00 Q 473.14,408.00 485.62,401.65 Z" fill="none" stroke="url(#markInnerGlow)" stroke-width="14" filter="url(#innerGlassBlur)" opacity="0.82"/>
+      <path d="M 274.00,280.00 Q 274.00,264.00 290.00,264.00 L 354.00,264.00 Q 370.00,264.00 370.00,280.00 L 370.00,654.00 Q 370.00,664.00 380.00,664.00 L 740.00,664.00 Q 756.00,664.00 756.00,680.00 L 756.00,744.00 Q 756.00,760.00 740.00,760.00 L 294.00,760.00 Q 274.00,760.00 274.00,740.00 Z" fill="none" stroke="url(#markRim)" stroke-width="3.5" stroke-linejoin="round"/>
+      <path d="M 743.52,270.35 Q 756.00,264.00 756.00,278.00 L 756.00,337.28 Q 756.00,349.28 745.31,354.73 L 604.21,426.56 Q 593.52,432.00 604.21,437.44 L 745.31,509.27 Q 756.00,514.72 756.00,526.72 L 756.00,586.00 Q 756.00,600.00 743.52,593.65 L 485.62,462.35 Q 473.14,456.00 473.14,442.00 L 473.14,422.00 Q 473.14,408.00 485.62,401.65 Z" fill="none" stroke="url(#markRim)" stroke-width="3.5" stroke-linejoin="round"/>
+    </g>
+  </g>
+</svg>

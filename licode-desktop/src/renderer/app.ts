@@ -39,7 +39,7 @@ import { acceptFiles, addFiles, renderTray, sentChips } from './attachments';
 import { $, append, Child, clear, h, visibleText } from './dom';
 import { copyButton, renderMarkdown } from './markdown';
 import { icon } from './icons';
-import { modelIcon, runtimeIcon } from './modelicons';
+import { appIcon, modelIcon, runtimeIcon } from './modelicons';
 import { TitleBar } from './titlebar';
 import { commandInput } from './promptcommands';
 import { finishDictation, dictationControl } from './dictation';
@@ -3398,7 +3398,7 @@ function init(): void {
   $('#open-project').append(icon('folder'), h('span', null, 'Open project…'));
   $('#search-sessions').append(icon('search'), h('span', null, 'Search'));
   $('#user-menu').append(h('span', { class: 'avatar' }, icon('user')), h('span', null, 'Settings'));
-  $('#welcome-avatar').append(runtimeIcon('claude-code'));
+  $('#welcome-avatar').append(appIcon());
   $('#welcome-place').append(icon('folder'), h('span', null, 'Open project…'));
   $('#welcome-settings').append(icon('gear'), h('span', null, 'Settings…'));
   updatePanelButtons();

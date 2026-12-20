@@ -11,6 +11,7 @@ import claudeCodeColor from '@lobehub/icons-static-svg/icons/claudecode-color.sv
 import codexColor from '@lobehub/icons-static-svg/icons/codex-color.svg';
 import geminiColor from '@lobehub/icons-static-svg/icons/gemini-color.svg';
 
+import licodeIcon from './licode-icon.svg';
 import { h } from './dom';
 import { icon } from './icons';
 
@@ -45,4 +46,9 @@ export function modelIcon(model: string, className = 'model-icon'): Element {
 export function runtimeIcon(runtime: string, className = 'model-icon'): Element {
   const src = RUNTIMES[runtime];
   return src ? image(src, className) : icon('sparkle');
+}
+
+// Licode's own flat app icon.
+export function appIcon(className = 'app-icon'): Element {
+  return image(licodeIcon, className);
 }
