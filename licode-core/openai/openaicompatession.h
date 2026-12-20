@@ -17,6 +17,7 @@
 #include <QString>
 #include <QUrl>
 
+#include <functional>
 #include <optional>
 
 namespace licode {
@@ -39,6 +40,7 @@ struct OpenAICompatOptions {
     QString openTerminalUrl;
     QString openTerminalApiKey;
     QProcessEnvironment environment;
+    std::function<QPair<bool, QString>(const QString &, const QJsonObject &)> imageTool;
 };
 
 OpenAICompatOptions openAICompatOptionsFromLaunch(const RuntimeLaunch &launch, PermissionMode mode,
@@ -86,7 +88,6 @@ public:
     QString runtimeVersion() const override;
     QString runtimeSessionId() const override { return m_sessionId; }
     QList<Approval> openApprovals() const override;
-    const SessionRecord &record() const override { return m_record; }
     QStringList stderrTail() const override { return {}; }
     int turnCount() const override { return m_turnCount; }
 
@@ -121,7 +122,6 @@ private:
     QString m_sessionId;
     QList<ModelInfo> m_models;
     bool m_modelsReported = false;
-    SessionRecord m_record;
     int m_turnCount = 0;
 
     QJsonArray m_messages;

@@ -11,6 +11,7 @@ QString eventTypeName(EventType type)
     case EventType::SessionStarted: return QStringLiteral("session_started");
     case EventType::TurnStarted: return QStringLiteral("turn_started");
     case EventType::Text: return QStringLiteral("text");
+    case EventType::Image: return QStringLiteral("image");
     case EventType::TextDelta: return QStringLiteral("text_delta");
     case EventType::PromptSuggestion: return QStringLiteral("prompt_suggestion");
     case EventType::ToolCall: return QStringLiteral("tool_call");

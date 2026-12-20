@@ -15,6 +15,7 @@
 #include <QStringList>
 
 #include <optional>
+#include <utility>
 
 namespace licode {
 
@@ -218,7 +219,16 @@ public:
     // The runtime's own ID for this conversation (Claude session_id, Codex thread id).
     virtual QString runtimeSessionId() const = 0;
     virtual QList<Approval> openApprovals() const = 0;
-    virtual const SessionRecord &record() const = 0;
+    const SessionRecord &record() const { return m_record; }
+    void reportImageError(const QString &message)
+    {
+        emit eventRecorded(m_record.append(EventType::Error, {{QStringLiteral("kind"), QStringLiteral("image_generation")},
+                                                              {QStringLiteral("message"), message}}));
+    }
+    void publishImage(QJsonObject image)
+    {
+        emit eventRecorded(m_record.append(EventType::Image, std::move(image)));
+    }
     virtual QStringList stderrTail() const = 0;
     virtual int turnCount() const = 0;
 
@@ -240,6 +250,9 @@ Q_SIGNALS:
     // The runtime is gone. `exitCode` follows the headless codes: 5 for a
     // failed start or handshake, 6 for a mode not preserved, 1 otherwise.
     void ended(int exitCode, const QString &message);
+
+protected:
+    SessionRecord m_record;
 };
 
 } // namespace licode

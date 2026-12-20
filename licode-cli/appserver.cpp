@@ -16,6 +16,7 @@
 #include "openai/openaicompatclient.h"
 #include "openai/openaicompatession.h"
 #include "openai/openterminalexecutor.h"
+#include "imagegeneration.h"
 #include "import/runtimestores.h"
 #include "config.h"
 #include "diff/diffjson.h"
@@ -23,6 +24,7 @@
 #include "discovery.h"
 #include "exitcode.h"
 #include "output.h"
+#include "privatefiles.h"
 #include "project.h"
 #include "redactor.h"
 #include "runtimeenvironment.h"
@@ -53,6 +55,7 @@
 #include <QUrl>
 #include <QThreadPool>
 #include <QTimer>
+#include <QXmlStreamReader>
 
 #include <cerrno>
 #include <csignal>
@@ -309,6 +312,32 @@ bool imageBytesMatch(const QString &mediaType, const QByteArray &b)
     return false;
 }
 
+QString publishedImageType(const QByteArray &bytes)
+{
+    if (bytes.isEmpty() || bytes.size() > kMaxPublishedImageBytes)
+        return {};
+    for (const char *mime : {"image/png", "image/jpeg", "image/webp", "image/gif"}) {
+        const QString type = QString::fromLatin1(mime);
+        if (imageBytesMatch(type, bytes))
+            return type;
+    }
+    // The renderer displays SVG only in an image element. Reject DTDs before
+    // parsing the root so entities cannot bring in content from elsewhere.
+    QXmlStreamReader xml(bytes);
+    bool svg = false;
+    while (!xml.atEnd()) {
+        const auto token = xml.readNext();
+        if (token == QXmlStreamReader::DTD)
+            return {};
+        if (token == QXmlStreamReader::StartElement && !svg) {
+            if (xml.name() != QLatin1String("svg") || xml.namespaceUri() != QLatin1String("http://www.w3.org/2000/svg"))
+                return {};
+            svg = true;
+        }
+    }
+    return svg && !xml.hasError() ? QStringLiteral("image/svg+xml") : QString();
+}
+
 QList<PromptAttachment> attachmentsParam(const Params &p)
 {
     const QJsonValue v = p.o.value(QStringLiteral("attachments"));
@@ -387,7 +416,7 @@ struct SessionMailbox {
     QList<QJsonObject> inbox;
 };
 
-constexpr auto kSessionActions = "start, models, list, list_saved, close, delete, status, send, receive, register or unregister";
+constexpr auto kSessionActions = "start, models, list, list_saved, close, delete, status, send, receive, publish_image, generate_image, image_status, register or unregister";
 
 struct SessionChange {
     QString requestId;
@@ -410,6 +439,9 @@ struct ServerSession {
     QMap<QString, SessionMailbox> subagents;
     RuntimeLaunch launch;
     std::unique_ptr<QTemporaryDir> scratch; // a chat without a project folder
+    std::unique_ptr<QTemporaryDir> temporaryImages;
+    std::unique_ptr<ImageGeneration> imageJob;
+    QJsonObject imageJobStatus;
     WorkspaceSnapshot baseline;
     std::unique_ptr<AgentSession> agent;
     bool trusted = false;
@@ -613,6 +645,127 @@ private:
         return result;
     }
 
+    QString imageDirectory(const ServerSession &s) const
+    {
+        if (s.saved)
+            return SessionStore().imageDirectory(s.saved->id);
+        return s.temporaryImages ? s.temporaryImages->path() : QString();
+    }
+
+    QJsonObject publishImage(ServerSession &target, const QByteArray &bytes, const QString &caption)
+    {
+        const QString type = publishedImageType(bytes);
+        if (type.isEmpty())
+            Params::bad(QStringLiteral("expected a PNG, JPEG, WebP, GIF or SVG image up to 10 MiB"));
+        if (!target.saved && !target.temporaryImages) {
+            auto dir = std::make_unique<QTemporaryDir>(QDir::tempPath() + QStringLiteral("/licode-images-XXXXXX"));
+            if (!dir->isValid())
+                throw RpcFailure{Refused, QStringLiteral("could not create private image storage")};
+            target.temporaryImages = std::move(dir);
+        }
+        const QString dir = imageDirectory(target);
+        QString error;
+        if (!PrivateFiles::ensureDirectory(dir, &error))
+            throw RpcFailure{Refused, error};
+        const QString id = QUuid::createUuid().toString(QUuid::WithoutBraces);
+        const QJsonObject image{
+            {QStringLiteral("id"), id},
+            {QStringLiteral("media_type"), type},
+            {QStringLiteral("caption"), Redactor::redact(caption)}
+        };
+        QJsonObject stored = image;
+        stored.insert(QStringLiteral("data"), QString::fromLatin1(bytes.toBase64()));
+        if (!PrivateFiles::writeJson(dir + QLatin1Char('/') + id + QStringLiteral(".json"), stored, &error))
+            throw RpcFailure{Refused, error};
+        target.agent->publishImage(image);
+        return image;
+    }
+
+    ServerSession &imageTarget(const Params &p, ServerSession &source)
+    {
+        const QString target = p.string("target", false, 16);
+        if (target.isEmpty() || target == QLatin1String("self"))
+            return source;
+        if (target != QLatin1String("parent"))
+            Params::bad(QStringLiteral("image target must be self or parent"));
+        const auto parent = m_sessions.find(source.creatorId);
+        if (parent == m_sessions.end() || source.creatorId != source.parentId
+            || !parent->second->agent || parent->second->agent->state() != AgentSession::State::Busy
+            || parent->second->agent->mode() == PermissionMode::Plan)
+            throw RpcFailure{WrongState, QStringLiteral("the requesting parent turn is unavailable")};
+        return *parent->second;
+    }
+
+    void cancelImageJob(ServerSession &s)
+    {
+        if (s.imageJob)
+            s.imageJob.release()->deleteLater();
+        s.imageJobStatus = {};
+    }
+
+    QJsonObject generateImage(const Params &p, ServerSession &target)
+    {
+        requireSafeProfile();
+        if (target.imageJob)
+            throw wrongState(QStringLiteral("generation_running"), QStringLiteral("image generation is already running"));
+        const QString prompt = p.string("prompt", true, 16000);
+        const QString caption = p.string("caption", false, 512);
+        if (prompt.trimmed().isEmpty())
+            Params::bad(QStringLiteral("image prompt is empty"));
+        auto job = std::make_unique<ImageGeneration>(this);
+        const QString id = target.id;
+        QString error;
+        const QString provider = job->start(loadUserConfig(), prompt, &error);
+        if (provider.isEmpty())
+            throw RpcFailure{Refused, error};
+        ImageGeneration *const pending = job.get();
+        target.imageJobStatus = {{QStringLiteral("status"), QStringLiteral("running")},
+                                 {QStringLiteral("provider"), provider}};
+        connect(pending, &ImageGeneration::finished, this, [this, id, pending, caption, provider](const QByteArray &bytes, QString error) {
+            const auto it = m_sessions.find(id);
+            if (it == m_sessions.end() || it->second->imageJob.get() != pending)
+                return;
+            ServerSession &target = *it->second;
+            target.imageJob.release()->deleteLater();
+            if (!target.agent)
+                return;
+            if (error.isEmpty()) {
+                try {
+                    const QJsonObject image = publishImage(target, bytes, caption);
+                    target.imageJobStatus = {{QStringLiteral("status"), QStringLiteral("completed")},
+                                             {QStringLiteral("provider"), provider},
+                                             {QStringLiteral("image"), image}};
+                } catch (const RpcFailure &failure) {
+                    error = failure.message;
+                }
+            }
+            if (!error.isEmpty()) {
+                target.imageJobStatus = {{QStringLiteral("status"), QStringLiteral("failed")},
+                                         {QStringLiteral("provider"), provider},
+                                         {QStringLiteral("error"), error}};
+                target.agent->reportImageError(error);
+            }
+            if (target.saved && target.agent->state() == AgentSession::State::Idle)
+                savedTurnFinished(target);
+        });
+        target.imageJob = std::move(job);
+        return target.imageJobStatus;
+    }
+
+    QJsonObject readImage(const Params &p)
+    {
+        const auto &s = session(p);
+        const QString id = p.string("id", true, 36);
+        const QString dir = imageDirectory(s);
+        if (!dir.isEmpty() && isValidSavedSessionId(id)) {
+            const auto stored = PrivateFiles::readJson(dir + QLatin1Char('/') + id + QStringLiteral(".json"),
+                                                      kMaxPublishedImageBase64 + 4096);
+            if (stored.ok)
+                return stored.object;
+        }
+        throw RpcFailure{InvalidParams, QStringLiteral("image is unavailable")};
+    }
+
     QJsonValue agentSessionCommand(const Params &p, QLocalSocket *socket,
                                    const std::function<void(const QJsonObject &)> &reply)
     {
@@ -638,6 +791,23 @@ private:
             throw RpcFailure{InvalidRequest, QStringLiteral("session command requires an active Licode turn")};
         if (!agentId.isEmpty() && !source->subagents.contains(agentId))
             Params::bad(QStringLiteral("unknown agent_id for this session"));
+        if (action == QLatin1String("generate_image") || action == QLatin1String("image_status")) {
+            if (source->agent->mode() == PermissionMode::Plan)
+                throw RpcFailure{InvalidRequest, QStringLiteral("image generation is unavailable in plan mode")};
+            auto &target = imageTarget(p, *source);
+            if (action == QLatin1String("image_status"))
+                return target.imageJobStatus;
+            return generateImage(p, target);
+        }
+        if (action == QLatin1String("publish_image")) {
+            if (source->agent->mode() == PermissionMode::Plan)
+                throw RpcFailure{InvalidRequest, QStringLiteral("image publishing is unavailable in plan mode")};
+            const QString data = p.string("data", true, kMaxPublishedImageBase64);
+            const auto bytes = QByteArray::fromBase64Encoding(data.toLatin1(), QByteArray::AbortOnBase64DecodingErrors);
+            if (!bytes)
+                Params::bad(QStringLiteral("invalid image data"));
+            return publishImage(imageTarget(p, *source), *bytes, p.string("caption", false, 512));
+        }
         if (action == QLatin1String("register")) {
             if (source->subagents.size() >= 64)
                 throw wrongState(QStringLiteral("too_many_subagents"), QStringLiteral("too many registered subagents"));
@@ -967,6 +1137,8 @@ private:
             return sessionSetTrust(p);
         if (m == QLatin1String("session/clear"))
             return sessionClear(p);
+        if (m == QLatin1String("session/readImage"))
+            return readImage(p);
         if (m == QLatin1String("session/events"))
             return sessionEvents(p);
         if (m == QLatin1String("session/setModel"))
@@ -1115,6 +1287,8 @@ private:
             {QStringLiteral("gemini_api_key_in_config"), !c.geminiApiKey.isEmpty()},
             {QStringLiteral("gemini_base_url"), c.geminiBaseUrl},
             {QStringLiteral("gemini_default_model"), c.geminiDefaultModel},
+            {QStringLiteral("image_provider"), c.imageProvider},
+            {QStringLiteral("image_provider_fallback"), c.imageProviderFallback},
             {QStringLiteral("local_backend"), c.localBackend},
             {QStringLiteral("ollama_url"), c.ollamaUrl},
             {QStringLiteral("open_webui_url"), c.openWebUiUrl},
@@ -1171,6 +1345,14 @@ private:
         if (p.o.contains(QStringLiteral("local_system_prompt")))
             c.localSystemPrompt = p.string("local_system_prompt", true, kMaxSystemPromptChars);
         QString err;
+        if (p.o.contains(QStringLiteral("image_provider"))) {
+            const QString provider = p.string("image_provider", true, 16);
+            if (provider != QLatin1String("gpt") && provider != QLatin1String("gemini"))
+                Params::bad(QStringLiteral("image provider must be gpt or gemini"));
+            c.imageProvider = provider;
+        }
+        if (const auto fallback = p.boolean("image_provider_fallback"))
+            c.imageProviderFallback = *fallback;
         if (!saveUserSettings(c, &err))
             throw refusal(Refused, ExitFailure, QStringLiteral("config_error"), err);
         for (auto &[id, s] : m_sessions)
@@ -1855,6 +2037,7 @@ private:
         s.inbox.clear();
         s.subagents.clear();
         ++s.conversation;
+        s.temporaryImages.reset();
         QString systemPrompt = s.launch.systemPrompt();
         if (s.trusted && !s.trustedInstructions.isEmpty()) {
             if (!systemPrompt.isEmpty())
@@ -1878,6 +2061,11 @@ private:
                 "{\"action\":\"list_saved\",\"directory\":\"/absolute/path\"} lists saved records for that folder. {\"action\":\"close\",\"session_id\":\"s2\"} closes a live session and keeps its saved history. "
                 "{\"action\":\"delete\",\"id\":\"saved-record-id\"} deletes saved history and its runtime transcript and closes any associated live session. Both actions wait for desktop confirmation. Use only for user-requested changes, and handle your own session last because closing it stops your turn. "
                 "{\"action\":\"status\",\"session_id\":\"s2\"} returns your worker's state and latest result; {\"action\":\"send\",\"session_id\":\"s2\",\"text\":\"follow-up\"} messages any session, including parents, siblings and other workers. Messages start a turn when idle or queue while busy. {\"action\":\"receive\"} reads and removes the oldest queued message during your turn (null when empty). Unread messages start a turn when you become idle. Runtime subagents can register a separate inbox with {\"action\":\"register\",\"label\":\"your name\"}; pass its returned agent_id on send and receive. To address a registered subagent, use its session_id and recipient_agent_id from list. Poll receive for your inbox; unregister with your agent_id when finished. "
+                "{\"action\":\"publish_image\",\"path\":\"path/to/image.png\",\"caption\":\"Short description\"} displays an existing PNG, JPEG, WebP, GIF or SVG inline in this chat. Relative paths resolve in the command's working directory. "
+                "{\"action\":\"generate_image\",\"prompt\":\"Describe the image\",\"caption\":\"Short description\"} requests a generated image from the configured provider and displays it inline when ready. "
+                "Use generate_image for AI-generated images so the user's configured image provider is used. Use publish_image for images made by code. "
+                "{\"action\":\"image_status\"} reports the result; generation can continue after your response. "
+                "A Licode child may add \"target\":\"parent\" to put the image in its requesting parent's active turn. "
                 "Workers inherit the launching session permission mode (Bypass becomes Accept edits) with restricted project configuration. Launch workers only when the user requests delegation.").arg(executable);
         }
         if (s.launch.runtime == Runtime::Codex) {
@@ -1901,6 +2089,29 @@ private:
         } else if (s.launch.runtime == Runtime::Gemini || s.launch.runtime == Runtime::Local) {
             OpenAICompatOptions o = openAICompatOptionsFromLaunch(s.launch, s.mode, s.model, systemPrompt, false);
             o.environment = environment;
+            if (!usageOnly) {
+                o.imageTool = [this, id = s.id](const QString &tool, const QJsonObject &args) -> QPair<bool, QString> {
+                    try {
+                        auto &source = session({{{QStringLiteral("session_id"), id}}});
+                        if (source.agent->mode() == PermissionMode::Plan)
+                            throw RpcFailure{InvalidRequest, QStringLiteral("Image tools are unavailable in plan mode")};
+                        const Params p{args};
+                        auto &target = imageTarget(p, source);
+                        QJsonObject result;
+                        if (tool == QLatin1String("generate_image"))
+                            result = generateImage(p, target);
+                        else if (tool == QLatin1String("image_status"))
+                            result = target.imageJobStatus;
+                        else
+                            result = publishImage(target, readWorkspaceImage(source.launch.project.launchDir,
+                                                                            p.string("path", true, 4096)),
+                                                  p.string("caption", false, 512));
+                        return {true, QString::fromUtf8(QJsonDocument(result).toJson(QJsonDocument::Compact))};
+                    } catch (const RpcFailure &failure) {
+                        return {false, failure.message};
+                    }
+                };
+            }
             s.agent = std::make_unique<OpenAICompatSession>(o);
         } else {
             ClaudeRunOptions o;
@@ -1940,6 +2151,21 @@ private:
             ev.insert(QStringLiteral("session_id"), id);
             notify(QStringLiteral("session/event"), ev);
         });
+        if (auto *codex = qobject_cast<CodexSession *>(c)) {
+            connect(codex, &CodexSession::imageGenerated, this, [this, find](const QJsonObject &item) {
+                ServerSession *s = find();
+                if (!s)
+                    return;
+                const QByteArray bytes = codexImageBytes(item, s->launch.environment.environment);
+                if (bytes.isEmpty())
+                    return;
+                try {
+                    publishImage(*s, bytes, {});
+                } catch (const RpcFailure &failure) {
+                    s->agent->reportImageError(failure.message);
+                }
+            });
+        }
         connect(c, &AgentSession::ready, this, [this, find] {
             if (ServerSession *s = find()) {
                 s->everReady = true;
@@ -2027,6 +2253,7 @@ private:
             ServerSession *s = find();
             if (!s)
                 return;
+            cancelImageJob(*s);
             // Before Claude was ever ready this is a failed start: the same
             // exit code the terminal and `licode -p` would leave with.
             const int exitCode = !s->everReady && code == 0 ? int(ExitBackendUnavailable) : code;
@@ -2074,6 +2301,8 @@ private:
             s.saved->turns = 0;
             s.saved->title.clear();
             if (!SessionStore().saveEvents(s.saved->id, {}, &error))
+                qWarning("licode app-server: %s", qPrintable(error));
+            else if (!SessionStore().removeImages(s.saved->id, &error))
                 qWarning("licode app-server: %s", qPrintable(error));
         }
         s.saved->runtimeSessionId = runtimeId;
@@ -2233,6 +2462,7 @@ private:
     void stopAgent(ServerSession &s)
     {
         cancelSessionChange(s.id);
+        cancelImageJob(s);
         if (!s.agent)
             return;
         s.agent->disconnect(this);
@@ -2582,6 +2812,7 @@ private:
         if (!c.isTurnActive() || (turn && *turn != c.turnCount()))
             throw wrongState(QStringLiteral("no_turn"), QStringLiteral("the requested turn is no longer running"));
         if (!turn || c.state() != AgentSession::State::Interrupting) {
+            cancelImageJob(s);
             c.interrupt();
             if (c.state() == AgentSession::State::Interrupting)
                 publishState(s);
@@ -3401,6 +3632,16 @@ int runSessionCommand(const QStringList &arguments)
         return ExitFailure;
     }
     QJsonObject request = doc.object();
+    if (request.value(QStringLiteral("action")).toString() == QLatin1String("publish_image")) {
+        // Read inside the runtime's command sandbox. The desktop process
+        // never opens a model-supplied path.
+        const QByteArray bytes = readImageFile(request.take(QStringLiteral("path")).toString());
+        if (bytes.isEmpty() || bytes.size() > kMaxPublishedImageBytes) {
+            diagnostic(QStringLiteral("Could not read the image file (maximum 10 MiB)"));
+            return ExitFailure;
+        }
+        request.insert(QStringLiteral("data"), QString::fromLatin1(bytes.toBase64()));
+    }
     request.insert(QStringLiteral("capability"), capability);
     socket.write(QJsonDocument(request).toJson(QJsonDocument::Compact) + '\n');
     while (socket.bytesToWrite() && socket.waitForBytesWritten(5000)) {}

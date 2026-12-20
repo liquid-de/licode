@@ -157,6 +157,17 @@ colours and window decorations.
   existing conversation starts a new chat.
   Where supported, **Compact context** runs the runtime's compaction between turns.
 
+Ask the assistant to show a chart, screenshot, or other image inline. It can
+publish PNG, JPEG, WebP, GIF, or SVG files up to 10 MiB. Click the preview to
+enlarge or save it. Saved chats keep their own copies of published images.
+
+For AI-generated images, **Settings → Models → Image generation** defaults to
+GPT Image. It uses `OPENAI_API_KEY` if set, or a temporary Codex session with
+native image generation. Choose Gemini (Nano Banana) to use the Gemini API key.
+The optional fallback tries the other provider if the preferred one is missing
+its local setup. For exact diagrams and charts, the assistant can publish
+an image it creates locally.
+
 The lower-left usage indicator shows short-window usage (such as the 5-hour
 limit) on the outer ring and weekly usage, when available, on the inner ring
 in the secondary accent colour.

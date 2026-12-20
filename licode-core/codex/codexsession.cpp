@@ -283,7 +283,12 @@ void CodexSession::start()
         return;
     }
     m_process.setProgram(m_options.executable);
-    m_process.setArguments({QStringLiteral("app-server")});
+    QStringList args{QStringLiteral("app-server")};
+    if (m_options.imageWorker)
+        args << QStringLiteral("--disable") << QStringLiteral("shell_tool")
+             << QStringLiteral("--disable") << QStringLiteral("apps")
+             << QStringLiteral("-c") << QStringLiteral("mcp_servers={}");
+    m_process.setArguments(args);
     m_process.setWorkingDirectory(m_options.workingDirectory);
     m_process.setProcessEnvironment(m_options.environment);
     m_process.setProcessChannelMode(QProcess::SeparateChannels);
@@ -637,6 +642,11 @@ void CodexSession::handleItem(bool completed, const QJsonObject &item)
 {
     const QString type = str(item, "type");
     const QString id = str(item, "id");
+    if (type == QLatin1String("imageGeneration")) {
+        if (completed && m_state == State::Busy)
+            emit imageGenerated(item);
+        return;
+    }
     if (type == QLatin1String("contextCompaction")) {
         if (completed && isTurnActive()) {
             m_compactionSeen = true;

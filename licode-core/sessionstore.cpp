@@ -208,8 +208,25 @@ bool SessionStore::remove(const QString &id, QString *error) const
         return false;
     }
     int removed = 0;
-    return removePath(eventsPath(m_directory, id), &removed, error)
+    return removeImages(id, error)
+        && removePath(eventsPath(m_directory, id), &removed, error)
         && removePath(recordPath(m_directory, id), &removed, error);
+}
+
+QString SessionStore::imageDirectory(const QString &id) const
+{
+    return isValidSavedSessionId(id) ? m_directory + QLatin1Char('/') + id + QStringLiteral(".images") : QString();
+}
+
+bool SessionStore::removeImages(const QString &id, QString *error) const
+{
+    const QString path = imageDirectory(id);
+    if (path.isEmpty()) {
+        *error = QStringLiteral("invalid saved session id");
+        return false;
+    }
+    int removed = 0;
+    return removePath(path, &removed, error);
 }
 
 bool removeRuntimeCopy(Runtime runtime, const QString &runtimeSessionId, const QString &directory,

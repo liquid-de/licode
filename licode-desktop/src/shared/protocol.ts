@@ -281,6 +281,8 @@ export interface UserConfig {
   gemini_api_key_in_config: boolean;
   gemini_base_url: string;
   gemini_default_model: string;
+  image_provider: 'gpt' | 'gemini';
+  image_provider_fallback: boolean;
   local_backend: 'ollama' | 'open-webui';
   ollama_url: string;
   open_webui_url: string;
@@ -465,7 +467,15 @@ export interface Notification {
 }
 
 // The calls the preload bridge exposes to the renderer: a fixed list.
+export interface AssistantImage {
+  id: string;
+  caption: string;
+  media_type: string;
+  data: string;
+}
+
 export interface LicodeBridge {
+  saveImage(sessionId: string, imageId: string): Promise<BridgeResult>;
   request<T = any>(method: string, params?: Record<string, unknown>): Promise<BridgeResult<T>>;
   onNotification(callback: (n: Notification) => void): () => void;
   chooseDirectory(startAt?: string): Promise<string | null>;

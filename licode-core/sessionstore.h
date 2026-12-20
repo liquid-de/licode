@@ -61,6 +61,8 @@ public:
     QJsonArray readEvents(const QString &id, bool *truncated = nullptr) const;
     // Deletes the record and its events (not the runtime copy).
     bool remove(const QString &id, QString *error) const;
+    QString imageDirectory(const QString &id) const;
+    bool removeImages(const QString &id, QString *error) const;
 
     QString directory() const { return m_directory; }
 
