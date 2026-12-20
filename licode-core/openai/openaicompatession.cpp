@@ -89,6 +89,11 @@ bool isDroppedGeminiModelId(const QString &lowerId)
         QStringLiteral("bisection"),
         QStringLiteral("customtools"),
         QStringLiteral("learnlm"),
+        QStringLiteral("transcribe"),
+        QStringLiteral("translate"),
+        QStringLiteral("lyria"),
+        QStringLiteral("genie"),
+        QStringLiteral("banana"),
     };
     for (const QString &kw : kDroppedKeywords) {
         if (lowerId.contains(kw))
@@ -202,7 +207,10 @@ QList<ModelInfo> classifyGeminiModels(const QList<OpenAIModelEntry> &entries,
     };
 
     static const QRegularExpression kCanonical(
-        QStringLiteral("^gemini-(\\d+)(?:\\.(\\d+))?-(pro|flash-lite|flash)(?:-(preview))?$"));
+        QStringLiteral("^gemini-(\\d+)(?:\\.(\\d+))?-([a-z]+(?:-[a-z]+)*?)(?:-(preview))?$"));
+    // Alias/experimental suffixes are never a versioned flagship.
+    static const QRegularExpression kNonFlagshipFamily(
+        QStringLiteral("(?:^|-)(?:exp|experimental|latest|it|thinking)(?:-|$)"));
 
     QList<Candidate> candidates;
     candidates.reserve(deduped.size());
@@ -218,7 +226,9 @@ QList<ModelInfo> classifyGeminiModels(const QList<OpenAIModelEntry> &entries,
         c.entry = e;
         c.lowerId = lower;
         const QRegularExpressionMatch m = kCanonical.match(lower);
-        if (m.hasMatch()) {
+        // "tier" is the model family: whatever follows the version (pro, flash, flash-lite,
+        // or any future codename). The newest version per family is the current one.
+        if (m.hasMatch() && !kNonFlagshipFamily.match(m.captured(3)).hasMatch()) {
             c.canonical = true;
             c.version = {m.captured(1).toInt(), m.captured(2).isEmpty() ? 0 : m.captured(2).toInt()};
             c.tier = m.captured(3);

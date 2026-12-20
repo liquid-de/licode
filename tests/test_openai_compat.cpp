@@ -928,6 +928,51 @@ void TestOpenAICompat::testGeminiModelClassification()
     QCOMPARE(codenames.size(), 2);
     QVERIFY(!codenames[0].legacy);
     QVERIFY(!codenames[1].legacy);
+
+    // Unknown future families: newest version per family is current, older ones are legacy.
+    const QList<ModelInfo> future = classifyGeminiModels(
+        {{QStringLiteral("gemini-4-argon"), QStringLiteral("Gemini 4 Argon")},
+         {QStringLiteral("gemini-4-carbon"), QStringLiteral("Gemini 4 Carbon")},
+         {QStringLiteral("gemini-3.5-argon"), QStringLiteral("Gemini 3.5 Argon")},
+         {QStringLiteral("gemini-3.8-flash"), QStringLiteral("Gemini 3.8 Flash")},
+         {QStringLiteral("gemini-3.7-flash"), QStringLiteral("Gemini 3.7 Flash")},
+         {QStringLiteral("gemini-5-neon-preview"), QStringLiteral("Gemini 5 Neon Preview")},
+         {QStringLiteral("gemini-5-flash-exp"), QStringLiteral("Gemini 5 Flash Exp")}},
+        googleUrl);
+    QMap<QString, bool> legacyById;
+    for (const ModelInfo &m : future)
+        legacyById.insert(m.value, m.legacy);
+    QVERIFY(!legacyById.value(QStringLiteral("gemini-4-argon")));
+    QVERIFY(!legacyById.value(QStringLiteral("gemini-4-carbon")));
+    QVERIFY(legacyById.value(QStringLiteral("gemini-3.5-argon")));
+    QVERIFY(!legacyById.value(QStringLiteral("gemini-3.8-flash")));
+    QVERIFY(legacyById.value(QStringLiteral("gemini-3.7-flash")));
+    QVERIFY(!legacyById.value(QStringLiteral("gemini-5-neon-preview")));
+    QVERIFY(legacyById.value(QStringLiteral("gemini-5-flash-exp")));
+
+    // Real IDs observed from the Google API.
+    const char *const realIds[] = {
+        "gemini-2.5-pro", "gemini-2.5-flash", "gemini-2.5-flash-lite", "gemini-flash-latest",
+        "gemini-3-flash-preview", "gemini-3.1-pro-preview", "gemini-3.1-flash-lite",
+        "gemini-3.5-flash", "gemini-3.5-flash-lite", "gemini-3.5-transcribe", "gemini-3.6-flash",
+        "gemini-3.7-flash", "gemini-3.8-flash", "gemini-4-argon", "gemini-4-carbon",
+        "gemini-4-hydrogen", "gemini-4-neon", "gemini-helium", "gemini-4-helium",
+        "gemini-nano-banana-3", "lyria-4", "genie-4", "gemma-4-31b-it"};
+    QList<OpenAIModelEntry> realEntries;
+    for (const char *id : realIds)
+        realEntries.append({QString::fromLatin1(id), QString()});
+    QMap<QString, bool> realLegacy;
+    for (const ModelInfo &m : classifyGeminiModels(realEntries, googleUrl))
+        realLegacy.insert(m.value, m.legacy);
+    for (const char *id : {"gemini-4-argon", "gemini-4-carbon", "gemini-4-hydrogen", "gemini-4-neon",
+                           "gemini-4-helium", "gemini-3.8-flash", "gemini-3.5-flash-lite",
+                           "gemini-3.1-pro-preview", "gemini-2.5-pro"})
+        QVERIFY2(!realLegacy.value(QString::fromLatin1(id), true), id);
+    for (const char *id : {"gemini-3.7-flash", "gemini-3.6-flash", "gemini-3.5-flash",
+                           "gemini-3-flash-preview", "gemini-3.1-flash-lite", "gemini-helium"})
+        QVERIFY2(realLegacy.value(QString::fromLatin1(id), false), id);
+    QVERIFY(!realLegacy.contains(QStringLiteral("gemini-3.5-transcribe")));
+    QVERIFY(!realLegacy.contains(QStringLiteral("lyria-4")));
 }
 
 QTEST_MAIN(TestOpenAICompat)
