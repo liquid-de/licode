@@ -69,11 +69,26 @@ QList<ApprovalOption> approvalOptions(const ClaudeApproval &a)
         return out;
     }
     if (a.tool == QLatin1String("ExitPlanMode")) {
-        out << ApprovalOption{QLatin1Char('y'), QStringLiteral("approve, continue in Manual"),
-                              ApprovalChoice::AllowAndSwitchMode, PermissionMode::Manual};
-        if (claudeInteractiveModeSupport(PermissionMode::AcceptEdits).supported)
-            out << ApprovalOption{QLatin1Char('a'), QStringLiteral("approve, continue in Accept edits"),
-                                  ApprovalChoice::AllowAndSwitchMode, PermissionMode::AcceptEdits};
+        // The mode the session was in before Plan comes first ('y'); the
+        // others keep a fixed key. Bypass is offered only when it was the
+        // mode before Plan.
+        struct Target { PermissionMode mode; QChar key; };
+        const Target targets[] = {{PermissionMode::Auto, QLatin1Char('a')},
+                                  {PermissionMode::AcceptEdits, QLatin1Char('e')},
+                                  {PermissionMode::Manual, QLatin1Char('m')},
+                                  {PermissionMode::Bypass, QLatin1Char('b')}};
+        PermissionMode first = a.modeBeforePlan.value_or(PermissionMode::Manual);
+        if (first == PermissionMode::Plan || !claudeInteractiveModeSupport(first).supported)
+            first = PermissionMode::Manual;
+        auto add = [&out](QChar key, PermissionMode mode) {
+            out << ApprovalOption{key, QStringLiteral("approve, continue in %1").arg(permissionModeTitle(mode)),
+                                  ApprovalChoice::AllowAndSwitchMode, mode};
+        };
+        add(QLatin1Char('y'), first);
+        for (const Target &t : targets) {
+            if (t.mode != first && t.mode != PermissionMode::Bypass && claudeInteractiveModeSupport(t.mode).supported)
+                add(t.key, t.mode);
+        }
         out << ApprovalOption{QLatin1Char('n'), QStringLiteral("keep planning"), ApprovalChoice::Deny,
                               PermissionMode::Manual};
         return out;

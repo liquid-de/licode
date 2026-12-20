@@ -434,6 +434,14 @@ pre.diff div, pre.hunk div { padding: 0 12px; white-space: pre-wrap; overflow-wr
 .add { background: var(--add-bg); }
 .del { background: var(--del-bg); }
 .plan { background: var(--code-bg); border-radius: 12px; padding: 4px 14px; }
+.plan-card { border-color: color-mix(in srgb, var(--accent) 45%, var(--hairline)); max-height: min(70vh, 760px); }
+.plan-card .approval-title .icon { color: var(--accent); }
+.plan-revise { flex: none; display: flex; gap: 8px; align-items: flex-end; padding-top: 10px; }
+.plan-feedback {
+  flex: 1; min-width: 0; resize: vertical; min-height: 38px; max-height: 160px; font: inherit; font-size: 13px;
+  background: var(--surface); color: var(--text); border: 1px solid var(--border); border-radius: 14px; padding: 7px 12px;
+}
+.plan-revise button { border-radius: 999px; padding: 5px 14px; flex: none; }
 .button-row { display: flex; gap: 8px; justify-content: flex-end; flex-wrap: wrap; margin-top: 14px; }
 .button-row.left { justify-content: flex-start; }
 

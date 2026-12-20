@@ -91,7 +91,8 @@ public:
     void start() override;
     bool sendPrompt(const QString &text, const QList<PromptAttachment> &attachments = {}) override;
     bool requestCompact(QString *error) override;
-    bool answer(const QString &requestId, ApprovalChoice choice, PermissionMode mode = PermissionMode::Manual, const QJsonArray &answers = {}) override;
+    bool answer(const QString &requestId, ApprovalChoice choice, PermissionMode mode = PermissionMode::Manual, const QJsonArray &answers = {},
+                const QString &message = {}) override;
     void interrupt() override;
     bool requestModel(const QString &value, QString *error) override;
     bool requestMode(PermissionMode mode, QString *error) override;

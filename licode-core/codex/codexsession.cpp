@@ -810,7 +810,8 @@ QList<Approval> CodexSession::openApprovals() const
     return out;
 }
 
-bool CodexSession::answer(const QString &requestId, ApprovalChoice choice, PermissionMode, const QJsonArray &answers)
+bool CodexSession::answer(const QString &requestId, ApprovalChoice choice, PermissionMode, const QJsonArray &answers,
+                          const QString &)
 {
     if (!m_open.contains(requestId) || m_state != State::Busy)
         return false; // closed already: a late answer is never sent

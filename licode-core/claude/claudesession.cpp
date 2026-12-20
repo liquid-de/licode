@@ -16,6 +16,9 @@ namespace {
 constexpr int kStderrTailLines = 20;
 const QString kInitId = QStringLiteral("licode-init");
 const QString kUserDenyMessage = QStringLiteral("The user denied this action in Licode.");
+const QString kUserDenyFeedbackPrefix = QStringLiteral("The user denied this action in Licode and said: ");
+const QString kPlanRevisePrefix = QStringLiteral(
+    "The user did not approve the plan and wants it revised. Stay in plan mode, update the plan, then present it again. The user said: ");
 const QString kStaleDenyMessage = QStringLiteral("Denied by Licode: the turn was interrupted.");
 
 QString str(const QJsonObject &o, const char *key)
@@ -570,6 +573,8 @@ void ClaudeSession::handleControlResponse(const QJsonObject &message)
                                                     : QJsonValue(QStringLiteral("default"))}});
         emit effortChanged(m_effort);
     } else {
+        if (p.mode == PermissionMode::Plan && m_mode != PermissionMode::Plan)
+            m_modeBeforePlan = m_mode;
         m_mode = p.mode;
         m_planExitTarget.reset();
         record(EventType::ModeChanged, {{QStringLiteral("mode"), permissionModeName(m_mode)},
@@ -605,6 +610,8 @@ void ClaudeSession::handleApprovalRequest(const QJsonObject &message)
     a.decisionReason = Redactor::redact(str(req, "decision_reason"));
     a.input = Redactor::redact(req.value(QStringLiteral("input"))).toObject();
     a.requiresUserInteraction = req.value(QStringLiteral("requires_user_interaction")).toBool();
+    if (a.tool == QLatin1String("ExitPlanMode"))
+        a.modeBeforePlan = m_modeBeforePlan;
     for (const QJsonValue &v : req.value(QStringLiteral("permission_suggestions")).toArray()) {
         const QJsonObject s = v.toObject();
         if (str(s, "type") == QLatin1String("setMode") && str(s, "destination") == QLatin1String("session")) {
@@ -623,7 +630,8 @@ void ClaudeSession::handleApprovalRequest(const QJsonObject &message)
     emit approvalRequested(a);
 }
 
-bool ClaudeSession::answer(const QString &requestId, ApprovalChoice choice, PermissionMode mode, const QJsonArray &answers)
+bool ClaudeSession::answer(const QString &requestId, ApprovalChoice choice, PermissionMode mode, const QJsonArray &answers,
+                           const QString &message)
 {
     if (!m_open.contains(requestId) || m_state != State::Busy)
         return false; // closed already: a late answer is never sent
@@ -642,7 +650,12 @@ bool ClaudeSession::answer(const QString &requestId, ApprovalChoice choice, Perm
 
     QJsonObject body;
     if (choice == ApprovalChoice::Deny) {
-        body = {{QStringLiteral("behavior"), QStringLiteral("deny")}, {QStringLiteral("message"), kUserDenyMessage}};
+        const QString feedback = message.trimmed();
+        body = {{QStringLiteral("behavior"), QStringLiteral("deny")},
+                {QStringLiteral("message"),
+                 feedback.isEmpty() ? kUserDenyMessage
+                                    : (a.tool == QLatin1String("ExitPlanMode") ? kPlanRevisePrefix : kUserDenyFeedbackPrefix)
+                         + feedback}};
         ++m_turnDenials;
         record(EventType::ApprovalDenied, {{QStringLiteral("request_id"), requestId},
                                            {QStringLiteral("tool"), a.tool},

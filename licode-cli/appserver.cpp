@@ -2631,7 +2631,11 @@ private:
         const QJsonArray answers = p.o.value(QStringLiteral("answers")).toArray();
         if (isQuestionRequest(*open) && *choice == ApprovalChoice::Allow && !questionAnswers(*open, answers))
             Params::bad(QStringLiteral("Provide a valid answer for each question"));
-        if (!s.agent->answer(requestId, option->choice, option->mode, answers))
+        // Feedback for the runtime, with a denial only (e.g. how to revise a plan).
+        const QString message = p.string("message", false, 20000);
+        if (!message.isEmpty() && option->choice != ApprovalChoice::Deny)
+            Params::bad(QStringLiteral("\"message\" is only accepted with \"deny\""));
+        if (!s.agent->answer(requestId, option->choice, option->mode, answers, message))
             Params::bad(QStringLiteral("Provide a valid answer for each question"));
         return QJsonObject{{QStringLiteral("decision"), approvalChoiceName(option->choice)}};
     }
