@@ -154,6 +154,21 @@ export const ATTACHMENT_LIMITS = {
   imageTypes: ['image/png', 'image/jpeg', 'image/gif', 'image/webp'],
 } as const;
 
+// The server's limits for `session/sideQuestion` (`/btw`).
+export const SIDE_QUESTION_LIMITS = {
+  questionChars: 32 * 1024,
+  responseChars: 256 * 1024,
+  history: 50,
+} as const;
+
+// `session/sideAnswer`: the answer to a side question, or why there is none.
+export interface SideAnswer {
+  session_id: string;
+  request_id: string;
+  text?: string;
+  error?: string;
+}
+
 // A file copied in a file manager, read by the main process for a paste.
 export interface ClipboardFile {
   name: string;
@@ -586,6 +601,7 @@ export const FORWARDED_NOTIFICATIONS: readonly string[] = [
   'session/cleared',
   'session/controlFailed',
   'session/usage',
+  'session/sideAnswer',
   'session/contextChanged',
   'approval/requested',
   'approval/closed',

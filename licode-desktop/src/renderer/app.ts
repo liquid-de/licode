@@ -53,6 +53,7 @@ import { TitleBar } from './titlebar';
 import { commandInput } from './promptcommands';
 import { finishDictation, dictationControl } from './dictation';
 import { hideTooltip, initTooltips } from './tooltip';
+import { parseBtw, SidePane } from './sidequestions';
 
 declare global {
   interface Window {
@@ -104,6 +105,8 @@ interface SessionUI {
   // Attachments of prompts sent but not yet seen as turn_started: their
   // pictures become the sent message's thumbnails.
   outgoing: PromptAttachment[][];
+  // The `/btw` pane: side questions beside the conversation, memory only.
+  side: SidePane;
 }
 
 const sessions = new Map<string, SessionUI>();
@@ -611,8 +614,10 @@ function registerSession(snap: SessionSnapshot): SessionUI {
       submittingDraft: false,
       attachments: [],
       outgoing: [],
+      side: sidePane(snap.session_id),
     });
     const ui = sessions.get(snap.session_id)!;
+    ui.side.setUnavailable(sideUnavailable(snap));
     for (const note of snap.capture_notes) notice(ui, 'info', `Diff baseline: ${note}`);
     if (snap.resumed_from) notice(ui, 'info', `Continuing ${snap.resumed_from} from your ${runtimeTitle(snap.runtime.name)} history. Licode works on a copy; the original session is not changed.`);
     void refreshChanges(ui);
@@ -620,6 +625,41 @@ function registerSession(snap: SessionSnapshot): SessionUI {
   }
   const ui = sessions.get(snap.session_id)!;
   return ui;
+}
+
+function sidePane(sessionId: string): SidePane {
+  return new SidePane({
+    ask: async (text, history) => {
+      const r = await call<{ request_id: string }>('session/sideQuestion', { session_id: sessionId, text, history });
+      return r.ok ? { ok: true, requestId: r.result.request_id } : { ok: false, error: errorText(r.error) };
+    },
+    openLink,
+    copy: copyText,
+    toggled: (open) => {
+      if (sessionId !== current) return;
+      layoutSidePane(sessions.get(sessionId));
+      // Room for the conversation first: the Session panel makes way.
+      const column = document.querySelector<HTMLElement>('#session-view > .session-column');
+      if (open && column && column.clientWidth < 520 && panelShown('details')) togglePanel('details');
+    },
+  });
+}
+
+// Why `/btw` can't be used in this session now, or ''.
+function sideUnavailable(snap: SessionSnapshot): string {
+  if (snap.runtime.name === 'codex') return 'Side questions are not available for Codex yet';
+  if (snap.state === 'ended') return `${runtimeTitle(snap.runtime.name)} has stopped`;
+  return '';
+}
+
+// Shows the current session's `/btw` pane beside the conversation, or hides it.
+function layoutSidePane(ui: SessionUI | undefined): void {
+  const view = $('#session-view');
+  for (const pane of Array.from(view.querySelectorAll(':scope > .side-pane'))) {
+    if (!ui || pane !== ui.side.el || !ui.side.open) pane.remove();
+  }
+  if (ui?.side.open && ui.side.el.parentElement !== view) view.appendChild(ui.side.el);
+  document.body.classList.toggle('side-pane-open', !!ui?.side.open);
 }
 
 function setBusyCursor(on: boolean): void {
@@ -1039,6 +1079,7 @@ function renderMain(): void {
   clear(view);
   renderDetails(ui);
   if (!ui) {
+    layoutSidePane(undefined);
     document.body.classList.remove('empty-chat');
     renderWelcome();
     return;
@@ -1055,7 +1096,8 @@ function renderMain(): void {
       ` · ${rt(ui)} ${s.runtime.version}${s.runtime.version_status === "unverified" ? " (not verified)" : ""} · restricted launch`,
     ),
   );
-  view.append(hero, ui.transcript, h('div', { id: 'approval-area' }), h('div', { id: 'composer', class: 'composer' }));
+  view.append(h('div', { class: 'session-column' }, hero, ui.transcript, h('div', { id: 'approval-area' }), h('div', { id: 'composer', class: 'composer' })));
+  layoutSidePane(ui);
   renderApproval(ui);
   renderComposer(ui);
   updateEmpty(ui);
@@ -1363,6 +1405,7 @@ function sessionActions(ui: SessionUI): MenuItem[] {
     { label: 'New child session…', icon: 'plus', run: () => void openProject(undefined, undefined, { parent_session_id: s.session_id, runtime: s.runtime.name }) },
     { label: 'Changes…', icon: 'diff', run: () => void openDiff(ui, 'session') },
     { label: 'Usage limits…', icon: 'gauge', run: () => void openSettings('usage') },
+    { label: ui.side.open ? 'Hide side questions' : 'Side questions (/btw)', icon: 'note', run: () => ui.side.toggle() },
   ];
   if (s.parent_session_id && sessions.has(s.parent_session_id)) {
     const parent = s.parent_session_id;
@@ -2087,6 +2130,9 @@ function promptCommands(snap?: SessionSnapshot): PromptCommand[] {
     { name: 'compact', description: 'Compact the current context' },
     { name: 'clear', description: 'Start a new conversation' },
   ];
+  if (snap && snap.runtime.name !== 'codex') {
+    commands.push({ name: 'btw', description: 'Ask a side question without interrupting', argument_hint: '<question>' });
+  }
   if (!snap || snap.modes.some((mode) => mode.mode === 'plan' && mode.available)) {
     commands.unshift({ name: 'plan', description: 'Switch to Plan mode' });
   }
@@ -2335,6 +2381,18 @@ function renderComposer(ui: SessionUI): void {
       if (!text.trim() && !files.length) {
         const next = ui.promptQueue.find((prompt) => prompt !== ui.sendingPrompt);
         if (now && next) void sendQueuedPromptNow(ui, next);
+        return;
+      }
+      const side = files.length ? null : parseBtw(text);
+      if (side !== null) {
+        // A side question: answered beside the conversation, never queued.
+        ui.draft = '';
+        if (active) {
+          active.value = '';
+          active.dispatchEvent(new Event('input'));
+        }
+        ui.side.show(!side);
+        if (side) void ui.side.ask(side);
         return;
       }
       const prompt = { text, attachments: files };
@@ -4771,6 +4829,7 @@ function onNotification(n: Notification): void {
       break;
     case 'session/updated':
       ui.snap = p.session as SessionSnapshot;
+      ui.side.setUnavailable(sideUnavailable(ui.snap));
       if (ui.snap.runtime.name === 'claude' && ui.snap.models_reported && ui.snap.models.length) {
         claudeModels = ui.snap.models;
       }
@@ -4823,6 +4882,7 @@ function onNotification(n: Notification): void {
       break;
     case 'session/ended': {
       finishActivity(ui);
+      ui.side.failPending(`${rt(ui)} stopped before answering`);
       ui.approvals = [];
       ui.response?.classList.add('done');
       const tail: string[] = Array.isArray(p.stderr_tail) ? p.stderr_tail : [];
@@ -4837,6 +4897,7 @@ function onNotification(n: Notification): void {
       break;
     }
     case 'session/cleared':
+      ui.side.reset();
       ui.title = '';
       ui.promptSuggestion = '';
       renderSidebar();
@@ -4855,6 +4916,10 @@ function onNotification(n: Notification): void {
     case 'session/contextChanged':
       // The branch or the memory folder changed.
       void refreshContext(ui);
+      break;
+    case 'session/sideAnswer':
+      ui.side.answer(String(p.request_id ?? ''), typeof p.text === 'string' ? p.text : undefined,
+        typeof p.error === 'string' ? p.error : undefined);
       break;
     case 'session/controlFailed':
       notice(ui, 'error', `${rt(ui)} refused: ${String(p.message ?? '')}`);

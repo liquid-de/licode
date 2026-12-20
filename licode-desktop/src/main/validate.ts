@@ -6,9 +6,9 @@
 // parameters with the listed types, and project folders only when the
 // person chose them in a native dialog or on the command line.
 
-import { ATTACHMENT_LIMITS } from '../shared/protocol';
+import { ATTACHMENT_LIMITS, SIDE_QUESTION_LIMITS } from '../shared/protocol';
 
-type FieldType = 'string' | 'boolean' | 'integer' | 'string-or-null' | 'attachments' | 'answers' | 'import-skills' | 'import-commands';
+type FieldType = 'string' | 'boolean' | 'integer' | 'string-or-null' | 'attachments' | 'answers' | 'side-history' | 'import-skills' | 'import-commands';
 
 interface Field {
   type: FieldType;
@@ -144,6 +144,11 @@ export const BRIDGE_METHODS: Record<string, Record<string, Field>> = {
   'session/setEffort': { session_id: SESSION_ID, effort: { type: 'string-or-null', required: true, values: EFFORTS } },
   'session/compact': { session_id: SESSION_ID },
   'session/requestUsage': { session_id: SESSION_ID },
+  'session/sideQuestion': {
+    session_id: SESSION_ID,
+    text: { type: 'string', required: true, max: SIDE_QUESTION_LIMITS.questionChars },
+    history: { type: 'side-history' },
+  },
   'runtime/requestUsage': { runtime: { type: 'string', required: true, values: RUNTIMES } },
   'turn/start': {
     session_id: SESSION_ID,
@@ -234,6 +239,19 @@ function validateImportSkills(value: unknown): Record<string, unknown>[] {
   });
 }
 
+// Earlier `/btw` questions and answers, sent back as context.
+function validateSideHistory(value: unknown): { question: string; response: string }[] {
+  if (!Array.isArray(value) || value.length > SIDE_QUESTION_LIMITS.history) throw new BridgeRejection('Invalid side question history');
+  return value.map((item: unknown) => {
+    if (!isPlainObject(item) || Object.keys(item).length !== 2) throw new BridgeRejection('Invalid side question history');
+    const { question, response } = item;
+    if (typeof question !== 'string' || question.length > SIDE_QUESTION_LIMITS.questionChars
+        || typeof response !== 'string' || response.length > SIDE_QUESTION_LIMITS.responseChars)
+      throw new BridgeRejection('Invalid side question history');
+    return { question, response };
+  });
+}
+
 function validateImportCommands(value: unknown): Record<string, unknown>[] {
   if (!Array.isArray(value)) throw new BridgeRejection('"commands" must be a list');
   if (value.length > 200) throw new BridgeRejection('too many commands to import');
@@ -300,6 +318,9 @@ export function validateRequest(
             !(typeof item === 'number' && Number.isSafeInteger(item) && item >= 0))))
           throw new BridgeRejection('Invalid question answers');
         break;
+      case 'side-history':
+        out[key] = validateSideHistory(value);
+        continue;
       case 'attachments':
         out[key] = validateAttachments(value);
         continue;

@@ -545,7 +545,9 @@ void ClaudeSession::handleControlResponse(const QJsonObject &message)
     const Pending p = m_pending.take(id);
     if (str(resp, "subtype") != QLatin1String("success")) {
         const QString error = Redactor::redact(str(resp, "error")).left(300);
-        if (p.kind == QLatin1String("usage")) {
+        if (p.kind == QLatin1String("side")) {
+            emit sideQuestionFailed(p.value, error.isEmpty() ? QStringLiteral("Claude Code could not answer the side question") : error);
+        } else if (p.kind == QLatin1String("usage")) {
             emit controlFailed(QStringLiteral("Claude Code could not fetch usage: %1")
                                    .arg(error.isEmpty() ? QStringLiteral("no reason given") : error));
         } else {
@@ -555,7 +557,14 @@ void ClaudeSession::handleControlResponse(const QJsonObject &message)
         return;
     }
     const QJsonObject body = resp.value(QStringLiteral("response")).toObject();
-    if (p.kind == QLatin1String("usage")) {
+    if (p.kind == QLatin1String("side")) {
+        const QString answer = Redactor::redact(str(body, "response")).trimmed();
+        // "synthetic" marks Claude's own placeholder when it had no answer.
+        if (answer.isEmpty() || body.value(QStringLiteral("synthetic")).toBool())
+            emit sideQuestionFailed(p.value, answer.isEmpty() ? QStringLiteral("Claude Code gave no answer") : answer);
+        else
+            emit sideQuestionAnswered(p.value, answer);
+    } else if (p.kind == QLatin1String("usage")) {
         emit usageReceived(parseUsageReport(body));
     } else if (p.kind == QLatin1String("model")) {
         const QString reported = str(body, "model");
@@ -853,6 +862,47 @@ bool ClaudeSession::requestUsage(QString *error)
     return true;
 }
 
+bool ClaudeSession::askSideQuestion(const QString &id, const QString &question, const QList<SideExchange> &history,
+                                    QString *error)
+{
+    auto refuse = [error](const QString &why) {
+        if (error)
+            *error = why;
+        return false;
+    };
+    if (m_state != State::Idle && m_state != State::Busy)
+        return refuse(m_state == State::Ended ? QStringLiteral("Claude Code is not running")
+                                              : QStringLiteral("side questions need a running conversation"));
+    for (const Pending &p : m_pending) {
+        if (p.kind == QLatin1String("side"))
+            return refuse(QStringLiteral("a side question is already being answered"));
+    }
+    QJsonArray past;
+    for (const SideExchange &e : history)
+        past.append(QJsonObject{{QStringLiteral("question"), e.question}, {QStringLiteral("response"), e.response}});
+    const QString controlId = QStringLiteral("licode-side-%1").arg(m_nextId++);
+    m_pending.insert(controlId, {QStringLiteral("side"), id, PermissionMode::Manual, std::nullopt});
+    // Claude answers from the conversation's context with no tools, during
+    // a turn too, and keeps nothing of it (Verified, 2.1.353).
+    sendControl(controlId, {{QStringLiteral("subtype"), QStringLiteral("side_question")},
+                            {QStringLiteral("question"), question},
+                            {QStringLiteral("history"), past}});
+    return true;
+}
+
+void ClaudeSession::failSideQuestions(const QString &message)
+{
+    for (auto it = m_pending.begin(); it != m_pending.end();) {
+        if (it->kind == QLatin1String("side")) {
+            const QString id = it->value;
+            it = m_pending.erase(it);
+            emit sideQuestionFailed(id, message);
+        } else {
+            ++it;
+        }
+    }
+}
+
 void ClaudeSession::finishTurn(const QJsonObject &result)
 {
     m_interruptTimer.stop();
@@ -995,6 +1045,7 @@ void ClaudeSession::endSession(int exitCode, const QString &message)
     m_killTimer.stop();
     closeApprovals(QStringLiteral("runtime_exited"));
     m_state = State::Ended;
+    failSideQuestions(QStringLiteral("Claude Code stopped before answering"));
     emit ended(exitCode, message);
 }
 

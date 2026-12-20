@@ -92,6 +92,9 @@ enum class AccountRequest { Usage, Models };
 
 constexpr qsizetype kMaxLineBytes = 16 * 1024 * 1024;
 constexpr qsizetype kMaxPromptChars = 1024 * 1024;
+constexpr qsizetype kMaxSideQuestionChars = 32 * 1024;
+constexpr qsizetype kMaxSideResponseChars = 256 * 1024;
+constexpr qsizetype kMaxSideHistory = 50;
 
 int g_signalPipe[2] = {-1, -1};
 
@@ -1151,6 +1154,8 @@ private:
             return sessionCompact(p);
         if (m == QLatin1String("session/requestUsage"))
             return sessionRequestUsage(p);
+        if (m == QLatin1String("session/sideQuestion"))
+            return sessionSideQuestion(p);
         if (m == QLatin1String("turn/start"))
             return turnStart(p);
         if (m == QLatin1String("turn/interrupt"))
@@ -2248,6 +2253,16 @@ private:
             notify(QStringLiteral("session/controlFailed"),
                    {{QStringLiteral("session_id"), id}, {QStringLiteral("message"), message}});
         });
+        connect(c, &AgentSession::sideQuestionAnswered, this, [this, id](const QString &requestId, const QString &answer) {
+            notify(QStringLiteral("session/sideAnswer"), {{QStringLiteral("session_id"), id},
+                                                          {QStringLiteral("request_id"), requestId},
+                                                          {QStringLiteral("text"), answer}});
+        });
+        connect(c, &AgentSession::sideQuestionFailed, this, [this, id](const QString &requestId, const QString &message) {
+            notify(QStringLiteral("session/sideAnswer"), {{QStringLiteral("session_id"), id},
+                                                          {QStringLiteral("request_id"), requestId},
+                                                          {QStringLiteral("error"), message}});
+        });
         connect(c, &AgentSession::ended, this, [this, find, id](int code, const QString &message) {
             cancelSessionChange(id);
             ServerSession *s = find();
@@ -2769,6 +2784,36 @@ private:
         return QJsonObject{{QStringLiteral("requested"), true}};
     }
 
+    // `/btw`: a question about the conversation that does not join it. The
+    // client keeps the earlier side questions and sends them as `history`.
+    QJsonValue sessionSideQuestion(const Params &p)
+    {
+        ServerSession &s = session(p);
+        const QString text = p.string("text", true, kMaxSideQuestionChars);
+        if (text.trimmed().isEmpty())
+            Params::bad(QStringLiteral("\"text\" is empty"));
+        QList<SideExchange> history;
+        const QJsonValue h = p.o.value(QStringLiteral("history"));
+        if (!h.isUndefined() && !h.isNull()) {
+            if (!h.isArray() || h.toArray().size() > kMaxSideHistory)
+                Params::bad(QStringLiteral("\"history\" must be a list of at most %1 entries").arg(kMaxSideHistory));
+            for (const QJsonValue &v : h.toArray()) {
+                const QJsonObject e = v.toObject();
+                const QJsonValue q = e.value(QStringLiteral("question"));
+                const QJsonValue r = e.value(QStringLiteral("response"));
+                if (!v.isObject() || e.size() != 2 || !q.isString() || !r.isString()
+                    || q.toString().size() > kMaxSideQuestionChars || r.toString().size() > kMaxSideResponseChars)
+                    Params::bad(QStringLiteral("a \"history\" entry must be {question, response} strings"));
+                history.append({q.toString(), r.toString()});
+            }
+        }
+        const QString requestId = QStringLiteral("side-%1").arg(++m_nextSideQuestion);
+        QString why;
+        if (!liveAgent(s).askSideQuestion(requestId, text, history, &why))
+            throw wrongState(QStringLiteral("side_question_unavailable"), why);
+        return QJsonObject{{QStringLiteral("request_id"), requestId}};
+    }
+
     QJsonValue turnStart(const Params &p)
     {
         ServerSession &s = session(p);
@@ -3200,6 +3245,7 @@ private:
     bool m_outputBroken = false;
     int m_exitCode = ExitSuccess;
     int m_nextSession = 1;
+    qint64 m_nextSideQuestion = 0;
     int m_nextChat = 0;
     std::map<QString, std::unique_ptr<ServerSession>> m_sessions;
     std::optional<SessionChange> m_sessionChange;

@@ -141,6 +141,8 @@ private Q_SLOTS:
     void testConfigPersistenceAndRedaction();
     void testSseStreamingAndToolCallAssembly();
     void testMultiTurnToolLoopAndPermissions();
+    void testSideQuestionMessages();
+    void testSideQuestionDuringTurn();
     void testOllamaManagerListPullCancelDelete();
     void testHeadlessLocalCli();
     void testGeminiUsageTracker();
@@ -429,6 +431,137 @@ void TestOpenAICompat::testMultiTurnToolLoopAndPermissions()
     QVERIFY(edited.open(QIODevice::ReadOnly));
     QCOMPARE(QString::fromUtf8(edited.readAll()), QStringLiteral("edited line\n"));
 
+    session.stop();
+}
+
+void TestOpenAICompat::testSideQuestionMessages()
+{
+    // A turn stopped half-way through a tool round: the call has no result yet.
+    const QJsonArray conversation{
+        QJsonObject{{QStringLiteral("role"), QStringLiteral("user")}, {QStringLiteral("content"), QStringLiteral("Read a.txt")}},
+        QJsonObject{{QStringLiteral("role"), QStringLiteral("assistant")}, {QStringLiteral("content"), QJsonValue::Null},
+                    {QStringLiteral("tool_calls"), QJsonArray{QJsonObject{
+                         {QStringLiteral("id"), QStringLiteral("c1")}, {QStringLiteral("type"), QStringLiteral("function")},
+                         {QStringLiteral("function"), QJsonObject{{QStringLiteral("name"), QStringLiteral("read_file")},
+                                                                 {QStringLiteral("arguments"), QStringLiteral("{\"path\":\"a.txt\"}")}}}}}}},
+        QJsonObject{{QStringLiteral("role"), QStringLiteral("tool")}, {QStringLiteral("tool_call_id"), QStringLiteral("c1")},
+                    {QStringLiteral("content"), QStringLiteral("alpha")}},
+        QJsonObject{{QStringLiteral("role"), QStringLiteral("assistant")}, {QStringLiteral("content"), QStringLiteral("Now b.")},
+                    {QStringLiteral("tool_calls"), QJsonArray{QJsonObject{
+                         {QStringLiteral("id"), QStringLiteral("c2")}, {QStringLiteral("type"), QStringLiteral("function")},
+                         {QStringLiteral("function"), QJsonObject{{QStringLiteral("name"), QStringLiteral("read_file")},
+                                                                 {QStringLiteral("arguments"), QStringLiteral("{\"path\":\"b.txt\"}")}}}}}}},
+    };
+    const QJsonArray out = sideQuestionMessages(QStringLiteral("Be terse."), conversation,
+                                                {{QStringLiteral("Earlier?"), QStringLiteral("Earlier answer.")}},
+                                                QStringLiteral("What did a.txt say?"));
+    QCOMPARE(out.size(), 6);
+    const QJsonObject sys = out.at(0).toObject();
+    QCOMPARE(sys.value(QStringLiteral("role")).toString(), QStringLiteral("system"));
+    QVERIFY(sys.value(QStringLiteral("content")).toString().startsWith(QStringLiteral("Be terse.\n\n")));
+    QVERIFY(sys.value(QStringLiteral("content")).toString().contains(QStringLiteral("side question")));
+    QCOMPARE(out.at(1).toObject().value(QStringLiteral("content")).toString(), QStringLiteral("Read a.txt"));
+    // Calls, results and text of one assistant stretch become one text turn.
+    QCOMPARE(out.at(2).toObject().value(QStringLiteral("role")).toString(), QStringLiteral("assistant"));
+    QCOMPARE(out.at(2).toObject().value(QStringLiteral("content")).toString(),
+             QStringLiteral("[Called read_file {\"path\":\"a.txt\"}]\n\n[Result of read_file]\nalpha\n\nNow b.\n"
+                            "[Called read_file {\"path\":\"b.txt\"}]"));
+    QCOMPARE(out.at(3).toObject(), (QJsonObject{{QStringLiteral("role"), QStringLiteral("user")}, {QStringLiteral("content"), QStringLiteral("Earlier?")}}));
+    QCOMPARE(out.at(4).toObject(), (QJsonObject{{QStringLiteral("role"), QStringLiteral("assistant")}, {QStringLiteral("content"), QStringLiteral("Earlier answer.")}}));
+    QCOMPARE(out.at(5).toObject(), (QJsonObject{{QStringLiteral("role"), QStringLiteral("user")}, {QStringLiteral("content"), QStringLiteral("What did a.txt say?")}}));
+    for (const QJsonValue &v : out) {
+        const QJsonObject m = v.toObject();
+        QVERIFY(m.value(QStringLiteral("role")).toString() != QLatin1String("tool"));
+        QVERIFY(!m.contains(QStringLiteral("tool_calls")));
+    }
+}
+
+void TestOpenAICompat::testSideQuestionDuringTurn()
+{
+    QTemporaryDir ws;
+    QVERIFY(ws.isValid());
+    MockHttpServer server;
+    QVERIFY(server.start());
+    QList<QJsonObject> sideBodies;
+    QList<QJsonObject> mainBodies;
+    server.handler = [&](const MockHttpServer::Request &req, QTcpSocket *sock) {
+        if (req.path == QByteArrayLiteral("/api/tags")) {
+            MockHttpServer::sendJson(sock, 200, QJsonObject{{QStringLiteral("models"), QJsonArray{
+                QJsonObject{{QStringLiteral("name"), QStringLiteral("qwen2.5-coder:7b")}, {QStringLiteral("size"), 4700000000.0}}}}});
+            return;
+        }
+        if (req.path != QByteArrayLiteral("/v1/chat/completions")) {
+            MockHttpServer::sendJson(sock, 404, {{QStringLiteral("error"), QStringLiteral("not found")}});
+            return;
+        }
+        const QJsonObject body = QJsonDocument::fromJson(req.body).object();
+        if (!body.contains(QStringLiteral("tools"))) {
+            sideBodies << body;
+            MockHttpServer::sendSse(sock, {
+                QByteArrayLiteral("data: {\"choices\":[{\"delta\":{\"content\":\"It is writing x.txt.\"},\"finish_reason\":\"stop\"}]}\n\n"),
+                QByteArrayLiteral("data: [DONE]\n\n"),
+            });
+            return;
+        }
+        mainBodies << body;
+        if (mainBodies.size() == 1) {
+            MockHttpServer::sendSse(sock, {
+                QByteArrayLiteral("data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_w1\",\"type\":\"function\",\"function\":{\"name\":\"write_file\",\"arguments\":\"{\\\"path\\\":\\\"x.txt\\\",\\\"content\\\":\\\"x\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n"),
+                QByteArrayLiteral("data: [DONE]\n\n"),
+            });
+        } else {
+            MockHttpServer::sendSse(sock, {
+                QByteArrayLiteral("data: {\"choices\":[{\"delta\":{\"content\":\"OK.\"},\"finish_reason\":\"stop\"}]}\n\n"),
+                QByteArrayLiteral("data: [DONE]\n\n"),
+            });
+        }
+    };
+
+    OpenAICompatOptions opts;
+    opts.runtime = Runtime::Local;
+    opts.workingDirectory = ws.path();
+    opts.mode = PermissionMode::Manual;
+    opts.model = QStringLiteral("qwen2.5-coder:7b");
+    opts.localBackend = QStringLiteral("ollama");
+    opts.ollamaUrl = server.baseUrl();
+    opts.baseUrl = server.baseUrl(QStringLiteral("/v1"));
+    OpenAICompatSession session(opts);
+    QSignalSpy readySpy(&session, &AgentSession::ready);
+    QSignalSpy approvalSpy(&session, &AgentSession::approvalRequested);
+    QSignalSpy finishedSpy(&session, &AgentSession::turnFinished);
+    QSignalSpy answeredSpy(&session, &AgentSession::sideQuestionAnswered);
+    QSignalSpy failedSpy(&session, &AgentSession::sideQuestionFailed);
+    session.start();
+    QVERIFY(readySpy.wait(5000));
+
+    // The turn waits on an approval while the side question is answered.
+    QVERIFY(session.sendPrompt(QStringLiteral("Write x.txt")));
+    QVERIFY(approvalSpy.wait(5000));
+    QCOMPARE(session.state(), AgentSession::State::Busy);
+    QString err;
+    QVERIFY(session.askSideQuestion(QStringLiteral("s1"), QStringLiteral("What are you doing?"), {}, &err));
+    QVERIFY(!session.askSideQuestion(QStringLiteral("s2"), QStringLiteral("Again?"), {}, &err));
+    QVERIFY(err.contains(QStringLiteral("already")));
+    QVERIFY(answeredSpy.wait(5000));
+    QCOMPARE(answeredSpy.first().at(0).toString(), QStringLiteral("s1"));
+    QCOMPARE(answeredSpy.first().at(1).toString(), QStringLiteral("It is writing x.txt."));
+    QCOMPARE(failedSpy.count(), 0);
+    QCOMPARE(sideBodies.size(), 1);
+    const QJsonArray sideMessages = sideBodies.first().value(QStringLiteral("messages")).toArray();
+    QCOMPARE(sideMessages.last().toObject().value(QStringLiteral("content")).toString(), QStringLiteral("What are you doing?"));
+    QVERIFY(QJsonDocument(sideMessages).toJson().contains("[Called write_file"));
+
+    // The turn goes on, and the side question never joins the conversation.
+    const Approval req = qvariant_cast<Approval>(approvalSpy.takeFirst().at(0));
+    QVERIFY(session.answer(req.requestId, ApprovalChoice::Deny));
+    QVERIFY(finishedSpy.wait(5000));
+    QVERIFY(session.sendPrompt(QStringLiteral("Next")));
+    QVERIFY(finishedSpy.wait(5000));
+    const QByteArray last = QJsonDocument(mainBodies.last()).toJson();
+    QVERIFY(!last.contains("What are you doing?"));
+    QVERIFY(!last.contains("It is writing x.txt."));
+    for (const Event &e : session.record().events())
+        QVERIFY(!QJsonDocument(e.data).toJson().contains("What are you doing?"));
     session.stop();
 }
 

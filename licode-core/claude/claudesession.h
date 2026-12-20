@@ -74,6 +74,9 @@ public:
     // Works between turns, and during a turn when Claude advertises
     // `get_usage_detached_v1`. Emits `usageReceived` or `controlFailed`.
     bool requestUsage(QString *error) override;
+    // Claude's `side_question` control request, between turns or during one.
+    bool askSideQuestion(const QString &id, const QString &question, const QList<SideExchange> &history,
+                         QString *error) override;
     // Closes stdin and stops the runtime.
     void stop() override;
 
@@ -93,7 +96,7 @@ public:
 
 private:
     struct Pending {
-        QString kind; // "model", "mode", "effort"
+        QString kind; // "model", "mode", "effort", "usage", "side" (value: the caller's id)
         QString value;
         PermissionMode mode = PermissionMode::Manual;
         std::optional<ReasoningEffort> effort;
@@ -110,6 +113,7 @@ private:
     void handleApprovalRequest(const QJsonObject &message);
     void finishTurn(const QJsonObject &result);
     void closeApprovals(const QString &reason);
+    void failSideQuestions(const QString &message);
     void record(EventType type, QJsonObject data);
     void send(const QJsonObject &message);
     void sendControl(const QString &id, const QJsonObject &request);

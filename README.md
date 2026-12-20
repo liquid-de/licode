@@ -231,6 +231,17 @@ Approval cards answer with the mouse or `y`, `n` and `a`. **Developer mode**
 (in the sidebar's Settings menu, or Settings → General) adds an Events view
 with the redacted event stream, including raw runtime lines.
 
+**Side questions:** type `/btw <question>` in the composer, during a turn or
+between turns, to ask about the work without interrupting it. The answer
+appears in a small chat beside the conversation (with its own microphone
+button), and follow-up side questions get the earlier ones as context. Answers
+use the conversation so far and run no tools. They are not added to the
+conversation and are not saved. `/btw` alone, or **Side questions** in the
+session menu, opens the pane; Esc closes it. Claude Code answers with its own
+`/btw` (`side_question`, verified with Claude Code 2.1.353). Gemini and local models
+answer in a separate request with a text copy of the conversation. Codex does not
+support side questions yet.
+
 The window draws its own title bar the way KDE's Aurorae decoration draws
 other windows' title bars: the theme's height, background, title colours and
 button images and places, KDE's title font, and the button order and Button

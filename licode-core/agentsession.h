@@ -157,6 +157,13 @@ struct PromptAttachment {
     qint64 bytes = 0;  // decoded size
 };
 
+// An earlier side question and its answer (`/btw`), sent back as context for
+// the next one. Never part of the conversation itself.
+struct SideExchange {
+    QString question;
+    QString response;
+};
+
 // What events record about an attachment: never its contents.
 QJsonObject attachmentSummary(const PromptAttachment &attachment);
 QJsonArray attachmentSummaries(const QList<PromptAttachment> &attachments);
@@ -204,6 +211,19 @@ public:
     virtual void setBypassPermissionsAllowed(bool allowed) = 0;
     virtual bool requestEffort(std::optional<ReasoningEffort> effort, QString *error) = 0;
     virtual bool requestUsage(QString *error) = 0;
+    // Idle or Busy: asks a quick question about the conversation without
+    // adding it (`/btw`). No tools, nothing recorded, one at a time. The
+    // answer arrives as sideQuestionAnswered or sideQuestionFailed with `id`.
+    virtual bool askSideQuestion(const QString &id, const QString &question, const QList<SideExchange> &history,
+                                 QString *error)
+    {
+        Q_UNUSED(id)
+        Q_UNUSED(question)
+        Q_UNUSED(history)
+        if (error)
+            *error = QStringLiteral("side questions are not supported by %1 yet").arg(runtimeTitle(runtime()));
+        return false;
+    }
     virtual void stop() = 0;
 
     virtual State state() const = 0;
@@ -247,6 +267,9 @@ Q_SIGNALS:
     void usageReceived(const licode::UsageReport &report);
     // A model, mode or effort change the runtime refused, or a failed control request.
     void controlFailed(const QString &message);
+    // The answer to askSideQuestion, redacted.
+    void sideQuestionAnswered(const QString &id, const QString &answer);
+    void sideQuestionFailed(const QString &id, const QString &message);
     // The runtime is gone. `exitCode` follows the headless codes: 5 for a
     // failed start or handshake, 6 for a mode not preserved, 1 otherwise.
     void ended(int exitCode, const QString &message);
