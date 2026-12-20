@@ -93,12 +93,32 @@ std::optional<QJsonObject> questionAnswers(const Approval &a, const QJsonArray &
 
 QString runtimeName(Runtime runtime)
 {
-    return runtime == Runtime::Codex ? QStringLiteral("codex") : QStringLiteral("claude");
+    switch (runtime) {
+    case Runtime::Claude:
+        return QStringLiteral("claude");
+    case Runtime::Codex:
+        return QStringLiteral("codex");
+    case Runtime::Gemini:
+        return QStringLiteral("gemini");
+    case Runtime::Local:
+        return QStringLiteral("local");
+    }
+    return QStringLiteral("claude");
 }
 
 QString runtimeTitle(Runtime runtime)
 {
-    return runtime == Runtime::Codex ? QStringLiteral("Codex") : QStringLiteral("Claude Code");
+    switch (runtime) {
+    case Runtime::Claude:
+        return QStringLiteral("Claude Code");
+    case Runtime::Codex:
+        return QStringLiteral("Codex");
+    case Runtime::Gemini:
+        return QStringLiteral("Gemini");
+    case Runtime::Local:
+        return QStringLiteral("Local Models");
+    }
+    return QStringLiteral("Claude Code");
 }
 
 std::optional<Runtime> parseRuntime(const QString &name)
@@ -107,12 +127,16 @@ std::optional<Runtime> parseRuntime(const QString &name)
         return Runtime::Claude;
     if (name == QLatin1String("codex"))
         return Runtime::Codex;
+    if (name == QLatin1String("gemini"))
+        return Runtime::Gemini;
+    if (name == QLatin1String("local") || name == QLatin1String("ollama") || name == QLatin1String("open-webui"))
+        return Runtime::Local;
     return std::nullopt;
 }
 
 QList<Runtime> allRuntimes()
 {
-    return {Runtime::Claude, Runtime::Codex};
+    return {Runtime::Claude, Runtime::Codex, Runtime::Gemini, Runtime::Local};
 }
 
 QualifiedModel splitQualifiedModel(const QString &value)

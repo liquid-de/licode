@@ -31,6 +31,12 @@ add_library(licode-core STATIC
     codex/codexprobe.cpp codex/codexprobe.h
     codex/codexhome.cpp codex/codexhome.h
     codex/codexsession.cpp codex/codexsession.h
+    openai/openaicompatclient.cpp openai/openaicompatclient.h
+    openai/openterminalexecutor.cpp openai/openterminalexecutor.h
+    openai/openaicompatession.cpp openai/openaicompatession.h
+    openai/geminiusagetracker.cpp openai/geminiusagetracker.h
+    local/ollamamanager.cpp local/ollamamanager.h
+    skillsstore.cpp skillsstore.h
     import/runtimestores.cpp import/runtimestores.h
     diff/gitreader.cpp diff/gitreader.h
     diff/textdiff.cpp diff/textdiff.h
@@ -38,4 +44,4 @@ add_library(licode-core STATIC
     diff/diffjson.cpp diff/diffjson.h
 )
 target_include_directories(licode-core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})
-target_link_libraries(licode-core PUBLIC Qt6::Core)
+target_link_libraries(licode-core PUBLIC Qt6::Core Qt6::Network)

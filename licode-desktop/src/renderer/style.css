@@ -90,10 +90,10 @@ button.danger:hover:not(:disabled) { background: color-mix(in srgb, #fff 10%, va
 button.danger-outline { color: var(--danger); }
 button.small { padding: 3px 10px; font-size: 12px; border-radius: 8px; }
 :focus-visible { outline: 2px solid color-mix(in srgb, var(--accent) 70%, transparent); outline-offset: 1px; }
-select, input[type="text"], input[type="number"], input[type="search"], textarea {
+select, input[type="text"], input[type="password"], input[type="number"], input[type="search"], textarea {
   background: var(--surface); border: 1px solid var(--hairline); border-radius: 10px; padding: 6px 10px;
 }
-input[type="text"]:focus, input[type="number"]:focus, input[type="search"]:focus { outline: none; border-color: var(--border-strong); }
+input[type="text"]:focus, input[type="password"]:focus, input[type="number"]:focus, input[type="search"]:focus { outline: none; border-color: var(--border-strong); }
 code, pre, kbd { font-family: var(--mono); }
 kbd { border: 1px solid currentColor; border-radius: 4px; padding: 0 4px; opacity: 0.7; font-size: 0.78em; }
 .muted { color: var(--muted); }
@@ -581,7 +581,8 @@ dialog::backdrop { background: rgb(0 0 0 / 0.35); backdrop-filter: blur(2px); }
 .dialog-body label { display: block; }
 .dialog-body label.setting-row, .dialog-body label.toggle { display: flex; }
 .row { display: flex; gap: 8px; align-items: center; margin: 6px 0; }
-.row input[type="text"] { flex: 1; }
+.row input[type="text"], .row input[type="password"] { flex: 1; }
+.row select { flex: 1; }
 .row label { flex: 1; }
 .toggle { display: flex; align-items: center; gap: 8px; }
 .setting-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 4px 0; }
@@ -782,3 +783,82 @@ dialog.editor .dialog-body { flex: 1; min-height: 0; display: flex; flex-directi
 .question-option:has(input:checked) { border-color: var(--accent); }
 .question-option input { margin-top: 3px; flex: none; }
 .question-custom { width: 100%; background: var(--surface); color: var(--text); border: 1px solid var(--border); border-radius: 6px; padding: 7px 9px; }
+
+/* Monochrome model icons (e.g. Ollama) adapt to dark mode. */
+@media (prefers-color-scheme: dark) {
+  .model-icon-mono { filter: invert(1); }
+}
+
+/* Settings -> Models tab */
+.settings-divider { border: 0; border-top: 1px solid var(--hairline); margin: 18px 0; }
+.models-subheading { font-size: 12.5px; font-weight: 600; color: var(--muted); margin: 14px 0 6px; }
+.model-field-group { margin: 6px 0; }
+.model-field-group[hidden] { display: none; }
+.open-terminal-details {
+  margin: 10px 0;
+  padding: 8px 10px;
+  background: var(--surface);
+  border: 1px solid var(--hairline);
+  border-radius: 12px;
+}
+.open-terminal-details > summary { cursor: pointer; font-size: 12.5px; font-weight: 500; }
+.open-terminal-details[open] > summary { margin-bottom: 8px; }
+.local-models-list { display: flex; flex-direction: column; gap: 6px; margin: 8px 0; }
+.local-model-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 10px;
+  background: var(--surface);
+  border: 1px solid var(--hairline);
+  border-radius: 12px;
+}
+.local-model-head { display: flex; align-items: center; gap: 10px; }
+.local-model-info { flex: 1; min-width: 0; }
+.local-model-name { font-weight: 500; font-size: 13px; overflow-wrap: anywhere; }
+.local-model-actions { display: flex; align-items: center; gap: 6px; flex: none; }
+.local-pulls-list { display: flex; flex-direction: column; gap: 6px; margin: 6px 0; }
+.local-pull-card {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 10px;
+  background: var(--surface);
+  border: 1px solid var(--hairline);
+  border-radius: 12px;
+}
+.local-pull-card.error { border-color: color-mix(in srgb, var(--danger) 45%, var(--hairline)); }
+
+/* Settings -> Skills & Commands tab */
+.skills-section-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.skills-section-head h3 { margin: 0; }
+.skills-inline-form {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px 12px;
+  margin: 8px 0;
+  background: var(--surface);
+  border: 1px solid var(--hairline);
+  border-radius: 12px;
+}
+.skills-inline-form[hidden] { display: none; }
+.skills-form-actions { margin-top: 6px; gap: 6px; }
+.skills-import-preview {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  margin-top: 10px;
+  background: var(--surface);
+  border: 1px solid var(--hairline);
+  border-radius: 12px;
+}
+.skills-import-preview[hidden] { display: none; }
+.skills-check-row { cursor: pointer; }
+.skills-check-row input[type="checkbox"] { flex: none; margin: 0; }

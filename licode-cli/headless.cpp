@@ -7,6 +7,7 @@
 
 #include "claude/claudeheadlessrun.h"
 #include "codex/codexsession.h"
+#include "openai/openaicompatession.h"
 #include "import/runtimestores.h"
 #include "claude/claudeprobe.h"
 #include "claude/claudeversion.h"
@@ -139,27 +140,10 @@ bool installSignalPipe()
     return true;
 }
 
-// `licode -p` with Codex: one turn over `codex app-server`, every host
-// approval declined. Auto routes escalations through the automatic reviewer.
-int runCodexHeadless(const Request &req, const RuntimeLaunch &launch, ResultInfo info)
+// `licode -p` over any AgentSession (Codex, Gemini, Local): one turn, every
+// host approval declined.
+int runSessionHeadless(AgentSession &session, const Request &req, ResultInfo info)
 {
-    CodexRunOptions opts;
-    opts.allowBypassPermissions = launch.config.allowBypassPermissions;
-    opts.executable = launch.executable;
-    opts.workingDirectory = launch.project.launchDir;
-    opts.untrustedRoots = launch.codexUntrustedRoots;
-    opts.extraSkillRoots = launch.codexExtraSkillRoots;
-    opts.mode = req.mode;
-    opts.model = req.model;
-    opts.systemPrompt = launch.systemPrompt();
-    opts.effort = req.effort;
-    opts.headless = true;
-    opts.forkThreadId = req.resumeId;
-    opts.environment = launch.environment.environment;
-    if (req.effort)
-        info.runtime.insert(QStringLiteral("effort"), reasoningEffortName(*req.effort));
-    CodexSession session(opts);
-
     if (req.format == OutputFormat::StreamJson) {
         writeJsonLine({{QStringLiteral("schema"), kEventSchemaVersion},
                        {QStringLiteral("seq"), 0},
@@ -232,19 +216,50 @@ int runCodexHeadless(const Request &req, const RuntimeLaunch &launch, ResultInfo
     } else {
         info.code = ExitCode(endCode == 0 ? ExitFailure : endCode);
         info.status = info.code == ExitInterrupted ? QStringLiteral("interrupted") : QStringLiteral("error");
-        const QString message = endMessage.isEmpty() ? QStringLiteral("Codex ended without finishing the turn") : endMessage;
+        const QString message = endMessage.isEmpty()
+            ? QStringLiteral("%1 ended without finishing the turn").arg(runtimeTitle(session.runtime()))
+            : endMessage;
         info.error = errorObject(info.code == ExitBackendUnavailable ? QStringLiteral("backend_unavailable")
                                                                      : QStringLiteral("missing_result"),
                                  message);
         diagnostic(message);
         for (const QString &line : session.stderrTail())
-            diagnosticRaw(QStringLiteral("  codex: ") + line + QLatin1Char('\n'));
+            diagnosticRaw(QStringLiteral("  %1: %2\n").arg(runtimeName(session.runtime()), line));
     }
     describeDenials(info.denials);
     if (outcome && info.code != ExitSuccess)
         diagnostic(outcome->errorMessage);
     emitResult(req, info);
     return info.code;
+}
+
+int runCodexHeadless(const Request &req, const RuntimeLaunch &launch, ResultInfo info)
+{
+    CodexRunOptions opts;
+    opts.allowBypassPermissions = launch.config.allowBypassPermissions;
+    opts.executable = launch.executable;
+    opts.workingDirectory = launch.project.launchDir;
+    opts.untrustedRoots = launch.codexUntrustedRoots;
+    opts.extraSkillRoots = launch.codexExtraSkillRoots;
+    opts.mode = req.mode;
+    opts.model = req.model;
+    opts.systemPrompt = launch.systemPrompt();
+    opts.effort = req.effort;
+    opts.headless = true;
+    opts.forkThreadId = req.resumeId;
+    opts.environment = launch.environment.environment;
+    if (req.effort)
+        info.runtime.insert(QStringLiteral("effort"), reasoningEffortName(*req.effort));
+    CodexSession session(opts);
+    return runSessionHeadless(session, req, std::move(info));
+}
+
+int runOpenAICompatHeadless(const Request &req, const RuntimeLaunch &launch, ResultInfo info)
+{
+    const QString model = splitQualifiedModel(req.model).runtime ? splitQualifiedModel(req.model).model : req.model;
+    const OpenAICompatOptions opts = openAICompatOptionsFromLaunch(launch, req.mode, model, launch.systemPrompt(), true);
+    OpenAICompatSession session(opts);
+    return runSessionHeadless(session, req, std::move(info));
 }
 
 } // namespace
@@ -289,6 +304,8 @@ int runHeadless(const Request &req)
 
     if (runtime == Runtime::Codex)
         return runCodexHeadless(req, launch, info);
+    if (runtime == Runtime::Gemini || runtime == Runtime::Local)
+        return runOpenAICompatHeadless(req, launch, info);
 
     // 8. Run.
     ClaudeRunOptions opts;

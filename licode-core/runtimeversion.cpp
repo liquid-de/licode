@@ -45,6 +45,11 @@ RuntimeVersionCheck checkRuntimeVersion(Runtime runtime, const QString &executab
                                         int timeoutMs)
 {
     RuntimeVersionCheck c;
+    if (runtime == Runtime::Gemini || runtime == Runtime::Local) {
+        c.text = QStringLiteral("openai-compat");
+        c.status = VersionStatus::Verified;
+        return c;
+    }
     if (runtime == Runtime::Codex) {
         c.verified = codexTestedVersions();
         const CodexVersionProbe ver = probeCodexVersion(executable, timeoutMs, env);

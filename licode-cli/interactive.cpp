@@ -12,6 +12,7 @@
 #include "launch.h"
 
 #include "codex/codexsession.h"
+#include "openai/openaicompatession.h"
 #include "import/runtimestores.h"
 #include "output.h"
 #include "redactor.h"
@@ -243,6 +244,10 @@ private:
             opts.forkThreadId = resume;
             opts.environment = m_launch.environment.environment;
             m_session = std::make_unique<CodexSession>(opts);
+        } else if (m_launch.runtime == Runtime::Gemini || m_launch.runtime == Runtime::Local) {
+            const QString cleanModel = splitQualifiedModel(model).runtime ? splitQualifiedModel(model).model : model;
+            const OpenAICompatOptions opts = openAICompatOptionsFromLaunch(m_launch, m_mode, cleanModel, m_launch.systemPrompt(), false);
+            m_session = std::make_unique<OpenAICompatSession>(opts);
         } else {
             ClaudeRunOptions opts;
             opts.allowBypassPermissions = m_launch.config.allowBypassPermissions;
@@ -1423,19 +1428,22 @@ private:
             if (lines.size() > maxLines)
                 rows << sgr(style::dim) + QStringLiteral("    … %1 more lines").arg(lines.size() - maxLines);
         };
-        if (a.tool == QLatin1String("Bash") || a.tool == QLatin1String("command")) {
+        if (a.tool == QLatin1String("Bash") || a.tool == QLatin1String("command") || a.tool == QLatin1String("run_command")) {
             block(s("command"), style::bold, QStringLiteral("$ "), 20);
-            if (a.runtime == Runtime::Codex && !a.decisionReason.isEmpty())
+            if ((a.runtime == Runtime::Codex || a.runtime == Runtime::Gemini || a.runtime == Runtime::Local)
+                && !a.decisionReason.isEmpty())
                 rows << sgr(style::dim) + QStringLiteral("    ") + sanitizeForTerminal(a.decisionReason);
-        } else if (a.tool == QLatin1String("Edit")) {
-            rows << QStringLiteral("    ") + sanitizeForTerminal(rel(s("file_path")))
+        } else if (a.tool == QLatin1String("Edit") || a.tool == QLatin1String("edit_file")) {
+            const QString path = a.tool == QLatin1String("edit_file") ? s("path") : s("file_path");
+            rows << QStringLiteral("    ") + sanitizeForTerminal(rel(path))
                         + (in.value(QStringLiteral("replace_all")).toBool() ? sgr(style::dim) + QStringLiteral(" (every occurrence)")
                                                                             : QString());
-            block(s("old_string"), style::red, QStringLiteral("- "), 12);
-            block(s("new_string"), style::green, QStringLiteral("+ "), 12);
-        } else if (a.tool == QLatin1String("Write")) {
+            block(a.tool == QLatin1String("edit_file") ? s("old_text") : s("old_string"), style::red, QStringLiteral("- "), 12);
+            block(a.tool == QLatin1String("edit_file") ? s("new_text") : s("new_string"), style::green, QStringLiteral("+ "), 12);
+        } else if (a.tool == QLatin1String("Write") || a.tool == QLatin1String("write_file")) {
             const QString content = s("content");
-            rows << QStringLiteral("    ") + sanitizeForTerminal(rel(s("file_path")))
+            const QString path = a.tool == QLatin1String("write_file") ? s("path") : s("file_path");
+            rows << QStringLiteral("    ") + sanitizeForTerminal(rel(path))
                         + sgr(style::dim) + QStringLiteral(" (%1 lines)")
                                  .arg(content.count(QLatin1Char('\n')) + (content.isEmpty() || content.endsWith(QLatin1Char('\n')) ? 0 : 1));
             block(content, style::green, QStringLiteral("+ "), 12);

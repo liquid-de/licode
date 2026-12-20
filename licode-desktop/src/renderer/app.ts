@@ -12,7 +12,14 @@ import type {
   AttachmentSummary,
   ImportedSession,
   ImportedTranscript,
+  LocalModelPullProgress,
+  LocalModelPullResult,
+  LocalModelsListResult,
   ModelInfo,
+  NativeCommand,
+  NativeSkill,
+  OpenWebUiImportApplyResult,
+  OpenWebUiImportPreview,
   RuntimeName,
   BridgeResult,
   ContextFile,
@@ -99,6 +106,14 @@ let preferred: { runtime: RuntimeName; model: string; effort: string } = { runti
 let claudeModels: ModelInfo[] = [];
 let codexModels: ModelInfo[] = [];
 let codexUsable = false;
+let geminiModels: ModelInfo[] = [];
+let geminiUsable = false;
+let localModels: ModelInfo[] = [];
+let localUsable = false;
+let localModelsData: LocalModelsListResult | null = null;
+let nativeCommands: NativeCommand[] = [];
+const activePulls = new Map<string, LocalModelPullProgress>();
+let pullProgressListener: ((p: LocalModelPullProgress) => void) | null = null;
 // The user's own Claude Code and Codex history (import/list).
 interface SavedSession {
   id: string;
@@ -154,6 +169,18 @@ function formatTokens(n: number): string {
   return String(n);
 }
 
+function formatBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';
+  const units = ['B', 'KB', 'MB', 'GB', 'TB'];
+  let v = bytes;
+  let i = 0;
+  while (v >= 1024 && i < units.length - 1) {
+    v /= 1024;
+    i++;
+  }
+  return `${v >= 10 || i === 0 ? v.toFixed(0) : v.toFixed(1)} ${units[i]}`;
+}
+
 function stateLabel(s: SessionSnapshot, ui: SessionUI): string {
   if (ui.approvals.length) return 'Waiting for you';
   switch (s.state) {
@@ -171,7 +198,10 @@ function stateLabel(s: SessionSnapshot, ui: SessionUI): string {
 }
 
 function runtimeTitle(name: string): string {
-  return name === 'codex' ? 'Codex' : 'Claude Code';
+  if (name === 'codex') return 'Codex';
+  if (name === 'gemini') return 'Gemini';
+  if (name === 'local') return 'Local Models';
+  return 'Claude Code';
 }
 
 function rt(ui: SessionUI): string {
@@ -919,7 +949,7 @@ function renderImported(list: HTMLElement): void {
           tooltip: `${runtimeTitle(se.runtime)} · ${when} · ${se.project || 'unknown folder'}`,
           onclick: () => void openImported(se),
         },
-        h('span', { class: 'session-icon' }, se.runtime === 'codex' ? modelIcon('codex', 'model-icon tiny') : runtimeIcon('claude-code', 'model-icon tiny')),
+        h('span', { class: 'session-icon' }, runtimeIcon(se.runtime, 'model-icon tiny')),
         h('span', { class: 'session-name' }, visibleText(se.title || '(untitled)')),
       ),
     );
@@ -1084,16 +1114,7 @@ function modelMenu(ui: SessionUI): MenuItem[] {
     if (place) await openProject(place, undefined, opts, [], replaceId);
     else await newChat(undefined, opts, [], replaceId);
   };
-  if (s.runtime.name === 'claude' && codexUsable && codexModels.length) {
-    items.push({ separator: true, label: '' }, { heading: true, label: canReplace ? 'Codex' : 'Codex (new chat)' });
-    for (const m of codexModels)
-      items.push({
-        label: m.display_name || m.value,
-        image: modelIcon(`codex ${m.value} ${m.display_name}`),
-        detail: m.description,
-        run: () => void startElsewhere({ runtime: 'codex', model: m.value }),
-      });
-  } else if (s.runtime.name === 'codex') {
+  if (s.runtime.name !== 'claude') {
     items.push({ separator: true, label: '' }, { heading: true, label: canReplace ? 'Claude Code' : 'Claude Code (new chat)' });
     if (claudeModels.length) {
       for (const m of claudeModels)
@@ -1107,6 +1128,53 @@ function modelMenu(ui: SessionUI): MenuItem[] {
       items.push({ label: 'Claude Code', image: runtimeIcon('claude-code'), run: () => void startElsewhere({ runtime: 'claude' }) });
     }
   }
+  if (s.runtime.name !== 'codex' && codexUsable && codexModels.length) {
+    items.push({ separator: true, label: '' }, { heading: true, label: canReplace ? 'Codex' : 'Codex (new chat)' });
+    for (const m of codexModels)
+      items.push({
+        label: m.display_name || m.value,
+        image: modelIcon(`codex ${m.value} ${m.display_name}`),
+        detail: m.description,
+        run: () => void startElsewhere({ runtime: 'codex', model: m.value }),
+      });
+  }
+  if (s.runtime.name !== 'gemini') {
+    items.push({ separator: true, label: '' }, { heading: true, label: canReplace ? 'Gemini' : 'Gemini (new chat)' });
+    if (geminiUsable && geminiModels.length) {
+      for (const m of geminiModels)
+        items.push({
+          label: m.display_name || m.value,
+          image: modelIcon(`gemini ${m.value} ${m.display_name}`),
+          detail: m.description,
+          run: () => void startElsewhere({ runtime: 'gemini', model: m.value }),
+        });
+    } else {
+      items.push({ label: 'Gemini', image: runtimeIcon('gemini'), disabled: true, detail: 'Configure Gemini API key in Settings → Models' });
+    }
+  }
+  if (s.runtime.name !== 'local') {
+    items.push({ separator: true, label: '' }, { heading: true, label: canReplace ? 'Local Models' : 'Local Models (new chat)' });
+    if (localUsable && localModels.length) {
+      for (const m of localModels)
+        items.push({
+          label: m.display_name || m.value,
+          image: modelIcon(`${m.value} ${m.display_name} local`),
+          detail: m.description,
+          run: () => void startElsewhere({ runtime: 'local', model: m.value }),
+        });
+    } else {
+      items.push({
+        label: 'No local models installed',
+        image: runtimeIcon('local'),
+        disabled: true,
+        detail: 'Install a local model in Settings → Models',
+      });
+    }
+  }
+  items.push(
+    { separator: true, label: '' },
+    { label: 'Install local model…', icon: 'plus', run: () => void openSettings('models') },
+  );
   return items;
 }
 
@@ -1142,7 +1210,13 @@ function preferredEfforts(): string[] {
     const found = claudeModels.find((m) => (preferred.model ? m.value === preferred.model : m.is_default)) ?? (preferred.model ? undefined : claudeModels[0]);
     return found?.supported_efforts?.length ? found.supported_efforts : ['low', 'medium', 'high', 'xhigh', 'max'];
   }
-  return codexModels.find((m) => (preferred.model ? m.value === preferred.model : m.is_default))?.supported_efforts ?? [];
+  if (preferred.runtime === 'codex') {
+    return codexModels.find((m) => preferred.model ? m.value === preferred.model : m.is_default)?.supported_efforts ?? [];
+  }
+  if (preferred.runtime === 'gemini') {
+    return geminiModels.find((m) => preferred.model ? m.value === preferred.model : m.is_default)?.supported_efforts ?? [];
+  }
+  return localModels.find((m) => preferred.model ? m.value === preferred.model : m.is_default)?.supported_efforts ?? [];
 }
 
 // The welcome screen's picker: which runtime and model new chats use.
@@ -1180,6 +1254,43 @@ function startMenu(): MenuItem[] {
         run: () => pick('codex', m.value),
       });
   }
+  items.push({ separator: true, label: '' }, { heading: true, label: 'Gemini' });
+  if (!geminiUsable || !geminiModels.length) {
+    items.push({ label: 'Gemini', image: runtimeIcon('gemini'), disabled: true, detail: 'Configure Gemini API key in Settings → Models' });
+  } else {
+    for (const m of geminiModels)
+      items.push({
+        label: m.display_name || m.value,
+        image: modelIcon(`gemini ${m.value} ${m.display_name}`),
+        detail: m.description,
+        checked: preferred.runtime === 'gemini' && (preferred.model === m.value || (!preferred.model && !!m.is_default)),
+        run: () => pick('gemini', m.value),
+      });
+  }
+  items.push({ separator: true, label: '' }, { heading: true, label: 'Local Models' });
+  if (!localUsable || !localModels.length) {
+    items.push({
+      label: 'No local models installed',
+      image: runtimeIcon('local'),
+      disabled: true,
+      detail: localModelsData && !localModelsData.reachable
+        ? (localModelsData.error || 'Ollama / Open WebUI is not reachable (see Settings → Models)')
+        : 'Install a local model in Settings → Models',
+    });
+  } else {
+    for (const m of localModels)
+      items.push({
+        label: m.display_name || m.value,
+        image: modelIcon(`${m.value} ${m.display_name} local`),
+        detail: m.description,
+        checked: preferred.runtime === 'local' && (preferred.model === m.value || (!preferred.model && !!m.is_default)),
+        run: () => pick('local', m.value),
+      });
+  }
+  items.push(
+    { separator: true, label: '' },
+    { label: 'Install local model…', icon: 'plus', run: () => void openSettings('models') },
+  );
   return items;
 }
 
@@ -1392,7 +1503,7 @@ function statusBadge(status: ContextStatus | string): HTMLElement {
 function scopeLabel(f: ContextFile): string {
   const where = f.scope === 'user' ? 'You' : 'Project';
   const what = f.kind === 'rules' ? 'rule' : f.kind === 'memory' ? 'memory' : 'instructions';
-  return `${where} · ${what}${f.runtime === 'codex' ? ' · Codex' : ''}`;
+  return `${where} · ${what}${f.runtime === 'codex' ? ' · Codex' : f.runtime === 'gemini' ? ' · Gemini' : f.runtime === 'local' ? ' · Local' : ''}`;
 }
 
 function sectionHeading(title: string, action?: Child): HTMLElement {
@@ -1724,6 +1835,12 @@ function promptCommands(snap?: SessionSnapshot): PromptCommand[] {
     const name = command.name.replace(/^\//, '');
     if (/^[\w:.-]+$/.test(name) && !commands.some((c) => c.name === name)) commands.push({ ...command, name });
   }
+  for (const nc of nativeCommands) {
+    const name = nc.name.replace(/^\//, '');
+    if (/^[\w:.-]+$/.test(name) && !commands.some((c) => c.name === name)) {
+      commands.push({ name, description: nc.description || nc.title, argument_hint: nc.argument_hint || undefined });
+    }
+  }
   return commands;
 }
 
@@ -1776,15 +1893,31 @@ function attachmentTray(input: HTMLTextAreaElement, id: string, list: () => Prom
 
 function composerPickers(ui?: SessionUI): HTMLElement {
   const s = ui?.snap;
-  const preferredClaude = claudeModels.find((m) => (preferred.model ? m.value === preferred.model : m.is_default)) ?? (preferred.model ? undefined : claudeModels[0]);
-  const label = s ? modelLabel(s) : preferred.runtime === 'codex'
-    ? codexModels.find((m) => (preferred.model ? m.value === preferred.model : m.is_default))?.display_name || preferred.model || 'Codex'
-    : preferredClaude?.display_name || preferred.model || 'Claude Code';
+  let label: string;
+  let iconEl: Element;
+  if (s) {
+    label = modelLabel(s);
+    iconEl = s.runtime.name === 'local'
+      ? modelIcon(`${s.model} ${label} local`)
+      : modelIcon(`${s.runtime.name} ${s.model} ${label}`);
+  } else if (preferred.runtime === 'codex') {
+    label = codexModels.find((m) => m.value === preferred.model)?.display_name || preferred.model || 'Codex';
+    iconEl = modelIcon(`codex ${label}`);
+  } else if (preferred.runtime === 'gemini') {
+    label = geminiModels.find((m) => m.value === preferred.model)?.display_name || preferred.model || 'Gemini';
+    iconEl = modelIcon(`gemini ${label}`);
+  } else if (preferred.runtime === 'local') {
+    label = localModels.find((m) => m.value === preferred.model)?.display_name || preferred.model || 'Local Models';
+    iconEl = modelIcon(`${preferred.model} ${label} local`);
+  } else {
+    const preferredClaude = claudeModels.find((m) => (preferred.model ? m.value === preferred.model : m.is_default)) ?? (preferred.model ? undefined : claudeModels[0]);
+    label = preferredClaude?.display_name || preferred.model || 'Claude Code';
+    iconEl = preferredClaude || preferred.model
+      ? modelIcon(`${preferred.model || preferredClaude?.value || ''} ${label}`)
+      : runtimeIcon('claude-code');
+  }
   const model = h('button', { class: 'pill composer-model', 'aria-haspopup': 'menu', 'aria-label': `Model: ${label}`, tooltip: 'Model', disabled: !!s && s.state !== 'idle' },
-    s ? modelIcon(`${s.model} ${label}`)
-      : preferred.runtime === 'codex' ? modelIcon(`codex ${label}`)
-      : preferredClaude || preferred.model ? modelIcon(`${preferred.model || preferredClaude?.value || ''} ${label}`)
-      : runtimeIcon('claude-code'),
+    iconEl,
     h('span', null, visibleText(label)), icon('chevron'));
   model.addEventListener('click', () => showMenu(model, ui ? modelMenu(ui) : startMenu(), 'end'));
   const effort = effortLabel(s ? s.effort ?? '' : preferred.effort);
@@ -2343,7 +2476,11 @@ function onEvent(ui: SessionUI, e: SessionEvent): void {
     }
     case 'approval_denied': {
       const card = ui.tools.get(String(e.tool_use_id ?? ''));
-      const by = e.decided_by === 'claude' ? 'Claude Code' : e.decided_by === 'codex' ? 'Codex' : e.decided_by === 'licode' ? 'Licode' : 'you';
+      const by = e.decided_by === 'claude' ? 'Claude Code'
+        : e.decided_by === 'codex' ? 'Codex'
+        : e.decided_by === 'gemini' ? 'Gemini'
+        : e.decided_by === 'local' ? 'Local Models'
+        : e.decided_by === 'licode' ? 'Licode' : 'you';
       const reason = e.reason ? `: ${String(e.reason)}` : '';
       const line = h('div', { class: 'decision denied' }, visibleText(`✗ Denied by ${by}${reason}`));
       stickToBottom(ui, () => (card ?? t).appendChild(line));
@@ -2703,6 +2840,8 @@ interface ProviderUsage {
 const providerUsage: Record<RuntimeName, ProviderUsage> = {
   claude: { models: [], loading: false, checkedAt: 0 },
   codex: { models: [], loading: false, checkedAt: 0 },
+  gemini: { models: [], loading: false, checkedAt: 0 },
+  local: { models: [], loading: false, checkedAt: 0 },
 };
 const usageRefreshMs = 120_000;
 
@@ -2741,6 +2880,9 @@ function activeUsage(): { runtime: RuntimeName; model: string; label: string; st
   if (runtime === 'codex') {
     const dedicated = all.filter((l) => !!modelId && [l.model, l.bucket_id].some((id) => id?.toLowerCase() === modelId));
     limits = dedicated.length ? dedicated : all.filter((l) => !l.bucket_id || l.bucket_id === 'codex');
+  } else if (runtime === 'gemini') {
+    const matched = all.filter((l) => !!modelId && [l.model, l.bucket_id].some((id) => id?.toLowerCase() === modelId));
+    limits = matched.length ? matched : all;
   } else {
     limits = all.filter((l) => ['session', 'five_hour', 'weekly_all', 'seven_day'].includes(l.kind) ||
       ['opus', 'sonnet', 'haiku'].some((family) => modelId.includes(family) && (l.kind === `weekly_${family}` || l.scope.toLowerCase() === family)));
@@ -2754,6 +2896,9 @@ function remaining(l: UsageLimit): number {
 }
 
 function limitLabel(l: UsageLimit): string {
+  if (l.kind === 'rpm') return 'Requests / min';
+  if (l.kind === 'tpm') return 'Tokens / min';
+  if (l.kind === 'rpd') return 'Daily requests';
   const minutes = l.window_minutes;
   if (minutes === 10080 || l.kind === 'weekly_all' || l.kind === 'seven_day') return 'Weekly limit';
   if (minutes === 300 || l.kind === 'session' || l.kind === 'five_hour') return '5-hour limit';
@@ -2808,7 +2953,7 @@ function creditsRow(u: UsageReport): HTMLElement | null {
 function renderUsageSettings(box: HTMLElement): void {
   const expandedModels = new Set(Array.from(box.querySelectorAll<HTMLDetailsElement>('.usage-models[open]'), (el) => el.dataset.group));
   clear(box);
-  for (const runtime of ['claude', 'codex'] as const) {
+  for (const runtime of ['claude', 'codex', 'gemini'] as const) {
     const state = providerUsage[runtime];
     const u = state.report;
     const card = h('section', { class: 'usage-provider' },
@@ -2993,7 +3138,9 @@ async function openSettings(initialTab = 'general'): Promise<void> {
       const sharedPrompt = h('textarea', { id: 'shared-system-prompt', class: 'system-prompt', value: c.shared_system_prompt });
       const claudePrompt = h('textarea', { id: 'claude-system-prompt', class: 'system-prompt', value: c.claude_system_prompt });
       const codexPrompt = h('textarea', { id: 'codex-system-prompt', class: 'system-prompt', value: c.codex_system_prompt });
-      for (const prompt of [sharedPrompt, claudePrompt, codexPrompt]) {
+      const geminiPrompt = h('textarea', { id: 'gemini-system-prompt', class: 'system-prompt', value: c.gemini_system_prompt ?? '' });
+      const localPrompt = h('textarea', { id: 'local-system-prompt', class: 'system-prompt', value: c.local_system_prompt ?? '' });
+      for (const prompt of [sharedPrompt, claudePrompt, codexPrompt, geminiPrompt, localPrompt]) {
         prompt.rows = 6;
         prompt.maxLength = 32768;
       }
@@ -3001,13 +3148,419 @@ async function openSettings(initialTab = 'general'): Promise<void> {
         h('label', { for: sharedPrompt.id }, 'Shared system prompt'), sharedPrompt);
       const providerFields = h('div', null,
         h('label', { for: claudePrompt.id }, 'Claude Code'), claudePrompt,
-        h('label', { for: codexPrompt.id }, 'Codex'), codexPrompt);
+        h('label', { for: codexPrompt.id }, 'Codex'), codexPrompt,
+        h('label', { for: geminiPrompt.id }, 'Gemini'), geminiPrompt,
+        h('label', { for: localPrompt.id }, 'Local Models'), localPrompt);
       const showPromptMode = () => {
         sharedFields.hidden = promptMode.value !== 'shared';
         providerFields.hidden = !sharedFields.hidden;
       };
       promptMode.addEventListener('change', showPromptMode);
       showPromptMode();
+
+      // --- Models tab: Local Models & Google Gemini ---
+      const localBackend = h('select', { id: 'local-backend', 'aria-label': 'Local backend' },
+        h('option', { value: 'ollama' }, 'Ollama (direct)'),
+        h('option', { value: 'open-webui' }, 'Open WebUI')) as HTMLSelectElement;
+      localBackend.value = c.local_backend === 'open-webui' ? 'open-webui' : 'ollama';
+
+      const ollamaUrl = h('input', { type: 'text', id: 'ollama-url', value: c.ollama_url ?? '' }) as HTMLInputElement;
+      ollamaUrl.placeholder = 'http://127.0.0.1:11434';
+
+      const openWebUiUrl = h('input', { type: 'text', id: 'open-webui-url', value: c.open_webui_url ?? '' }) as HTMLInputElement;
+      openWebUiUrl.placeholder = 'http://127.0.0.1:3000';
+
+      let clearOpenWebUiKey = false;
+      const openWebUiKey = h('input', { type: 'password', id: 'open-webui-api-key' }) as HTMLInputElement;
+      openWebUiKey.autocomplete = 'off';
+      openWebUiKey.placeholder = c.open_webui_api_key_set ? 'Saved' : 'Optional API key';
+      const clearOpenWebUiKeyBtn = h('button', {
+        type: 'button',
+        class: 'small',
+        disabled: !c.open_webui_api_key_set,
+        onclick: () => {
+          openWebUiKey.value = '';
+          clearOpenWebUiKey = true;
+          openWebUiKey.placeholder = 'Cleared (save to apply)';
+          clearOpenWebUiKeyBtn.disabled = true;
+        },
+      }, 'Clear') as HTMLButtonElement;
+      openWebUiKey.addEventListener('input', () => {
+        if (openWebUiKey.value) {
+          clearOpenWebUiKey = false;
+          clearOpenWebUiKeyBtn.disabled = false;
+        }
+      });
+
+      const ollamaFields = h('div', { class: 'model-field-group' },
+        h('label', { for: 'ollama-url' }, 'Ollama URL'),
+        h('div', { class: 'row' }, ollamaUrl));
+      const openWebUiFields = h('div', { class: 'model-field-group' },
+        h('label', { for: 'open-webui-url' }, 'Open WebUI URL'),
+        h('div', { class: 'row' }, openWebUiUrl),
+        h('label', { for: 'open-webui-api-key' }, 'Open WebUI API key (optional)'),
+        h('div', { class: 'row' }, openWebUiKey, clearOpenWebUiKeyBtn));
+      const syncLocalBackendFields = () => {
+        ollamaFields.hidden = localBackend.value !== 'ollama';
+        openWebUiFields.hidden = localBackend.value !== 'open-webui';
+      };
+      localBackend.addEventListener('change', syncLocalBackendFields);
+      syncLocalBackendFields();
+
+      const openTerminalStatus = h('div', { class: 'muted small' }, 'Checking Open Terminal…');
+      const openTerminalPath = h('input', { type: 'text', id: 'open-terminal-path', value: c.open_terminal_path ?? '' }) as HTMLInputElement;
+      openTerminalPath.placeholder = 'Auto-detect open-terminal on PATH';
+      const openTerminalUrl = h('input', { type: 'text', id: 'open-terminal-url', value: c.open_terminal_url ?? '' }) as HTMLInputElement;
+      openTerminalUrl.placeholder = 'Optional remote URL (e.g. http://127.0.0.1:8000)';
+      let clearOpenTerminalKey = false;
+      const openTerminalKey = h('input', { type: 'password', id: 'open-terminal-api-key' }) as HTMLInputElement;
+      openTerminalKey.autocomplete = 'off';
+      openTerminalKey.placeholder = c.open_terminal_api_key_set ? 'Saved' : 'Optional API key';
+      const clearOpenTerminalKeyBtn = h('button', {
+        type: 'button',
+        class: 'small',
+        disabled: !c.open_terminal_api_key_set,
+        onclick: () => {
+          openTerminalKey.value = '';
+          clearOpenTerminalKey = true;
+          openTerminalKey.placeholder = 'Cleared (save to apply)';
+          clearOpenTerminalKeyBtn.disabled = true;
+        },
+      }, 'Clear') as HTMLButtonElement;
+      openTerminalKey.addEventListener('input', () => {
+        if (openTerminalKey.value) {
+          clearOpenTerminalKey = false;
+          clearOpenTerminalKeyBtn.disabled = false;
+        }
+      });
+
+      const localStatus = h('div', { class: 'runtime-status', 'aria-live': 'polite' });
+      const installedBox = h('div', { class: 'local-models-list' });
+      const pullsBox = h('div', { class: 'local-pulls-list', 'aria-live': 'polite' });
+      const catalogBox = h('div', { class: 'local-models-list' });
+      const customModelInput = h('input', { type: 'text', id: 'custom-local-model' }) as HTMLInputElement;
+      customModelInput.placeholder = 'e.g. qwen2.5-coder:7b or gemma3:4b';
+      const customPullMsg = h('div', { 'aria-live': 'polite' });
+
+      let confirmingDelete: string | null = null;
+      let lastLocalList: LocalModelsListResult | null = localModelsData;
+
+      const isPullingModel = (name: string): boolean => {
+        for (const p of activePulls.values()) {
+          if (!p.done && p.model === name) return true;
+        }
+        return false;
+      };
+
+      const startPull = async (modelName: string) => {
+        const trimmed = modelName.trim();
+        if (!trimmed) return;
+        clear(customPullMsg);
+        const r = await call<LocalModelPullResult>('localModels/pull', { model: trimmed });
+        if (!r.ok) {
+          customPullMsg.appendChild(h('p', { class: 'notice error' }, errorText(r.error)));
+          return;
+        }
+        activePulls.set(r.result.pull_id, {
+          pull_id: r.result.pull_id,
+          model: r.result.model,
+          status: 'Starting download…',
+          completed: 0,
+          total: 0,
+          percent: 0,
+          done: false,
+          ok: false,
+          error: '',
+        });
+        renderPulls();
+        if (lastLocalList) renderCatalog(lastLocalList);
+      };
+
+      const renderPulls = () => {
+        clear(pullsBox);
+        if (!activePulls.size) return;
+        pullsBox.appendChild(h('h4', { class: 'models-subheading' }, 'Active downloads'));
+        for (const p of activePulls.values()) {
+          const pct = Math.max(0, Math.min(100, Math.round(p.percent || 0)));
+          const detail = p.done
+            ? (p.ok ? 'Installed' : (p.error || 'Download failed'))
+            : [
+                p.status || 'Pulling…',
+                p.total > 0 ? `${pct}% · ${formatBytes(p.completed)} / ${formatBytes(p.total)}` : (pct > 0 ? `${pct}%` : ''),
+              ].filter(Boolean).join(' · ');
+          const barFill = h('div', { class: 'meter-fill' });
+          barFill.style.width = `${p.done && p.ok ? 100 : pct}%`;
+          const actions: Child[] = [];
+          if (!p.done) {
+            actions.push(h('button', {
+              type: 'button',
+              class: 'small',
+              onclick: async () => {
+                await call('localModels/cancelPull', { pull_id: p.pull_id });
+              },
+            }, 'Cancel'));
+          } else {
+            actions.push(h('button', {
+              type: 'button',
+              class: 'small',
+              onclick: () => {
+                activePulls.delete(p.pull_id);
+                renderPulls();
+              },
+            }, 'Dismiss'));
+          }
+          pullsBox.appendChild(
+            h('div', { class: `local-pull-card${p.done && !p.ok ? ' error' : ''}` },
+              h('div', { class: 'local-model-head' },
+                modelIcon(`${p.model} local`, 'model-icon'),
+                h('div', { class: 'local-model-info' },
+                  h('div', { class: 'local-model-name' }, visibleText(p.model)),
+                  h('div', { class: `muted small${p.done && !p.ok ? ' danger-text' : ''}` }, visibleText(detail))),
+                h('div', { class: 'local-model-actions' }, ...actions)),
+              !p.done ? h('div', { class: 'meter' }, barFill) : null),
+          );
+        }
+      };
+
+      const renderInstalled = (data: LocalModelsListResult) => {
+        clear(installedBox);
+        if (!data.reachable) {
+          installedBox.appendChild(h('p', { class: 'muted small' }, visibleText(data.error || 'Local model backend is not reachable.')));
+          return;
+        }
+        if (!data.installed.length) {
+          installedBox.appendChild(h('p', { class: 'muted small' }, 'No local models installed yet. Choose one from the catalog below or enter a model name.'));
+          return;
+        }
+        for (const m of data.installed) {
+          const meta = [
+            m.size_bytes ? formatBytes(m.size_bytes) : '',
+            m.parameter_size,
+            m.quantization,
+          ].filter(Boolean).join(' · ');
+          const badges: Child[] = [];
+          if (m.supports_tools) badges.push(h('span', { class: 'badge ok' }, 'tools'));
+          if (m.supports_vision) badges.push(h('span', { class: 'badge' }, 'vision'));
+          const actions: Child[] = [];
+          if (confirmingDelete === m.name) {
+            actions.push(
+              h('button', {
+                type: 'button',
+                class: 'small danger',
+                onclick: async () => {
+                  confirmingDelete = null;
+                  const delRes = await call<{ deleted: boolean; model: string }>('localModels/delete', { model: m.name });
+                  if (!delRes.ok) {
+                    customPullMsg.appendChild(h('p', { class: 'notice error' }, errorText(delRes.error)));
+                  }
+                  await refreshModelsTab();
+                  void refreshLocalModels();
+                },
+              }, 'Confirm delete'),
+              h('button', {
+                type: 'button',
+                class: 'small',
+                onclick: () => {
+                  confirmingDelete = null;
+                  renderInstalled(data);
+                },
+              }, 'Cancel'),
+            );
+          } else {
+            actions.push(h('button', {
+              type: 'button',
+              class: 'small danger-outline',
+              onclick: () => {
+                confirmingDelete = m.name;
+                renderInstalled(data);
+              },
+            }, 'Delete'));
+          }
+          installedBox.appendChild(
+            h('div', { class: 'local-model-row' },
+              modelIcon(`${m.name} ${m.family} local`, 'model-icon'),
+              h('div', { class: 'local-model-info' },
+                h('div', { class: 'local-model-name' }, visibleText(m.name), ...badges),
+                meta ? h('div', { class: 'muted small' }, visibleText(meta)) : null),
+              h('div', { class: 'local-model-actions' }, ...actions)),
+          );
+        }
+      };
+
+      const renderCatalog = (data: LocalModelsListResult) => {
+        clear(catalogBox);
+        const installedNames = new Set(data.installed.map((i) => i.name));
+        const isInstalled = (name: string) => installedNames.has(name) || installedNames.has(`${name}:latest`);
+        if (!data.catalog.length) {
+          catalogBox.appendChild(h('p', { class: 'muted small' }, 'No catalog models available.'));
+          return;
+        }
+        for (const m of data.catalog) {
+          const already = isInstalled(m.name);
+          const pulling = isPullingModel(m.name);
+          const meta = [m.download_size, m.parameter_size, m.category].filter(Boolean).join(' · ');
+          const badges: Child[] = [];
+          if (m.supports_tools) badges.push(h('span', { class: 'badge ok' }, 'tools'));
+          if (m.supports_vision) badges.push(h('span', { class: 'badge' }, 'vision'));
+          let action: Child;
+          if (already) {
+            action = h('span', { class: 'badge ok' }, 'Installed');
+          } else if (pulling) {
+            action = h('button', { type: 'button', class: 'small', disabled: true }, 'Pulling…');
+          } else {
+            action = h('button', {
+              type: 'button',
+              class: 'small',
+              disabled: !data.reachable,
+              onclick: () => void startPull(m.name),
+            }, 'Install');
+          }
+          catalogBox.appendChild(
+            h('div', { class: 'local-model-row' },
+              modelIcon(`${m.name} ${m.family} local`, 'model-icon'),
+              h('div', { class: 'local-model-info' },
+                h('div', { class: 'local-model-name' },
+                  visibleText(m.display_name || m.name),
+                  ' ',
+                  h('code', { class: 'muted small' }, visibleText(m.name)),
+                  ...badges),
+                meta ? h('div', { class: 'muted small' }, visibleText(meta)) : null,
+                m.description ? h('div', { class: 'muted small' }, visibleText(m.description)) : null),
+              h('div', { class: 'local-model-actions' }, action)),
+          );
+        }
+      };
+
+      const renderOpenTerminalInfo = (avail?: boolean, otPath?: string) => {
+        clear(openTerminalStatus);
+        if (avail) {
+          openTerminalStatus.appendChild(h('span', { class: 'badge ok' }, 'available'));
+          openTerminalStatus.appendChild(document.createTextNode(otPath ? ` ${otPath}` : ' Open Terminal ready for tool execution'));
+        } else {
+          openTerminalStatus.appendChild(h('span', { class: 'badge warn' }, 'not detected'));
+          openTerminalStatus.appendChild(document.createTextNode(' Optional: install open-terminal for enhanced terminal tools'));
+        }
+      };
+
+      const refreshModelsTab = async () => {
+        const r = await call<LocalModelsListResult>('localModels/list');
+        if (!r.ok) {
+          clear(installedBox);
+          installedBox.appendChild(h('p', { class: 'notice error' }, errorText(r.error)));
+          return;
+        }
+        lastLocalList = r.result;
+        localModelsData = r.result;
+        renderOpenTerminalInfo(r.result.open_terminal_available, r.result.open_terminal_path);
+        renderInstalled(r.result);
+        renderCatalog(r.result);
+        renderPulls();
+      };
+
+      const checkLocal = async () => {
+        clear(localStatus);
+        localStatus.appendChild(h('span', { class: 'muted' }, 'Checking local backend…'));
+        const params: Record<string, unknown> = {
+          runtime: 'local',
+          local_backend: localBackend.value,
+          ollama_url: ollamaUrl.value.trim(),
+          open_webui_url: openWebUiUrl.value.trim(),
+        };
+        if (openWebUiKey.value.trim()) params.open_webui_api_key = openWebUiKey.value.trim();
+        const r = await call<RuntimeCheck>('runtime/check', params);
+        clear(localStatus);
+        if (!r.ok) {
+          localStatus.appendChild(h('span', { class: 'notice error' }, errorText(r.error)));
+          return;
+        }
+        const res = r.result;
+        if (!res.found) {
+          localStatus.appendChild(h('p', { class: 'notice warn' }, visibleText(res.auth?.error || `Could not reach ${res.backend || localBackend.value}${res.endpoint ? ` at ${res.endpoint}` : ''}.`)));
+        } else {
+          const count = res.models?.length ?? 0;
+          localStatus.appendChild(h('div', null,
+            h('span', { class: 'badge ok' }, 'connected'),
+            ' ',
+            visibleText(`${res.backend || localBackend.value}${res.endpoint ? ` (${res.endpoint})` : ''} · ${plural(count, 'model')} available`)));
+        }
+        renderOpenTerminalInfo(res.open_terminal_available, res.open_terminal_path);
+        void refreshModelsTab();
+      };
+
+      // Google Gemini settings controls
+      let clearGeminiKey = false;
+      const geminiKey = h('input', { type: 'password', id: 'gemini-api-key' }) as HTMLInputElement;
+      geminiKey.autocomplete = 'off';
+      geminiKey.placeholder = c.gemini_api_key_set
+        ? (c.gemini_api_key_in_config ? 'Saved' : 'Using GEMINI_API_KEY environment variable')
+        : 'Enter Gemini API key';
+      const clearGeminiKeyBtn = h('button', {
+        type: 'button',
+        class: 'small',
+        disabled: !c.gemini_api_key_in_config,
+        onclick: () => {
+          geminiKey.value = '';
+          clearGeminiKey = true;
+          geminiKey.placeholder = 'Cleared (save to apply)';
+          clearGeminiKeyBtn.disabled = true;
+        },
+      }, 'Clear') as HTMLButtonElement;
+      geminiKey.addEventListener('input', () => {
+        if (geminiKey.value) {
+          clearGeminiKey = false;
+          clearGeminiKeyBtn.disabled = false;
+        }
+      });
+
+      const geminiModelDatalist = h('datalist', { id: 'gemini-model-options' },
+        h('option', { value: 'gemini-2.5-flash' }),
+        h('option', { value: 'gemini-2.5-pro' }),
+        h('option', { value: 'gemini-2.0-flash' }));
+      const geminiDefaultModel = h('input', {
+        type: 'text',
+        id: 'gemini-default-model',
+        value: c.gemini_default_model ?? 'gemini-2.5-flash',
+      }) as HTMLInputElement;
+      geminiDefaultModel.setAttribute('list', 'gemini-model-options');
+      geminiDefaultModel.placeholder = 'gemini-2.5-flash';
+
+      const geminiBaseUrl = h('input', { type: 'text', id: 'gemini-base-url', value: c.gemini_base_url ?? '' }) as HTMLInputElement;
+      geminiBaseUrl.placeholder = 'https://generativelanguage.googleapis.com/v1beta';
+
+      const geminiStatus = h('div', { class: 'runtime-status', 'aria-live': 'polite' });
+      const testGemini = async () => {
+        clear(geminiStatus);
+        geminiStatus.appendChild(h('span', { class: 'muted' }, 'Testing Gemini connection…'));
+        const params: Record<string, unknown> = {
+          runtime: 'gemini',
+          gemini_base_url: geminiBaseUrl.value.trim(),
+        };
+        if (geminiKey.value.trim()) params.gemini_api_key = geminiKey.value.trim();
+        const r = await call<RuntimeCheck>('runtime/check', params);
+        clear(geminiStatus);
+        if (!r.ok) {
+          geminiStatus.appendChild(h('span', { class: 'notice error' }, errorText(r.error)));
+          return;
+        }
+        const res = r.result;
+        if (!res.found || !res.auth?.logged_in) {
+          geminiStatus.appendChild(h('p', { class: 'notice warn' }, visibleText(res.auth?.error || 'Gemini API key is missing or could not authenticate.')));
+        } else {
+          const count = res.models?.length ?? 0;
+          geminiStatus.appendChild(h('div', null,
+            h('span', { class: 'badge ok' }, 'connected'),
+            ' ',
+            visibleText(`Authenticated (${res.auth.auth_method || 'api_key'}) · ${plural(count, 'model')} available`)));
+        }
+      };
+
+      pullProgressListener = (prog) => {
+        renderPulls();
+        if (prog.done && prog.ok) {
+          void refreshModelsTab();
+        }
+      };
+
       const check = async () => {
         clear(status);
         status.appendChild(h('span', { class: 'muted' }, 'Checking…'));
@@ -3018,7 +3571,7 @@ async function openSettings(initialTab = 'general'): Promise<void> {
       };
       const save = async () => {
         clear(message);
-        const r = await call<UserConfig>('config/write', {
+        const payload: Record<string, unknown> = {
           user_name: profileName.value.trim(),
           claude_path: path.value.trim(),
           allow_bypass_permissions: bypass.checked,
@@ -3028,7 +3581,24 @@ async function openSettings(initialTab = 'general'): Promise<void> {
           shared_system_prompt: sharedPrompt.value,
           claude_system_prompt: claudePrompt.value,
           codex_system_prompt: codexPrompt.value,
-        });
+          gemini_system_prompt: geminiPrompt.value,
+          local_system_prompt: localPrompt.value,
+          gemini_base_url: geminiBaseUrl.value.trim(),
+          gemini_default_model: geminiDefaultModel.value.trim(),
+          local_backend: localBackend.value,
+          ollama_url: ollamaUrl.value.trim(),
+          open_webui_url: openWebUiUrl.value.trim(),
+          open_terminal_path: openTerminalPath.value.trim(),
+          open_terminal_url: openTerminalUrl.value.trim(),
+        };
+        if (geminiKey.value.trim()) payload.gemini_api_key = geminiKey.value.trim();
+        else if (clearGeminiKey) payload.gemini_api_key = '';
+        if (openWebUiKey.value.trim()) payload.open_webui_api_key = openWebUiKey.value.trim();
+        else if (clearOpenWebUiKey) payload.open_webui_api_key = '';
+        if (openTerminalKey.value.trim()) payload.open_terminal_api_key = openTerminalKey.value.trim();
+        else if (clearOpenTerminalKey) payload.open_terminal_api_key = '';
+
+        const r = await call<UserConfig>('config/write', payload);
         if (!r.ok) message.appendChild(h('p', { class: 'notice error' }, errorText(r.error)));
         else {
           setGreetingName(r.result.user_name ?? profileName.value);
@@ -3059,6 +3629,402 @@ async function openSettings(initialTab = 'general'): Promise<void> {
       });
       const usageSettings = h('div', { id: 'usage-settings' });
       renderUsageSettings(usageSettings);
+
+      // --- Skills & Commands tab ---
+      const skillsNotice = h('div', { 'aria-live': 'polite' });
+      const commandsListBox = h('div', { class: 'local-models-list' });
+      const skillsListBox = h('div', { class: 'local-models-list' });
+      const importStatus = h('div', { 'aria-live': 'polite' });
+      const importPreviewBox = h('div', { class: 'skills-import-preview', hidden: true });
+
+      let savedSkillsList: NativeSkill[] = [];
+      let savedCommandsList: NativeCommand[] = [];
+      let editingCommandName: string | null = null;
+      let editingSkillSlug: string | null = null;
+
+      // Inline Command form
+      const cmdForm = h('div', { class: 'skills-inline-form', hidden: true });
+      const cmdFormTitle = h('h4', { class: 'models-subheading' }, 'New slash command');
+      const cmdNameInput = h('input', { type: 'text', id: 'cmd-name' }) as HTMLInputElement;
+      cmdNameInput.placeholder = 'e.g. review (used as /review)';
+      const cmdDescInput = h('input', { type: 'text', id: 'cmd-desc' }) as HTMLInputElement;
+      cmdDescInput.placeholder = 'Short description shown in autocomplete';
+      const cmdHintInput = h('input', { type: 'text', id: 'cmd-hint' }) as HTMLInputElement;
+      cmdHintInput.placeholder = 'Optional argument hint, e.g. <file>';
+      const cmdContentInput = h('textarea', {
+        id: 'cmd-content',
+        class: 'system-prompt',
+      }) as HTMLTextAreaElement;
+      cmdContentInput.placeholder = 'Prompt template. Use {{input}} where arguments should be inserted, or leave it out to append arguments.';
+      cmdContentInput.rows = 5;
+      cmdContentInput.maxLength = 32768;
+
+      const openCommandForm = (cmd?: NativeCommand) => {
+        editingCommandName = cmd ? cmd.name : null;
+        cmdFormTitle.textContent = cmd ? `Edit /${cmd.name}` : 'New slash command';
+        cmdNameInput.value = cmd ? cmd.name : '';
+        cmdNameInput.disabled = !!cmd;
+        cmdDescInput.value = cmd ? cmd.description : '';
+        cmdHintInput.value = cmd ? cmd.argument_hint : '';
+        cmdContentInput.value = cmd ? cmd.content : '';
+        cmdForm.hidden = false;
+        (cmd ? cmdDescInput : cmdNameInput).focus();
+      };
+
+      const saveCommandForm = async () => {
+        clear(skillsNotice);
+        const name = cmdNameInput.value.trim().replace(/^\/+/, '');
+        const content = cmdContentInput.value;
+        if (!name || !content.trim()) {
+          skillsNotice.appendChild(h('p', { class: 'notice error' }, 'Command name and prompt template are required.'));
+          return;
+        }
+        const r = await call<{ command: NativeCommand }>('commands/save', {
+          name,
+          title: editingCommandName ? (savedCommandsList.find((x) => x.name === editingCommandName)?.title ?? '') : '',
+          description: cmdDescInput.value.trim(),
+          argument_hint: cmdHintInput.value.trim(),
+          content,
+        });
+        if (!r.ok) {
+          skillsNotice.appendChild(h('p', { class: 'notice error' }, errorText(r.error)));
+          return;
+        }
+        cmdForm.hidden = true;
+        await refreshSkillsTab();
+        await refreshNativeCommands();
+      };
+
+      cmdForm.append(
+        cmdFormTitle,
+        h('label', { for: 'cmd-name' }, 'Command name'),
+        cmdNameInput,
+        h('label', { for: 'cmd-desc' }, 'Description'),
+        cmdDescInput,
+        h('label', { for: 'cmd-hint' }, 'Argument hint (optional)'),
+        cmdHintInput,
+        h('label', { for: 'cmd-content' }, 'Prompt template'),
+        cmdContentInput,
+        h('div', { class: 'row skills-form-actions' },
+          h('button', { type: 'button', class: 'small', onclick: () => void saveCommandForm() }, 'Save command'),
+          h('button', { type: 'button', class: 'small', onclick: () => { cmdForm.hidden = true; } }, 'Cancel')),
+      );
+
+      // Inline Skill form
+      const skillForm = h('div', { class: 'skills-inline-form', hidden: true });
+      const skillFormTitle = h('h4', { class: 'models-subheading' }, 'New skill');
+      const skillNameInput = h('input', { type: 'text', id: 'skill-name' }) as HTMLInputElement;
+      skillNameInput.placeholder = 'e.g. Code Review Guidelines';
+      const skillDescInput = h('input', { type: 'text', id: 'skill-desc' }) as HTMLInputElement;
+      skillDescInput.placeholder = 'Short description of when to use this skill';
+      const skillContentInput = h('textarea', {
+        id: 'skill-content',
+        class: 'system-prompt',
+      }) as HTMLTextAreaElement;
+      skillContentInput.placeholder = 'Markdown instructions injected into model context when enabled…';
+      skillContentInput.rows = 6;
+      skillContentInput.maxLength = 65536;
+      const skillEnabledInput = h('input', { type: 'checkbox', id: 'skill-enabled' }) as HTMLInputElement;
+      skillEnabledInput.checked = true;
+
+      const openSkillForm = (skill?: NativeSkill) => {
+        editingSkillSlug = skill ? skill.slug : null;
+        skillFormTitle.textContent = skill ? `Edit skill: ${skill.name}` : 'New skill';
+        skillNameInput.value = skill ? skill.name : '';
+        skillDescInput.value = skill ? skill.description : '';
+        skillContentInput.value = skill ? skill.content : '';
+        skillEnabledInput.checked = skill ? skill.enabled : true;
+        skillForm.hidden = false;
+        skillNameInput.focus();
+      };
+
+      const saveSkillForm = async () => {
+        clear(skillsNotice);
+        const name = skillNameInput.value.trim();
+        const content = skillContentInput.value;
+        if (!name || !content.trim()) {
+          skillsNotice.appendChild(h('p', { class: 'notice error' }, 'Skill name and instructions are required.'));
+          return;
+        }
+        const payload: Record<string, unknown> = {
+          name,
+          description: skillDescInput.value.trim(),
+          content,
+          enabled: skillEnabledInput.checked,
+        };
+        if (editingSkillSlug) payload.slug = editingSkillSlug;
+        const r = await call<{ skill: NativeSkill }>('skills/save', payload);
+        if (!r.ok) {
+          skillsNotice.appendChild(h('p', { class: 'notice error' }, errorText(r.error)));
+          return;
+        }
+        skillForm.hidden = true;
+        await refreshSkillsTab();
+      };
+
+      skillForm.append(
+        skillFormTitle,
+        h('label', { for: 'skill-name' }, 'Name'),
+        skillNameInput,
+        h('label', { for: 'skill-desc' }, 'Description'),
+        skillDescInput,
+        h('label', { for: 'skill-content' }, 'Instructions (Markdown)'),
+        skillContentInput,
+        h('label', { class: 'toggle' }, skillEnabledInput, ' Enabled for new prompts'),
+        h('div', { class: 'row skills-form-actions' },
+          h('button', { type: 'button', class: 'small', onclick: () => void saveSkillForm() }, 'Save skill'),
+          h('button', { type: 'button', class: 'small', onclick: () => { skillForm.hidden = true; } }, 'Cancel')),
+      );
+
+      const renderCommandsList = () => {
+        clear(commandsListBox);
+        if (!savedCommandsList.length) {
+          commandsListBox.appendChild(h('p', { class: 'muted small' }, 'No custom slash commands yet. Create one or import from Open WebUI below.'));
+          return;
+        }
+        for (const cmd of savedCommandsList) {
+          const row = h('div', { class: 'local-model-row' },
+            h('div', { class: 'local-model-info' },
+              h('div', { class: 'local-model-name' },
+                h('code', null, `/${cmd.name}`),
+                cmd.argument_hint ? h('span', { class: 'muted small' }, visibleText(` ${cmd.argument_hint}`)) : null,
+                cmd.source === 'open-webui' ? h('span', { class: 'badge' }, 'Open WebUI') : null),
+              cmd.description ? h('div', { class: 'muted small' }, visibleText(cmd.description)) : null),
+            h('div', { class: 'local-model-actions' },
+              h('button', { type: 'button', class: 'small', onclick: () => openCommandForm(cmd) }, 'Edit'),
+              h('button', {
+                type: 'button',
+                class: 'small danger',
+                onclick: async () => {
+                  clear(skillsNotice);
+                  const r = await call('commands/delete', { name: cmd.name });
+                  if (!r.ok) {
+                    skillsNotice.appendChild(h('p', { class: 'notice error' }, errorText(r.error)));
+                    return;
+                  }
+                  await refreshSkillsTab();
+                  await refreshNativeCommands();
+                },
+              }, 'Delete')));
+          commandsListBox.appendChild(row);
+        }
+      };
+
+      const renderSkillsList = () => {
+        clear(skillsListBox);
+        if (!savedSkillsList.length) {
+          skillsListBox.appendChild(h('p', { class: 'muted small' }, 'No native skills saved yet. Skills are stored as SKILL.md files in ~/.config/licode/skills/.'));
+          return;
+        }
+        for (const skill of savedSkillsList) {
+          const toggle = h('input', {
+            type: 'checkbox',
+            class: 'switch',
+            'aria-label': `Enable ${skill.name}`,
+          }) as HTMLInputElement;
+          toggle.checked = skill.enabled;
+          toggle.addEventListener('change', async () => {
+            clear(skillsNotice);
+            const r = await call<{ skill: NativeSkill }>('skills/save', {
+              slug: skill.slug,
+              name: skill.name,
+              description: skill.description,
+              content: skill.content,
+              enabled: toggle.checked,
+              source: skill.source,
+            });
+            if (!r.ok) {
+              toggle.checked = !toggle.checked;
+              skillsNotice.appendChild(h('p', { class: 'notice error' }, errorText(r.error)));
+              return;
+            }
+            skill.enabled = toggle.checked;
+          });
+          const row = h('div', { class: 'local-model-row' },
+            h('div', { class: 'local-model-info' },
+              h('div', { class: 'local-model-name' },
+                visibleText(skill.name),
+                ' ',
+                h('span', { class: 'muted small' }, visibleText(`(${skill.slug})`)),
+                skill.source === 'open-webui' ? h('span', { class: 'badge' }, 'Open WebUI') : null),
+              skill.description ? h('div', { class: 'muted small' }, visibleText(skill.description)) : null),
+            h('div', { class: 'local-model-actions' },
+              toggle,
+              h('button', { type: 'button', class: 'small', onclick: () => openSkillForm(skill) }, 'Edit'),
+              h('button', {
+                type: 'button',
+                class: 'small danger',
+                onclick: async () => {
+                  clear(skillsNotice);
+                  const r = await call('skills/delete', { slug: skill.slug });
+                  if (!r.ok) {
+                    skillsNotice.appendChild(h('p', { class: 'notice error' }, errorText(r.error)));
+                    return;
+                  }
+                  await refreshSkillsTab();
+                },
+              }, 'Delete')));
+          skillsListBox.appendChild(row);
+        }
+      };
+
+      const refreshSkillsTab = async () => {
+        const [skRes, cmdRes] = await Promise.all([
+          call<{ skills: NativeSkill[] }>('skills/list'),
+          call<{ commands: NativeCommand[] }>('commands/list'),
+        ]);
+        if (skRes.ok) savedSkillsList = skRes.result.skills ?? [];
+        if (cmdRes.ok) savedCommandsList = cmdRes.result.commands ?? [];
+        renderCommandsList();
+        renderSkillsList();
+      };
+
+      // Open WebUI Import preview & apply
+      const renderImportPreview = (preview: OpenWebUiImportPreview) => {
+        clear(importPreviewBox);
+        if (preview.warnings?.length) {
+          for (const w of preview.warnings) {
+            importPreviewBox.appendChild(h('p', { class: 'notice warn' }, visibleText(w)));
+          }
+        }
+        if (!preview.commands.length && !preview.skills.length) {
+          importPreviewBox.appendChild(h('p', { class: 'muted small' }, 'No commands or skills were found in the import source.'));
+          importPreviewBox.hidden = false;
+          return;
+        }
+        const overwriteCb = h('input', { type: 'checkbox', id: 'import-overwrite' }) as HTMLInputElement;
+        const selectedCmds = new Set<number>(preview.commands.map((_, i) => i));
+        const selectedSkills = new Set<number>(preview.skills.map((_, i) => i));
+
+        importPreviewBox.appendChild(h('div', { class: 'skills-section-head' },
+          h('strong', null, `Found ${plural(preview.commands.length, 'command')} and ${plural(preview.skills.length, 'skill')}`),
+          h('label', { class: 'toggle small' }, overwriteCb, ' Overwrite existing')));
+
+        if (preview.commands.length) {
+          importPreviewBox.appendChild(h('div', { class: 'models-subheading' }, 'Commands'));
+          const list = h('div', { class: 'local-models-list' });
+          preview.commands.forEach((cmd, idx) => {
+            const cb = h('input', { type: 'checkbox' }) as HTMLInputElement;
+            cb.checked = true;
+            cb.addEventListener('change', () => {
+              if (cb.checked) selectedCmds.add(idx);
+              else selectedCmds.delete(idx);
+            });
+            list.appendChild(h('label', { class: 'local-model-row skills-check-row' },
+              cb,
+              h('div', { class: 'local-model-info' },
+                h('div', { class: 'local-model-name' },
+                  h('code', null, `/${cmd.name}`),
+                  cmd.conflict ? h('span', { class: 'badge warn' }, 'exists') : null),
+                cmd.description ? h('div', { class: 'muted small' }, visibleText(cmd.description)) : null)));
+          });
+          importPreviewBox.appendChild(list);
+        }
+
+        if (preview.skills.length) {
+          importPreviewBox.appendChild(h('div', { class: 'models-subheading' }, 'Skills'));
+          const list = h('div', { class: 'local-models-list' });
+          preview.skills.forEach((skill, idx) => {
+            const cb = h('input', { type: 'checkbox' }) as HTMLInputElement;
+            cb.checked = true;
+            cb.addEventListener('change', () => {
+              if (cb.checked) selectedSkills.add(idx);
+              else selectedSkills.delete(idx);
+            });
+            list.appendChild(h('label', { class: 'local-model-row skills-check-row' },
+              cb,
+              h('div', { class: 'local-model-info' },
+                h('div', { class: 'local-model-name' },
+                  visibleText(skill.name),
+                  ' ',
+                  h('span', { class: 'muted small' }, visibleText(`(${skill.slug})`)),
+                  skill.conflict ? h('span', { class: 'badge warn' }, 'exists') : null),
+                skill.description ? h('div', { class: 'muted small' }, visibleText(skill.description)) : null)));
+          });
+          importPreviewBox.appendChild(list);
+        }
+
+        const applyBtn = h('button', {
+          type: 'button',
+          class: 'small',
+          onclick: async () => {
+            clear(importStatus);
+            const skills = preview.skills
+              .filter((_, i) => selectedSkills.has(i))
+              .map(({ slug, name, description, content, enabled, source }) => ({ slug, name, description, content, enabled, source }));
+            const commands = preview.commands
+              .filter((_, i) => selectedCmds.has(i))
+              .map(({ name, title, description, content, argument_hint, source }) => ({ name, title, description, content, argument_hint, source }));
+            if (!skills.length && !commands.length) {
+              importStatus.appendChild(h('p', { class: 'notice warn' }, 'Select at least one item to import.'));
+              return;
+            }
+            const res = await call<OpenWebUiImportApplyResult>('openWebUi/applyImport', {
+              skills,
+              commands,
+              overwrite: overwriteCb.checked,
+            });
+            if (!res.ok) {
+              importStatus.appendChild(h('p', { class: 'notice error' }, errorText(res.error)));
+              return;
+            }
+            const { imported_skills, imported_commands, skipped } = res.result;
+            const summary = `Imported ${plural(imported_skills, 'skill')} and ${plural(imported_commands, 'command')}${skipped ? ` (${skipped} skipped)` : ''}.`;
+            importStatus.appendChild(h('p', { class: 'notice ok' }, summary));
+            importPreviewBox.hidden = true;
+            clear(importPreviewBox);
+            await refreshSkillsTab();
+            await refreshNativeCommands();
+          },
+        }, 'Import selected');
+
+        importPreviewBox.appendChild(h('div', { class: 'row skills-form-actions' },
+          applyBtn,
+          h('button', {
+            type: 'button',
+            class: 'small',
+            onclick: () => {
+              importPreviewBox.hidden = true;
+              clear(importPreviewBox);
+            },
+          }, 'Cancel')));
+        importPreviewBox.hidden = false;
+      };
+
+      const fetchFromOpenWebUi = async () => {
+        clear(importStatus);
+        importStatus.appendChild(h('p', { class: 'muted small' }, 'Fetching prompts and skills from Open WebUI…'));
+        const params: Record<string, unknown> = { source: 'server' };
+        if (openWebUiUrl.value.trim()) params.url = openWebUiUrl.value.trim();
+        if (openWebUiKey.value.trim()) params.api_key = openWebUiKey.value.trim();
+        const r = await call<OpenWebUiImportPreview>('openWebUi/previewImport', params);
+        clear(importStatus);
+        if (!r.ok) {
+          importStatus.appendChild(h('p', { class: 'notice error' }, errorText(r.error)));
+          return;
+        }
+        renderImportPreview(r.result);
+      };
+
+      const importFileInput = h('input', { type: 'file', hidden: true }) as HTMLInputElement;
+      importFileInput.accept = '.json,application/json';
+      importFileInput.addEventListener('change', async () => {
+        const file = importFileInput.files?.[0];
+        importFileInput.value = '';
+        if (!file) return;
+        clear(importStatus);
+        if (file.size > 2 * 1024 * 1024) {
+          importStatus.appendChild(h('p', { class: 'notice error' }, 'JSON file is larger than 2 MiB.'));
+          return;
+        }
+        const text = await file.text();
+        const r = await call<OpenWebUiImportPreview>('openWebUi/previewImport', { source: 'json', json: text });
+        if (!r.ok) {
+          importStatus.appendChild(h('p', { class: 'notice error' }, errorText(r.error)));
+          return;
+        }
+        renderImportPreview(r.result);
+      });
       const sections: [string, string, string, Child[]][] = [
         [
           'general',
@@ -3079,6 +4045,84 @@ async function openSettings(initialTab = 'general'): Promise<void> {
               h('span', null, 'Developer mode', h('span', { class: 'setting-detail' }, 'Show sanitized runtime events, including unknown ones, in memory')),
               dev,
             ),
+          ],
+        ],
+        [
+          'models',
+          'Models',
+          'layers',
+          [
+            h('h3', null, 'Local Models'),
+            h('label', { for: 'local-backend' }, 'Backend'),
+            h('div', { class: 'row' }, localBackend, h('button', { type: 'button', onclick: () => void checkLocal() }, 'Check')),
+            ollamaFields,
+            openWebUiFields,
+            localStatus,
+            h('details', { class: 'open-terminal-details' },
+              h('summary', null, 'Open Terminal (optional tool runner)'),
+              openTerminalStatus,
+              h('label', { for: 'open-terminal-path' }, 'Open Terminal path (optional)'),
+              h('div', { class: 'row' }, openTerminalPath),
+              h('label', { for: 'open-terminal-url' }, 'Open Terminal URL (optional)'),
+              h('div', { class: 'row' }, openTerminalUrl),
+              h('label', { for: 'open-terminal-api-key' }, 'Open Terminal API key (optional)'),
+              h('div', { class: 'row' }, openTerminalKey, clearOpenTerminalKeyBtn)),
+            h('h4', { class: 'models-subheading' }, 'Installed Models'),
+            installedBox,
+            h('h4', { class: 'models-subheading' }, 'Install Local Models'),
+            pullsBox,
+            customPullMsg,
+            h('div', { class: 'row' },
+              customModelInput,
+              h('button', {
+                type: 'button',
+                onclick: () => {
+                  const val = customModelInput.value.trim();
+                  if (!val) return;
+                  customModelInput.value = '';
+                  void startPull(val);
+                },
+              }, 'Install')),
+            catalogBox,
+            h('hr', { class: 'settings-divider' }),
+            h('h3', null, 'Google Gemini'),
+            h('label', { for: 'gemini-api-key' }, 'API key'),
+            h('div', { class: 'row' }, geminiKey, clearGeminiKeyBtn),
+            h('label', { for: 'gemini-default-model' }, 'Default model'),
+            h('div', { class: 'row' }, geminiDefaultModel, geminiModelDatalist),
+            h('label', { for: 'gemini-base-url' }, 'Base URL (optional)'),
+            h('div', { class: 'row' }, geminiBaseUrl, h('button', { type: 'button', onclick: () => void testGemini() }, 'Test connection')),
+            geminiStatus,
+          ],
+        ],
+        [
+          'skills',
+          'Skills & Commands',
+          'sparkle',
+          [
+            skillsNotice,
+            h('div', { class: 'skills-section-head' },
+              h('h3', null, 'Slash Commands'),
+              h('button', { type: 'button', class: 'small', onclick: () => openCommandForm() }, 'New command')),
+            h('p', { class: 'muted small' }, 'Available in /command autocomplete across all runtimes. Use {{input}} for arguments.'),
+            cmdForm,
+            commandsListBox,
+            h('hr', { class: 'settings-divider' }),
+            h('div', { class: 'skills-section-head' },
+              h('h3', null, 'Skills'),
+              h('button', { type: 'button', class: 'small', onclick: () => openSkillForm() }, 'New skill')),
+            h('p', { class: 'muted small' }, 'Stored as SKILL.md files in ~/.config/licode/skills/ and automatically provided to models.'),
+            skillForm,
+            skillsListBox,
+            h('hr', { class: 'settings-divider' }),
+            h('h3', null, 'Import from Open WebUI'),
+            h('p', { class: 'muted small' }, 'Pull prompts and skills directly from your Open WebUI server (configured in Models) or import an exported JSON file.'),
+            h('div', { class: 'row' },
+              h('button', { type: 'button', class: 'small', onclick: () => void fetchFromOpenWebUi() }, 'Fetch from Open WebUI server'),
+              h('button', { type: 'button', class: 'small', onclick: () => importFileInput.click() }, 'Import from JSON file…'),
+              importFileInput),
+            importStatus,
+            importPreviewBox,
           ],
         ],
         [
@@ -3136,11 +4180,20 @@ async function openSettings(initialTab = 'general'): Promise<void> {
       const show = (id: string) => {
         tabs.querySelectorAll<HTMLElement>('[role="tab"]').forEach((t) => t.setAttribute('aria-selected', String(t.dataset.tab === id)));
         panes.querySelectorAll<HTMLElement>('[role="tabpanel"]').forEach((p) => (p.hidden = p.dataset.tab !== id));
+        if (id === 'models') {
+          void refreshModelsTab();
+        }
+        if (id === 'skills') {
+          void refreshSkillsTab();
+        }
         if (id === 'usage') {
           void refreshUsage('claude');
           void refreshUsage('codex');
+          void refreshUsage('gemini');
           const ui = current ? sessions.get(current) : undefined;
-          if (ui?.snap.runtime.name === 'claude' && ui.snap.state === 'idle') void call('session/requestUsage', { session_id: ui.snap.session_id });
+          if ((ui?.snap.runtime.name === 'claude' || ui?.snap.runtime.name === 'gemini') && ui.snap.state === 'idle') {
+            void call('session/requestUsage', { session_id: ui.snap.session_id });
+          }
         }
       };
       for (const [id, label, iconName, content] of sections) {
@@ -3166,6 +4219,7 @@ async function openSettings(initialTab = 'general'): Promise<void> {
     undefined,
     'settings',
   );
+  pullProgressListener = null;
 }
 
 function renderRuntimeCheck(box: HTMLElement, r: RuntimeCheck): void {
@@ -3173,7 +4227,7 @@ function renderRuntimeCheck(box: HTMLElement, r: RuntimeCheck): void {
     box.appendChild(h('p', { class: 'notice warn' }, visibleText(r.override_error ? `Path: ${r.override_error}` : 'Claude Code was not found on PATH or in the usual folders.')));
     return;
   }
-  box.appendChild(h('div', null, visibleText(`Found (${r.source}): ${r.path}`)));
+  box.appendChild(h('div', null, visibleText(`Found${r.source ? ` (${r.source})` : ''}: ${r.path ?? r.endpoint ?? ''}`)));
   if (r.version_error) box.appendChild(h('div', { class: 'notice error' }, visibleText(`Version: ${r.version_error}`)));
   if (r.version)
     box.appendChild(
@@ -3195,7 +4249,53 @@ async function refreshCodex(): Promise<void> {
   if (!current) renderWelcome();
 }
 
+// Gemini: whether an API key is configured and what models are available.
+async function refreshGemini(): Promise<void> {
+  const r = await call<RuntimeCheck>('runtime/check', { runtime: 'gemini' });
+  if (!r.ok) return;
+  geminiUsable = !!(r.result.found && r.result.auth?.logged_in);
+  geminiModels = r.result.models ?? [];
+  if (geminiUsable) void refreshUsage('gemini');
+  if (!current) renderWelcome();
+}
+
+// Local Models: Ollama / Open WebUI reachability and installed models.
+async function refreshLocalModels(): Promise<void> {
+  const [checkRes, listRes] = await Promise.all([
+    call<RuntimeCheck>('runtime/check', { runtime: 'local' }),
+    call<LocalModelsListResult>('localModels/list'),
+  ]);
+  if (listRes.ok) {
+    localModelsData = listRes.result;
+  }
+  if (checkRes.ok) {
+    localUsable = !!(checkRes.result.found && (checkRes.result.models?.length ?? 0) > 0);
+    localModels = checkRes.result.models ?? [];
+  } else if (listRes.ok && listRes.result.reachable) {
+    localUsable = listRes.result.installed.length > 0;
+    localModels = listRes.result.installed.map((m) => ({
+      value: m.name,
+      resolved_model: m.name,
+      display_name: m.name,
+      description: [m.parameter_size, m.quantization, m.size_bytes ? formatBytes(m.size_bytes) : ''].filter(Boolean).join(' · '),
+      supports_effort: false,
+      supported_efforts: [],
+    }));
+  }
+  if (!current) renderWelcome();
+}
+
+async function refreshNativeCommands(): Promise<void> {
+  const r = await call<{ commands: NativeCommand[] }>('commands/list');
+  if (!r.ok) return;
+  nativeCommands = r.result.commands ?? [];
+  if (!current) renderWelcome();
+}
+
 async function refreshWelcome(): Promise<void> {
+  void refreshGemini();
+  void refreshLocalModels();
+  void refreshNativeCommands();
   const el = $('#welcome-runtime');
   el.textContent = 'Checking Claude Code…';
   const r = await call<RuntimeCheck>('runtime/check');
@@ -3206,7 +4306,7 @@ async function refreshWelcome(): Promise<void> {
   }
   const c = r.result;
   if (!c.found) el.textContent = 'Claude Code was not found. Install it, or set its path in Provider settings.';
-  else if (!c.version) el.textContent = `Claude Code at ${c.path}: ${c.version_error ?? 'version unknown'}`;
+  else if (!c.version) el.textContent = `Claude Code at ${c.path ?? ''}: ${c.version_error ?? 'version unknown'}`;
   else
     el.textContent = `Claude Code ${c.version}${c.tested ? '' : c.version_status === 'refused' ? ' (not verified; sessions are refused)' : ' (not verified with this Licode)'}${c.auth?.logged_in === false ? ' · not signed in' : c.auth?.logged_in ? ' · signed in' : ''}`;
 }
@@ -3237,6 +4337,20 @@ function onNotification(n: Notification): void {
   }
   if (n.method === 'app/openPending') {
     void openPending();
+    return;
+  }
+  if (n.method === 'localModels/pullProgress') {
+    const prog = p as LocalModelPullProgress;
+    if (prog.pull_id) {
+      activePulls.set(prog.pull_id, prog);
+      pullProgressListener?.(prog);
+      if (prog.done && prog.ok) {
+        void refreshLocalModels().then(() => {
+          activePulls.delete(prog.pull_id);
+          pullProgressListener?.(prog);
+        });
+      }
+    }
     return;
   }
   if (n.method === 'session/updated' && p.session?.creator_session_id && !sessions.has(p.session.session_id)) {
@@ -3342,7 +4456,7 @@ function onNotification(n: Notification): void {
       const state = providerUsage[ui.snap.runtime.name];
       ui.usage = p.report as UsageReport;
       state.report = ui.usage;
-      state.models = ui.snap.models;
+      if (ui.snap.models.length) state.models = ui.snap.models;
       state.checkedAt = Date.now();
       state.error = undefined;
       updateUsageViews();

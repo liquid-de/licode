@@ -22,10 +22,12 @@ namespace licode {
 enum class Runtime {
     Claude, // Claude Code (`claude -p` stream-json)
     Codex,  // Codex (`codex app-server` JSON-RPC)
+    Gemini, // Google Gemini (OpenAI-compatible endpoint)
+    Local,  // Local models (Ollama / Open WebUI)
 };
 
-QString runtimeName(Runtime runtime);  // "claude", "codex"
-QString runtimeTitle(Runtime runtime); // "Claude Code", "Codex"
+QString runtimeName(Runtime runtime);  // "claude", "codex", "gemini", "local"
+QString runtimeTitle(Runtime runtime); // "Claude Code", "Codex", "Gemini", "Local Models"
 std::optional<Runtime> parseRuntime(const QString &name);
 QList<Runtime> allRuntimes();
 

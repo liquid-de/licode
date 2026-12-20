@@ -11,6 +11,11 @@
 #include "codex/codexprobe.h"
 #include "codex/codexsession.h"
 #include "codex/codexversion.h"
+#include "local/ollamamanager.h"
+#include "openai/geminiusagetracker.h"
+#include "openai/openaicompatclient.h"
+#include "openai/openaicompatession.h"
+#include "openai/openterminalexecutor.h"
 #include "import/runtimestores.h"
 #include "config.h"
 #include "diff/diffjson.h"
@@ -23,6 +28,7 @@
 #include "runtimeenvironment.h"
 #include "sessioncontext.h"
 #include "sessionstore.h"
+#include "skillsstore.h"
 
 #include <QCoreApplication>
 #include <QDir>
@@ -41,8 +47,10 @@
 #include <QUuid>
 #include <QProcessEnvironment>
 #include <QRegularExpression>
+#include <QSet>
 #include <QSocketNotifier>
 #include <QTemporaryDir>
+#include <QUrl>
 #include <QThreadPool>
 #include <QTimer>
 
@@ -446,6 +454,24 @@ public:
         m_input = std::make_unique<QSocketNotifier>(STDIN_FILENO, QSocketNotifier::Read);
         connect(m_input.get(), &QSocketNotifier::activated, this, [this] { onInput(); });
         m_workers.setMaxThreadCount(4);
+        connect(&m_ollama, &OllamaManager::pullProgress, this,
+                [this](const QString &pullId, const QString &model, const QString &status,
+                       qint64 completed, qint64 total, int percent,
+                       bool done, bool ok, const QString &error) {
+                    if (done && ok)
+                        m_modelLists.erase(Runtime::Local);
+                    notify(QStringLiteral("localModels/pullProgress"), {
+                        {QStringLiteral("pull_id"), pullId},
+                        {QStringLiteral("model"), model},
+                        {QStringLiteral("status"), status},
+                        {QStringLiteral("completed"), double(completed)},
+                        {QStringLiteral("total"), double(total)},
+                        {QStringLiteral("percent"), percent},
+                        {QStringLiteral("done"), done},
+                        {QStringLiteral("ok"), ok},
+                        {QStringLiteral("error"), error},
+                    });
+                });
         startSessionBridge();
         m_loop.exec();
         return m_exitCode;
@@ -866,6 +892,30 @@ private:
             return contextWrite(p);
         if (m == QLatin1String("context/delete"))
             return contextDelete(p);
+        if (m == QLatin1String("localModels/list"))
+            return localModelsList(id);
+        if (m == QLatin1String("localModels/pull"))
+            return localModelsPull(p);
+        if (m == QLatin1String("localModels/cancelPull"))
+            return localModelsCancelPull(p);
+        if (m == QLatin1String("localModels/delete"))
+            return localModelsDelete(p, id);
+        if (m == QLatin1String("skills/list"))
+            return skillsList();
+        if (m == QLatin1String("skills/save"))
+            return skillsSave(p);
+        if (m == QLatin1String("skills/delete"))
+            return skillsDelete(p);
+        if (m == QLatin1String("commands/list"))
+            return commandsList();
+        if (m == QLatin1String("commands/save"))
+            return commandsSave(p);
+        if (m == QLatin1String("commands/delete"))
+            return commandsDelete(p);
+        if (m == QLatin1String("openWebUi/previewImport"))
+            return openWebUiPreviewImport(p, id);
+        if (m == QLatin1String("openWebUi/applyImport"))
+            return openWebUiApplyImport(p);
         throw RpcFailure{MethodNotFound, QStringLiteral("unknown method \"%1\"").arg(m)};
     }
 
@@ -939,6 +989,19 @@ private:
             {QStringLiteral("shared_system_prompt"), c.sharedSystemPrompt},
             {QStringLiteral("claude_system_prompt"), c.claudeSystemPrompt},
             {QStringLiteral("codex_system_prompt"), c.codexSystemPrompt},
+            {QStringLiteral("gemini_system_prompt"), c.geminiSystemPrompt},
+            {QStringLiteral("local_system_prompt"), c.localSystemPrompt},
+            {QStringLiteral("gemini_api_key_set"), !effectiveGeminiApiKey(c).isEmpty()},
+            {QStringLiteral("gemini_api_key_in_config"), !c.geminiApiKey.isEmpty()},
+            {QStringLiteral("gemini_base_url"), c.geminiBaseUrl},
+            {QStringLiteral("gemini_default_model"), c.geminiDefaultModel},
+            {QStringLiteral("local_backend"), c.localBackend},
+            {QStringLiteral("ollama_url"), c.ollamaUrl},
+            {QStringLiteral("open_webui_url"), c.openWebUiUrl},
+            {QStringLiteral("open_webui_api_key_set"), !c.openWebUiApiKey.isEmpty()},
+            {QStringLiteral("open_terminal_path"), c.openTerminalPath},
+            {QStringLiteral("open_terminal_url"), c.openTerminalUrl},
+            {QStringLiteral("open_terminal_api_key_set"), !c.openTerminalApiKey.isEmpty()},
             {QStringLiteral("problems"), problems},
             {QStringLiteral("warnings"), QJsonArray::fromStringList(c.warnings)},
         };
@@ -983,12 +1046,16 @@ private:
             c.claudeSystemPrompt = p.string("claude_system_prompt", true, kMaxSystemPromptChars);
         if (p.o.contains(QStringLiteral("codex_system_prompt")))
             c.codexSystemPrompt = p.string("codex_system_prompt", true, kMaxSystemPromptChars);
+        if (p.o.contains(QStringLiteral("gemini_system_prompt")))
+            c.geminiSystemPrompt = p.string("gemini_system_prompt", true, kMaxSystemPromptChars);
+        if (p.o.contains(QStringLiteral("local_system_prompt")))
+            c.localSystemPrompt = p.string("local_system_prompt", true, kMaxSystemPromptChars);
         QString err;
         if (!saveUserSettings(c, &err))
             throw refusal(Refused, ExitFailure, QStringLiteral("config_error"), err);
         for (auto &[id, s] : m_sessions)
             applyBypassOptIn(*s, c.allowBypassPermissions);
-        m_modelLists.clear(); // a runtime path may have changed
+        m_modelLists.clear(); // a runtime path or provider setting may have changed
         if (p.o.contains(QStringLiteral("claude_path"))) {
             const QString path = p.string("claude_path", false);
             if (!path.isEmpty() && !QDir::isAbsolutePath(path))
@@ -1003,6 +1070,39 @@ private:
             if (!saveProviderOverride(QStringLiteral("codex"), path, &err))
                 throw refusal(Refused, ExitFailure, QStringLiteral("config_error"), err);
         }
+        bool providerSettingsTouched = false;
+        auto updateProviderStr = [&](const char *key, QString &dst, int maxLen = 2048) {
+            if (p.o.contains(QLatin1StringView(key))) {
+                dst = p.string(key, false, maxLen);
+                providerSettingsTouched = true;
+            }
+        };
+        updateProviderStr("gemini_api_key", c.geminiApiKey, 1024);
+        updateProviderStr("gemini_base_url", c.geminiBaseUrl, 1024);
+        updateProviderStr("gemini_default_model", c.geminiDefaultModel, 256);
+        updateProviderStr("local_backend", c.localBackend, 64);
+        updateProviderStr("ollama_url", c.ollamaUrl, 1024);
+        updateProviderStr("open_webui_url", c.openWebUiUrl, 1024);
+        updateProviderStr("open_webui_api_key", c.openWebUiApiKey, 1024);
+        updateProviderStr("open_terminal_path", c.openTerminalPath, 4096);
+        updateProviderStr("open_terminal_url", c.openTerminalUrl, 1024);
+        updateProviderStr("open_terminal_api_key", c.openTerminalApiKey, 1024);
+        if (providerSettingsTouched) {
+            if (!c.openTerminalPath.isEmpty() && !QDir::isAbsolutePath(c.openTerminalPath))
+                Params::bad(QStringLiteral("\"open_terminal_path\" must be an absolute path"));
+            if (!isLocalBackend(c.localBackend))
+                Params::bad(QStringLiteral("\"local_backend\" must be \"ollama\" or \"open-webui\""));
+            if (c.geminiBaseUrl.isEmpty())
+                c.geminiBaseUrl = QStringLiteral("https://generativelanguage.googleapis.com/v1beta/openai");
+            if (c.geminiDefaultModel.isEmpty())
+                c.geminiDefaultModel = QStringLiteral("gemini-2.5-flash");
+            if (c.ollamaUrl.isEmpty())
+                c.ollamaUrl = QStringLiteral("http://127.0.0.1:11434");
+            if (c.openWebUiUrl.isEmpty())
+                c.openWebUiUrl = QStringLiteral("http://127.0.0.1:8080");
+            if (!saveProviderSettings(c, &err))
+                throw refusal(Refused, ExitFailure, QStringLiteral("config_error"), err);
+        }
         return configRead();
     }
 
@@ -1015,8 +1115,133 @@ private:
     {
         requireSafeProfile();
         const Runtime runtime = runtimeParam(p, "runtime").value_or(Runtime::Claude);
-        const bool codex = runtime == Runtime::Codex;
         const UserConfig c = loadUserConfig();
+        if (runtime == Runtime::Gemini) {
+            const QString baseUrl = p.o.contains(QStringLiteral("gemini_base_url"))
+                ? p.string("gemini_base_url", false, 1024) : c.geminiBaseUrl;
+            const QString apiKey = p.o.contains(QStringLiteral("gemini_api_key"))
+                ? p.string("gemini_api_key", false, 1024) : effectiveGeminiApiKey(c);
+            QJsonObject out{
+                {QStringLiteral("runtime"), QStringLiteral("gemini")},
+                {QStringLiteral("endpoint"), baseUrl},
+                {QStringLiteral("version"), QStringLiteral("openai-compat")},
+                {QStringLiteral("version_status"), QStringLiteral("verified")},
+                {QStringLiteral("tested"), true},
+                {QStringLiteral("tested_versions"), QJsonArray{}},
+            };
+            const QString urlErr = validateEndpointUrl(baseUrl);
+            if (!urlErr.isEmpty()) {
+                out.insert(QStringLiteral("found"), false);
+                out.insert(QStringLiteral("auth"), QJsonObject{{QStringLiteral("logged_in"), false},
+                                                               {QStringLiteral("auth_method"), QStringLiteral("api_key")},
+                                                               {QStringLiteral("error"), urlErr}});
+                return out;
+            }
+            if (apiKey.isEmpty()) {
+                out.insert(QStringLiteral("found"), false);
+                out.insert(QStringLiteral("auth"), QJsonObject{{QStringLiteral("logged_in"), false},
+                                                               {QStringLiteral("auth_method"), QStringLiteral("api_key")},
+                                                               {QStringLiteral("error"), QStringLiteral("Gemini API key is not configured")}});
+                return out;
+            }
+            auto *client = new OpenAICompatClient(this);
+            connect(client, &OpenAICompatClient::modelsListed, this,
+                    [this, id, client, out](const QList<OpenAIModelEntry> &entries) mutable {
+                        client->deleteLater();
+                        if (m_quitting)
+                            return;
+                        QList<ModelInfo> models;
+                        for (const OpenAIModelEntry &e : entries) {
+                            ModelInfo m;
+                            m.value = e.id;
+                            m.resolvedModel = e.id;
+                            m.displayName = e.displayName;
+                            m.isDefault = e.id == QLatin1String("gemini-2.5-flash");
+                            models.append(m);
+                        }
+                        out.insert(QStringLiteral("found"), true);
+                        out.insert(QStringLiteral("auth"), QJsonObject{{QStringLiteral("logged_in"), true},
+                                                                       {QStringLiteral("auth_method"), QStringLiteral("api_key")},
+                                                                       {QStringLiteral("error"), QString()}});
+                        out.insert(QStringLiteral("models"), modelsToJson(models));
+                        out.insert(QStringLiteral("models_reported"), true);
+                        respond(id, out);
+                    });
+            connect(client, &OpenAICompatClient::modelsListFailed, this,
+                    [this, id, client, out](const QString &error) mutable {
+                        client->deleteLater();
+                        if (m_quitting)
+                            return;
+                        out.insert(QStringLiteral("found"), false);
+                        out.insert(QStringLiteral("auth"), QJsonObject{{QStringLiteral("logged_in"), false},
+                                                                       {QStringLiteral("auth_method"), QStringLiteral("api_key")},
+                                                                       {QStringLiteral("error"), error}});
+                        out.insert(QStringLiteral("models"), QJsonArray{});
+                        out.insert(QStringLiteral("models_reported"), false);
+                        respond(id, out);
+                    });
+            client->listModels(QUrl(baseUrl, QUrl::StrictMode), apiKey);
+            return std::nullopt;
+        }
+        if (runtime == Runtime::Local) {
+            const QString backend = p.o.contains(QStringLiteral("local_backend"))
+                ? p.string("local_backend", false, 64) : c.localBackend;
+            const QString ollamaUrl = p.o.contains(QStringLiteral("ollama_url"))
+                ? p.string("ollama_url", false, 1024) : c.ollamaUrl;
+            const QString openWebUiUrl = p.o.contains(QStringLiteral("open_webui_url"))
+                ? p.string("open_webui_url", false, 1024) : c.openWebUiUrl;
+            const QString openWebUiApiKey = p.o.contains(QStringLiteral("open_webui_api_key"))
+                ? p.string("open_webui_api_key", false, 1024) : c.openWebUiApiKey;
+            const QString endpoint = backend == QLatin1String("open-webui") ? openWebUiUrl : ollamaUrl;
+            const QString otPath = OpenTerminalExecutor::discoverOpenTerminal(c.openTerminalPath);
+            QJsonObject out{
+                {QStringLiteral("runtime"), QStringLiteral("local")},
+                {QStringLiteral("backend"), backend},
+                {QStringLiteral("endpoint"), endpoint},
+                {QStringLiteral("version"), backend},
+                {QStringLiteral("version_status"), QStringLiteral("verified")},
+                {QStringLiteral("tested"), true},
+                {QStringLiteral("tested_versions"), QJsonArray{}},
+                {QStringLiteral("open_terminal_available"), !otPath.isEmpty() || !c.openTerminalUrl.isEmpty()},
+                {QStringLiteral("open_terminal_path"), otPath},
+            };
+            const QString urlErr = validateEndpointUrl(endpoint);
+            if (!urlErr.isEmpty()) {
+                out.insert(QStringLiteral("found"), false);
+                out.insert(QStringLiteral("auth"), QJsonObject{{QStringLiteral("logged_in"), false},
+                                                               {QStringLiteral("auth_method"), backend},
+                                                               {QStringLiteral("error"), urlErr}});
+                return out;
+            }
+            auto *mgr = new OllamaManager(this);
+            mgr->configure(backend, QUrl(ollamaUrl, QUrl::StrictMode),
+                           QUrl(openWebUiUrl, QUrl::StrictMode), openWebUiApiKey);
+            mgr->listInstalled([this, id, mgr, backend, out](bool reachable, const QList<LocalModelInfo> &installed,
+                                                             const QString &error) mutable {
+                mgr->deleteLater();
+                if (m_quitting)
+                    return;
+                QList<ModelInfo> models;
+                for (const LocalModelInfo &lm : installed) {
+                    ModelInfo m;
+                    m.value = lm.name;
+                    m.resolvedModel = lm.name;
+                    m.displayName = lm.name;
+                    m.description = lm.parameterSize;
+                    m.isDefault = models.isEmpty();
+                    models.append(m);
+                }
+                out.insert(QStringLiteral("found"), reachable);
+                out.insert(QStringLiteral("auth"), QJsonObject{{QStringLiteral("logged_in"), reachable},
+                                                               {QStringLiteral("auth_method"), backend},
+                                                               {QStringLiteral("error"), error}});
+                out.insert(QStringLiteral("models"), modelsToJson(models));
+                out.insert(QStringLiteral("models_reported"), reachable);
+                respond(id, out);
+            });
+            return std::nullopt;
+        }
+        const bool codex = runtime == Runtime::Codex;
         bool overrideSet = codex ? c.codexOverrideSet : c.claudeOverrideSet;
         QString overridePath = codex ? c.codexPathOverride : c.claudePathOverride;
         const char *pathKey = codex ? "codex_path" : "claude_path";
@@ -1081,7 +1306,7 @@ private:
             return std::nullopt;
         const auto r = parseRuntime(name);
         if (!r)
-            Params::bad(QStringLiteral("unknown runtime \"%1\" (expected claude or codex)").arg(name));
+            Params::bad(QStringLiteral("unknown runtime \"%1\" (expected claude, codex, gemini or local)").arg(name));
         return r;
     }
 
@@ -1244,6 +1469,25 @@ private:
         }
         const PermissionMode mode = c && c->state() != AgentSession::State::Ended ? c->mode() : s.mode;
         const std::optional<ReasoningEffort> effort = c && c->state() != AgentSession::State::Ended ? c->effort() : s.effort;
+        QJsonArray commands = c ? c->commands() : QJsonArray{};
+        QSet<QString> seenCommands;
+        for (const QJsonValue &v : commands) {
+            const QString n = normalizeCommandName(v.toObject().value(QStringLiteral("name")).toString()).toLower();
+            if (!n.isEmpty())
+                seenCommands.insert(n);
+        }
+        for (const NativeCommand &nc : listCommands()) {
+            if (seenCommands.contains(nc.name.toLower()))
+                continue;
+            seenCommands.insert(nc.name.toLower());
+            QJsonObject entry{
+                {QStringLiteral("name"), nc.name},
+                {QStringLiteral("description"), nc.description.isEmpty() ? nc.title : nc.description},
+            };
+            if (!nc.argumentHint.isEmpty())
+                entry.insert(QStringLiteral("argument_hint"), nc.argumentHint);
+            commands.append(entry);
+        }
         QJsonObject out{
             {QStringLiteral("session_id"), s.id},
             {QStringLiteral("label"), s.label},
@@ -1266,7 +1510,7 @@ private:
             {QStringLiteral("modes"), modes},
             {QStringLiteral("model"), c && !c->model().isEmpty() ? c->model() : s.model},
             {QStringLiteral("models"), models},
-            {QStringLiteral("commands"), c ? c->commands() : QJsonArray{}},
+            {QStringLiteral("commands"), commands},
             {QStringLiteral("models_reported"), c && c->modelsReported()},
             {QStringLiteral("effort"), effort ? QJsonValue(reasoningEffortName(*effort)) : QJsonValue(QJsonValue::Null)},
             {QStringLiteral("supported_efforts"), efforts},
@@ -1533,6 +1777,9 @@ private:
             o.resumeThreadId = savedResume;
             o.environment = environment;
             s.agent = std::make_unique<CodexSession>(o);
+        } else if (s.launch.runtime == Runtime::Gemini || s.launch.runtime == Runtime::Local) {
+            const OpenAICompatOptions o = openAICompatOptionsFromLaunch(s.launch, s.mode, s.model, systemPrompt, false);
+            s.agent = std::make_unique<OpenAICompatSession>(o);
         } else {
             ClaudeRunOptions o;
             o.allowBypassPermissions = s.launch.config.allowBypassPermissions;
@@ -2031,6 +2278,40 @@ private:
     std::optional<QJsonValue> runtimeRequestUsage(const Params &p, const QJsonValue &id)
     {
         const Runtime runtime = runtimeParam(p, "runtime").value_or(Runtime::Claude);
+        if (runtime == Runtime::Gemini) {
+            requireSafeProfile();
+            const UserConfig cfg = loadUserConfig();
+            const bool apiKeyConfigured = !effectiveGeminiApiKey(cfg).isEmpty();
+            const QString defaultModel = cfg.geminiDefaultModel.trimmed().isEmpty()
+                ? QStringLiteral("gemini-2.5-flash")
+                : cfg.geminiDefaultModel.trimmed();
+            const UsageReport report = GeminiUsageTracker::instance().buildReport(defaultModel, apiKeyConfigured);
+            QList<ModelInfo> models = {
+                {QStringLiteral("gemini-2.5-flash"), QStringLiteral("gemini-2.5-flash"),
+                 QStringLiteral("Gemini 2.5 Flash"), QStringLiteral("Fast, capable multimodal coding model"),
+                 defaultModel == QLatin1String("gemini-2.5-flash"), false, {}},
+                {QStringLiteral("gemini-2.5-pro"), QStringLiteral("gemini-2.5-pro"),
+                 QStringLiteral("Gemini 2.5 Pro"), QStringLiteral("High-reasoning Gemini model"),
+                 defaultModel == QLatin1String("gemini-2.5-pro"), false, {}},
+                {QStringLiteral("gemini-2.0-flash"), QStringLiteral("gemini-2.0-flash"),
+                 QStringLiteral("Gemini 2.0 Flash"), QStringLiteral("Lightweight Gemini Flash model"),
+                 defaultModel == QLatin1String("gemini-2.0-flash"), false, {}},
+            };
+            bool hasDefault = false;
+            for (const ModelInfo &m : models) {
+                if (m.value == defaultModel) {
+                    hasDefault = true;
+                    break;
+                }
+            }
+            if (!hasDefault) {
+                models.prepend({defaultModel, defaultModel, defaultModel, QString(), true, false, {}});
+            }
+            return QJsonObject{
+                {QStringLiteral("report"), usageReportToJson(report)},
+                {QStringLiteral("models"), modelsToJson(models)},
+            };
+        }
         requestAccountData(runtime, AccountRequest::Usage, [this, id](const QJsonObject &result, const QString &error) {
             if (error.isEmpty())
                 respond(id, result);
@@ -2140,7 +2421,25 @@ private:
             throw wrongState(QStringLiteral("not_idle"),
                              QStringLiteral("%1 is %2; send the prompt when it is idle")
                                  .arg(runtimeTitle(c.runtime()), sessionStateName(c.state())));
-        if (!c.sendPrompt(text, attachments))
+        QString promptText = text;
+        if (text.trimmed().startsWith(QLatin1Char('/'))) {
+            // Only expand native Licode commands that do not shadow a runtime-provided command.
+            const QString trimmed = text.trimmed();
+            qsizetype splitAt = 1;
+            while (splitAt < trimmed.size() && !trimmed.at(splitAt).isSpace())
+                ++splitAt;
+            const QString token = trimmed.mid(1, splitAt - 1).toLower();
+            bool isRuntimeCommand = false;
+            for (const QJsonValue &v : c.commands()) {
+                if (normalizeCommandName(v.toObject().value(QStringLiteral("name")).toString()).toLower() == token) {
+                    isRuntimeCommand = true;
+                    break;
+                }
+            }
+            if (!isRuntimeCommand)
+                promptText = expandCommandText(text, listCommands());
+        }
+        if (!c.sendPrompt(promptText, attachments))
             throw wrongState(QStringLiteral("not_idle"), QStringLiteral("the prompt was not accepted"));
         return QJsonObject{{QStringLiteral("turn"), c.turnCount()}};
     }
@@ -2228,8 +2527,14 @@ private:
         // runtime process. Looked at again each time, so a file added since
         // the start is listed too.
         in.runtime = runtimeName(s.launch.runtime);
-        in.sources = s.scratch ? QList<ProjectSource>() :
-            (s.launch.runtime == Runtime::Codex ? inspectCodexSources(s.launch.project) : inspectClaudeSources(s.launch.project));
+        if (s.scratch)
+            in.sources = {};
+        else if (s.launch.runtime == Runtime::Codex)
+            in.sources = inspectCodexSources(s.launch.project);
+        else if (s.launch.runtime == Runtime::Claude)
+            in.sources = inspectClaudeSources(s.launch.project);
+        else
+            in.sources = {};
         in.home = runtimeHome(s);
         in.scratch = bool(s.scratch);
         in.trusted = s.trusted;
@@ -2512,6 +2817,7 @@ private:
             if (any)
                 wait.exec();
         }
+        m_ollama.abortAll();
         m_accountSessions.clear();
         m_sessions.clear(); // kills what is left and removes scratch folders
         m_loop.quit();
@@ -2539,7 +2845,393 @@ private:
     };
     std::map<Runtime, ModelListCache> m_modelLists;
     QSet<AgentSession *> m_stopping;
+    void configureOllamaFromConfig()
+    {
+        const UserConfig c = loadUserConfig();
+        m_ollama.configure(c.localBackend, QUrl(c.ollamaUrl, QUrl::StrictMode),
+                           QUrl(c.openWebUiUrl, QUrl::StrictMode), c.openWebUiApiKey);
+    }
+
+    static QJsonArray catalogModelsToJson(const QList<CatalogModelInfo> &catalog)
+    {
+        QJsonArray arr;
+        for (const CatalogModelInfo &m : catalog) {
+            arr.append(QJsonObject{
+                {QStringLiteral("name"), m.name},
+                {QStringLiteral("display_name"), m.displayName},
+                {QStringLiteral("family"), m.family},
+                {QStringLiteral("parameter_size"), m.parameterSize},
+                {QStringLiteral("download_size"), m.downloadSize},
+                {QStringLiteral("category"), m.category},
+                {QStringLiteral("description"), m.description},
+                {QStringLiteral("supports_tools"), m.supportsTools},
+                {QStringLiteral("supports_vision"), m.supportsVision},
+            });
+        }
+        return arr;
+    }
+
+    static QJsonArray localModelsToJson(const QList<LocalModelInfo> &models)
+    {
+        QJsonArray arr;
+        for (const LocalModelInfo &m : models) {
+            arr.append(QJsonObject{
+                {QStringLiteral("name"), m.name},
+                {QStringLiteral("size_bytes"), double(m.sizeBytes)},
+                {QStringLiteral("parameter_size"), m.parameterSize},
+                {QStringLiteral("quantization"), m.quantization},
+                {QStringLiteral("family"), m.family},
+                {QStringLiteral("modified_at"), m.modifiedAt},
+                {QStringLiteral("supports_tools"), m.supportsTools},
+                {QStringLiteral("supports_vision"), m.supportsVision},
+            });
+        }
+        return arr;
+    }
+
+    std::optional<QJsonValue> localModelsList(const QJsonValue &id)
+    {
+        requireSafeProfile();
+        const UserConfig c = loadUserConfig();
+        configureOllamaFromConfig();
+        const QString backend = c.localBackend;
+        const QString otPath = OpenTerminalExecutor::discoverOpenTerminal(c.openTerminalPath);
+        const bool otAvail = !otPath.isEmpty() || !c.openTerminalUrl.isEmpty();
+        const QJsonArray catalog = catalogModelsToJson(OllamaManager::curatedCatalog());
+
+        m_ollama.listInstalled([this, id, backend, otAvail, otPath, catalog](bool reachable,
+                                                                             const QList<LocalModelInfo> &installed,
+                                                                             const QString &error) {
+            if (m_quitting)
+                return;
+            respond(id, QJsonObject{
+                {QStringLiteral("backend"), backend},
+                {QStringLiteral("reachable"), reachable},
+                {QStringLiteral("error"), error},
+                {QStringLiteral("open_terminal_available"), otAvail},
+                {QStringLiteral("open_terminal_path"), otPath},
+                {QStringLiteral("installed"), localModelsToJson(installed)},
+                {QStringLiteral("catalog"), catalog},
+            });
+        });
+        return std::nullopt;
+    }
+
+    QJsonValue localModelsPull(const Params &p)
+    {
+        requireSafeProfile();
+        const QString model = p.model("model", true);
+        configureOllamaFromConfig();
+        const QString pullId = m_ollama.startPull(model);
+        return QJsonObject{
+            {QStringLiteral("pull_id"), pullId},
+            {QStringLiteral("model"), model},
+        };
+    }
+
+    QJsonValue localModelsCancelPull(const Params &p)
+    {
+        requireSafeProfile();
+        const QString pullId = p.string("pull_id", true, 64);
+        const bool cancelled = m_ollama.cancelPull(pullId);
+        return QJsonObject{{QStringLiteral("cancelled"), cancelled}};
+    }
+
+    std::optional<QJsonValue> localModelsDelete(const Params &p, const QJsonValue &id)
+    {
+        requireSafeProfile();
+        const QString model = p.model("model", true);
+        configureOllamaFromConfig();
+        m_ollama.deleteModel(model, [this, id, model](bool ok, const QString &error) {
+            if (m_quitting)
+                return;
+            if (!ok) {
+                respondError(id, refusal(Refused, ExitFailure, QStringLiteral("delete_failed"), error));
+                return;
+            }
+            m_modelLists.erase(Runtime::Local);
+            respond(id, QJsonObject{{QStringLiteral("deleted"), true}, {QStringLiteral("model"), model}});
+        });
+        return std::nullopt;
+    }
+
+    // --------------------------------------------------- skills & commands
+
+    static QJsonObject skillToJson(const NativeSkill &s)
+    {
+        return QJsonObject{
+            {QStringLiteral("slug"), s.slug},
+            {QStringLiteral("name"), s.name},
+            {QStringLiteral("description"), s.description},
+            {QStringLiteral("content"), s.content},
+            {QStringLiteral("enabled"), s.enabled},
+            {QStringLiteral("source"), s.source},
+        };
+    }
+
+    static QJsonObject commandToJson(const NativeCommand &c)
+    {
+        return QJsonObject{
+            {QStringLiteral("name"), c.name},
+            {QStringLiteral("title"), c.title},
+            {QStringLiteral("description"), c.description},
+            {QStringLiteral("content"), c.content},
+            {QStringLiteral("argument_hint"), c.argumentHint},
+            {QStringLiteral("source"), c.source},
+        };
+    }
+
+    static QJsonObject previewToJson(const OpenWebUiImportPreview &preview)
+    {
+        QJsonArray skillsArr;
+        for (const OpenWebUiImportPreview::SkillCandidate &cand : preview.skills) {
+            QJsonObject o = skillToJson(cand.skill);
+            o.insert(QStringLiteral("conflict"), cand.conflict);
+            skillsArr.append(o);
+        }
+        QJsonArray commandsArr;
+        for (const OpenWebUiImportPreview::CommandCandidate &cand : preview.commands) {
+            QJsonObject o = commandToJson(cand.command);
+            o.insert(QStringLiteral("conflict"), cand.conflict);
+            commandsArr.append(o);
+        }
+        return QJsonObject{
+            {QStringLiteral("skills"), skillsArr},
+            {QStringLiteral("commands"), commandsArr},
+            {QStringLiteral("warnings"), QJsonArray::fromStringList(preview.warnings)},
+        };
+    }
+
+    void publishAllSessionSnapshots()
+    {
+        for (const auto &[_, s] : m_sessions)
+            publishState(*s);
+    }
+
+    QJsonValue skillsList()
+    {
+        requireSafeProfile();
+        QJsonArray arr;
+        for (const NativeSkill &s : listSkills())
+            arr.append(skillToJson(s));
+        return QJsonObject{{QStringLiteral("skills"), arr}};
+    }
+
+    QJsonValue skillsSave(const Params &p)
+    {
+        requireSafeProfile();
+        NativeSkill skill;
+        skill.slug = p.string("slug", false, kMaxSkillSlugChars);
+        skill.name = p.string("name", true, kMaxSkillNameChars);
+        skill.description = p.string("description", false, kMaxSkillDescriptionChars);
+        skill.content = p.string("content", true, kMaxSkillContentChars);
+        skill.enabled = p.boolean("enabled").value_or(true);
+        skill.source = p.string("source", false, 64);
+        if (skill.source.isEmpty())
+            skill.source = QStringLiteral("local");
+
+        QString err;
+        if (!saveSkill(skill, &err))
+            throw refusal(Refused, ExitFailure, QStringLiteral("skill_save_failed"), err);
+        return QJsonObject{{QStringLiteral("skill"), skillToJson(skill)}};
+    }
+
+    QJsonValue skillsDelete(const Params &p)
+    {
+        requireSafeProfile();
+        const QString slug = p.string("slug", true, kMaxSkillSlugChars);
+        QString err;
+        if (!deleteSkill(slug, &err))
+            throw refusal(Refused, ExitFailure, QStringLiteral("skill_delete_failed"), err);
+        return QJsonObject{{QStringLiteral("deleted"), true}, {QStringLiteral("slug"), normalizeSkillSlug(slug)}};
+    }
+
+    QJsonValue commandsList()
+    {
+        requireSafeProfile();
+        QJsonArray arr;
+        for (const NativeCommand &c : listCommands())
+            arr.append(commandToJson(c));
+        return QJsonObject{{QStringLiteral("commands"), arr}};
+    }
+
+    QJsonValue commandsSave(const Params &p)
+    {
+        requireSafeProfile();
+        NativeCommand cmd;
+        cmd.name = p.string("name", true, kMaxCommandNameChars);
+        cmd.title = p.string("title", false, kMaxCommandTitleChars);
+        cmd.description = p.string("description", false, kMaxCommandDescriptionChars);
+        cmd.content = p.string("content", true, kMaxCommandContentChars);
+        cmd.argumentHint = p.string("argument_hint", false, kMaxCommandHintChars);
+        cmd.source = p.string("source", false, 64);
+        if (cmd.source.isEmpty())
+            cmd.source = QStringLiteral("local");
+
+        QString err;
+        if (!saveCommand(cmd, &err))
+            throw refusal(Refused, ExitFailure, QStringLiteral("command_save_failed"), err);
+        publishAllSessionSnapshots();
+        return QJsonObject{{QStringLiteral("command"), commandToJson(cmd)}};
+    }
+
+    QJsonValue commandsDelete(const Params &p)
+    {
+        requireSafeProfile();
+        const QString name = p.string("name", true, kMaxCommandNameChars);
+        QString err;
+        if (!deleteCommand(name, &err))
+            throw refusal(Refused, ExitFailure, QStringLiteral("command_delete_failed"), err);
+        publishAllSessionSnapshots();
+        return QJsonObject{{QStringLiteral("deleted"), true}, {QStringLiteral("name"), normalizeCommandName(name)}};
+    }
+
+    std::optional<QJsonValue> openWebUiPreviewImport(const Params &p, const QJsonValue &id)
+    {
+        requireSafeProfile();
+        const QString source = p.string("source", true, 32);
+        const QList<NativeSkill> existingSkills = listSkills();
+        const QList<NativeCommand> existingCommands = listCommands();
+
+        if (source == QLatin1String("json")) {
+            const QString jsonStr = p.string("json", true, 2 * 1024 * 1024);
+            QString err;
+            const OpenWebUiImportPreview preview = parseOpenWebUiExportJson(
+                jsonStr.toUtf8(), existingSkills, existingCommands, &err);
+            if (!err.isEmpty())
+                throw refusal(Refused, ExitFailure, QStringLiteral("invalid_import_json"), err);
+            return previewToJson(preview);
+        }
+
+        if (source != QLatin1String("server"))
+            Params::bad(QStringLiteral("\"source\" must be \"server\" or \"json\""));
+
+        const UserConfig cfg = loadUserConfig();
+        const QString urlOverride = p.string("url", false, 4096).trimmed();
+        const QString keyOverride = p.string("api_key", false, 4096).trimmed();
+        const QString targetUrl = urlOverride.isEmpty() ? cfg.openWebUiUrl : urlOverride;
+        const QString targetKey = keyOverride.isEmpty() ? cfg.openWebUiApiKey : keyOverride;
+
+        const QString urlErr = validateEndpointUrl(targetUrl);
+        if (!urlErr.isEmpty())
+            throw refusal(Refused, ExitFailure, QStringLiteral("invalid_endpoint"),
+                          QStringLiteral("Open WebUI URL: %1").arg(urlErr));
+
+        m_openWebUiImporter.fetchPreview(
+            QUrl(targetUrl, QUrl::StrictMode), targetKey, existingSkills, existingCommands,
+            [this, id](bool ok, const OpenWebUiImportPreview &preview, const QString &error) {
+                if (m_quitting)
+                    return;
+                if (!ok) {
+                    respondError(id, refusal(Refused, ExitFailure, QStringLiteral("import_fetch_failed"), error));
+                    return;
+                }
+                respond(id, previewToJson(preview));
+            });
+        return std::nullopt;
+    }
+
+    QJsonValue openWebUiApplyImport(const Params &p)
+    {
+        requireSafeProfile();
+        const bool overwrite = p.boolean("overwrite").value_or(false);
+
+        const QJsonValue skillsVal = p.o.value(QStringLiteral("skills"));
+        const QJsonValue commandsVal = p.o.value(QStringLiteral("commands"));
+        if (!skillsVal.isUndefined() && !skillsVal.isNull() && !skillsVal.isArray())
+            Params::bad(QStringLiteral("\"skills\" must be an array"));
+        if (!commandsVal.isUndefined() && !commandsVal.isNull() && !commandsVal.isArray())
+            Params::bad(QStringLiteral("\"commands\" must be an array"));
+
+        const QJsonArray skillsArr = skillsVal.toArray();
+        const QJsonArray commandsArr = commandsVal.toArray();
+        if (skillsArr.size() > 200 || commandsArr.size() > 200)
+            Params::bad(QStringLiteral("too many items to import at once"));
+
+        QSet<QString> existingSkillSlugs;
+        for (const NativeSkill &s : listSkills())
+            existingSkillSlugs.insert(s.slug);
+        QSet<QString> existingCommandNames;
+        for (const NativeCommand &c : listCommands())
+            existingCommandNames.insert(c.name.toLower());
+
+        int importedSkills = 0;
+        int importedCommands = 0;
+        int skipped = 0;
+
+        for (const QJsonValue &v : skillsArr) {
+            if (!v.isObject())
+                continue;
+            const QJsonObject o = v.toObject();
+            NativeSkill skill;
+            skill.slug = normalizeSkillSlug(o.value(QStringLiteral("slug")).toString());
+            skill.name = Redactor::redact(o.value(QStringLiteral("name")).toString()).trimmed();
+            if (skill.slug.isEmpty())
+                skill.slug = normalizeSkillSlug(skill.name);
+            skill.description = Redactor::redact(o.value(QStringLiteral("description")).toString());
+            skill.content = Redactor::redact(o.value(QStringLiteral("content")).toString());
+            skill.enabled = o.value(QStringLiteral("enabled")).toBool(true);
+            skill.source = QStringLiteral("open-webui");
+
+            if (skill.slug.isEmpty() || skill.name.isEmpty() || skill.content.trimmed().isEmpty()) {
+                ++skipped;
+                continue;
+            }
+            if (!overwrite && existingSkillSlugs.contains(skill.slug)) {
+                ++skipped;
+                continue;
+            }
+            QString err;
+            if (saveSkill(skill, &err)) {
+                existingSkillSlugs.insert(skill.slug);
+                ++importedSkills;
+            } else {
+                ++skipped;
+            }
+        }
+
+        for (const QJsonValue &v : commandsArr) {
+            if (!v.isObject())
+                continue;
+            const QJsonObject o = v.toObject();
+            NativeCommand cmd;
+            cmd.name = normalizeCommandName(o.value(QStringLiteral("name")).toString());
+            cmd.title = Redactor::redact(o.value(QStringLiteral("title")).toString());
+            cmd.description = Redactor::redact(o.value(QStringLiteral("description")).toString());
+            cmd.content = Redactor::redact(o.value(QStringLiteral("content")).toString());
+            cmd.argumentHint = Redactor::redact(o.value(QStringLiteral("argument_hint")).toString());
+            cmd.source = QStringLiteral("open-webui");
+
+            if (cmd.name.isEmpty() || cmd.content.trimmed().isEmpty()) {
+                ++skipped;
+                continue;
+            }
+            if (!overwrite && existingCommandNames.contains(cmd.name.toLower())) {
+                ++skipped;
+                continue;
+            }
+            QString err;
+            if (saveCommand(cmd, &err)) {
+                existingCommandNames.insert(cmd.name.toLower());
+                ++importedCommands;
+            } else {
+                ++skipped;
+            }
+        }
+
+        if (importedCommands > 0)
+            publishAllSessionSnapshots();
+
+        return QJsonObject{
+            {QStringLiteral("imported_skills"), importedSkills},
+            {QStringLiteral("imported_commands"), importedCommands},
+            {QStringLiteral("skipped"), skipped},
+        };
+    }
+
     QThreadPool m_workers;
+    OllamaManager m_ollama;
+    OpenWebUiImporter m_openWebUiImporter;
 };
 
 } // namespace

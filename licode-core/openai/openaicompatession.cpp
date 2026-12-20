@@ -1,0 +1,830 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Licode contributors
+
+#include "openai/openaicompatession.h"
+
+#include "exitcode.h"
+#include "openai/geminiusagetracker.h"
+#include "skillsstore.h"
+
+#include <QJsonDocument>
+#include <QTimer>
+#include <QUuid>
+
+namespace licode {
+
+namespace {
+
+constexpr int kMaxToolRoundsPerTurn = 25;
+
+QString describeToolCall(const QString &tool, const QJsonObject &args, bool outsideWorkspace)
+{
+    QString desc;
+    if (tool == QLatin1String("run_command")) {
+        desc = QStringLiteral("Run command: %1").arg(args.value(QStringLiteral("command")).toString());
+    } else if (tool == QLatin1String("write_file")) {
+        desc = QStringLiteral("Write file: %1").arg(args.value(QStringLiteral("path")).toString());
+    } else if (tool == QLatin1String("edit_file")) {
+        desc = QStringLiteral("Edit file: %1").arg(args.value(QStringLiteral("path")).toString());
+    } else if (tool == QLatin1String("read_file")) {
+        desc = QStringLiteral("Read file: %1").arg(args.value(QStringLiteral("path")).toString());
+    } else if (tool == QLatin1String("list_files")) {
+        desc = QStringLiteral("List files: %1").arg(args.value(QStringLiteral("path")).toString(QStringLiteral(".")));
+    } else if (tool == QLatin1String("search_files")) {
+        desc = QStringLiteral("Search files for \"%1\"").arg(args.value(QStringLiteral("query")).toString());
+    } else {
+        desc = QStringLiteral("Run tool %1").arg(tool);
+    }
+    if (outsideWorkspace)
+        desc += QStringLiteral(" (outside workspace)");
+    return Redactor::redact(desc);
+}
+
+QList<ModelInfo> defaultGeminiModels()
+{
+    return {
+        {QStringLiteral("gemini-2.5-flash"), QStringLiteral("gemini-2.5-flash"),
+         QStringLiteral("Gemini 2.5 Flash"), QStringLiteral("Fast, capable multimodal coding model"), true, false, {}},
+        {QStringLiteral("gemini-2.5-pro"), QStringLiteral("gemini-2.5-pro"),
+         QStringLiteral("Gemini 2.5 Pro"), QStringLiteral("High-reasoning Gemini model"), false, false, {}},
+        {QStringLiteral("gemini-2.0-flash"), QStringLiteral("gemini-2.0-flash"),
+         QStringLiteral("Gemini 2.0 Flash"), QStringLiteral("Lightweight Gemini Flash model"), false, false, {}},
+    };
+}
+
+} // namespace
+
+OpenAICompatOptions openAICompatOptionsFromLaunch(const RuntimeLaunch &launch, PermissionMode mode,
+                                                  const QString &model, const QString &systemPrompt,
+                                                  bool headless)
+{
+    OpenAICompatOptions o;
+    o.runtime = launch.runtime;
+    o.allowBypassPermissions = launch.config.allowBypassPermissions;
+    o.headless = headless;
+    o.workingDirectory = launch.project.launchDir;
+    o.mode = mode;
+    o.model = model;
+    o.systemPrompt = systemPrompt;
+    o.localBackend = launch.config.localBackend;
+    o.ollamaUrl = QUrl(launch.config.ollamaUrl, QUrl::StrictMode);
+    o.openWebUiUrl = QUrl(launch.config.openWebUiUrl, QUrl::StrictMode);
+    o.openWebUiApiKey = launch.config.openWebUiApiKey;
+    o.openTerminalPath = !launch.openTerminalExecutable.isEmpty() ? launch.openTerminalExecutable
+                                                                  : launch.config.openTerminalPath;
+    o.openTerminalUrl = launch.config.openTerminalUrl;
+    o.openTerminalApiKey = launch.config.openTerminalApiKey;
+    o.environment = launch.environment.environment;
+
+    if (launch.runtime == Runtime::Gemini) {
+        o.baseUrl = QUrl(launch.config.geminiBaseUrl, QUrl::StrictMode);
+        o.apiKey = effectiveGeminiApiKey(launch.config);
+        if (o.model.isEmpty())
+            o.model = launch.config.geminiDefaultModel;
+    } else if (launch.config.localBackend == QLatin1String("open-webui")) {
+        o.baseUrl = OpenAICompatClient::endpointUrl(o.openWebUiUrl, QStringLiteral("/api"));
+        o.apiKey = launch.config.openWebUiApiKey;
+    } else {
+        o.baseUrl = OpenAICompatClient::endpointUrl(o.ollamaUrl, QStringLiteral("/v1"));
+    }
+    return o;
+}
+
+OpenAICompatSession::OpenAICompatSession(const OpenAICompatOptions &options, QObject *parent)
+    : AgentSession(parent)
+    , m_options(options)
+    , m_client(this)
+    , m_ollama(this)
+    , m_executor(OpenTerminalOptions{
+          options.workingDirectory,
+          options.openTerminalPath,
+          options.openTerminalUrl,
+          options.openTerminalApiKey,
+          options.environment,
+      }, this)
+    , m_mode(options.mode)
+    , m_allowBypass(options.allowBypassPermissions)
+    , m_model(options.model.trimmed())
+    , m_sessionId(QUuid::createUuid().toString(QUuid::WithoutBraces))
+{
+    m_ollama.configure(options.localBackend, options.ollamaUrl, options.openWebUiUrl, options.openWebUiApiKey);
+
+    connect(&m_client, &OpenAICompatClient::textDelta, this, [this](const QString &delta) {
+        if (m_state != State::Busy || m_compacting)
+            return;
+        const QString safe = m_streamRedactor.push(delta);
+        if (!safe.isEmpty())
+            recordEvent(EventType::TextDelta, {{QStringLiteral("text"), safe}});
+    });
+
+    connect(&m_client, &OpenAICompatClient::usageReceived, this, [this](const QJsonObject &usage) {
+        m_turnUsage = usage;
+        m_stepUsage = usage;
+        recordEvent(EventType::Usage, {{QStringLiteral("usage"), usage}});
+    });
+
+    connect(&m_client, &OpenAICompatClient::rateLimitObserved, this,
+            [this](int httpStatus, const QMap<QString, QString> &headers) {
+                if (m_options.runtime != Runtime::Gemini)
+                    return;
+                GeminiUsageTracker::instance().recordRateLimitHeaders(m_model, httpStatus, headers);
+            });
+
+    connect(&m_client, &OpenAICompatClient::chatFinished, this,
+            [this](const QString &, const QString &fullText, const QList<OpenAIToolCall> &toolCalls) {
+                if (m_state != State::Busy)
+                    return;
+
+                if (m_options.runtime == Runtime::Gemini) {
+                    const qint64 promptTokens = m_stepUsage.value(QStringLiteral("prompt_tokens")).toInteger(0);
+                    const qint64 completionTokens = m_stepUsage.value(QStringLiteral("completion_tokens")).toInteger(0);
+                    GeminiUsageTracker::instance().recordRequest(m_model, promptTokens, completionTokens);
+                    Q_EMIT usageReceived(GeminiUsageTracker::instance().buildReport(m_model, !m_options.apiKey.isEmpty()));
+                }
+
+                const QString tail = m_streamRedactor.finish();
+                if (!m_compacting && !tail.isEmpty())
+                    recordEvent(EventType::TextDelta, {{QStringLiteral("text"), tail}});
+
+                const QString safeText = Redactor::redact(fullText);
+
+                if (m_compacting) {
+                    m_compacting = false;
+                    m_messages = QJsonArray{};
+                    if (!safeText.isEmpty()) {
+                        const QString summary = QStringLiteral("Previous conversation summary:\n") + safeText;
+                        m_messages.append(QJsonObject{
+                            {QStringLiteral("role"), QStringLiteral("assistant")},
+                            {QStringLiteral("content"), summary},
+                        });
+                    }
+                    recordEvent(EventType::Compaction, {{QStringLiteral("trigger"), QStringLiteral("manual")}});
+                    if (!safeText.isEmpty())
+                        recordEvent(EventType::Text, {{QStringLiteral("text"), safeText}});
+                    finishTurn(QStringLiteral("success"), safeText);
+                    return;
+                }
+
+                if (!safeText.isEmpty())
+                    recordEvent(EventType::Text, {{QStringLiteral("text"), safeText}});
+
+                // Append assistant turn to conversation history.
+                QJsonObject assistantMsg{{QStringLiteral("role"), QStringLiteral("assistant")}};
+                if (!fullText.isEmpty())
+                    assistantMsg.insert(QStringLiteral("content"), fullText);
+                else
+                    assistantMsg.insert(QStringLiteral("content"), QJsonValue::Null);
+
+                if (!toolCalls.isEmpty()) {
+                    QJsonArray tcArr;
+                    for (const OpenAIToolCall &tc : toolCalls) {
+                        tcArr.append(QJsonObject{
+                            {QStringLiteral("id"), tc.id},
+                            {QStringLiteral("type"), QStringLiteral("function")},
+                            {QStringLiteral("function"), QJsonObject{
+                                 {QStringLiteral("name"), tc.name},
+                                 {QStringLiteral("arguments"), tc.arguments.isEmpty() ? QStringLiteral("{}") : tc.arguments},
+                             }},
+                        });
+                    }
+                    assistantMsg.insert(QStringLiteral("tool_calls"), tcArr);
+                }
+                m_messages.append(assistantMsg);
+
+                if (toolCalls.isEmpty()) {
+                    finishTurn(QStringLiteral("success"), safeText);
+                    return;
+                }
+
+                m_pendingTools.clear();
+                for (const OpenAIToolCall &tc : toolCalls) {
+                    PendingTool pt;
+                    pt.call = tc;
+                    const QJsonDocument argsDoc = QJsonDocument::fromJson(tc.arguments.toUtf8());
+                    if (argsDoc.isObject())
+                        pt.parsedArgs = argsDoc.object();
+                    m_pendingTools.append(pt);
+                }
+                m_toolIndex = 0;
+                processNextTool();
+            });
+
+    connect(&m_client, &OpenAICompatClient::chatFailed, this,
+            [this](const QString &errorKind, const QString &message, int) {
+                if (m_state != State::Busy)
+                    return;
+                m_streamRedactor.finish();
+
+                if (errorKind == QLatin1String("tools_unsupported") && !m_toolsDisabled && !m_retriedWithoutTools && !m_compacting) {
+                    m_toolsDisabled = true;
+                    m_retriedWithoutTools = true;
+                    recordEvent(EventType::Text,
+                                {{QStringLiteral("text"),
+                                  QStringLiteral("Note: this model does not support tool calling; continuing in chat-only mode.")}});
+                    startModelStep();
+                    return;
+                }
+
+                m_compacting = false;
+                if (m_options.runtime == Runtime::Gemini)
+                    Q_EMIT usageReceived(GeminiUsageTracker::instance().buildReport(m_model, !m_options.apiKey.isEmpty()));
+                recordEvent(EventType::Error, {{QStringLiteral("kind"), errorKind}, {QStringLiteral("message"), message}});
+                finishTurn(QStringLiteral("error"), {}, errorKind, message);
+            });
+
+    connect(&m_executor, &OpenTerminalExecutor::toolFinished, this,
+            [this](const QString &callId, bool ok, const QString &output) {
+                if (m_state != State::Busy || m_toolIndex >= m_pendingTools.size())
+                    return;
+                const PendingTool &cur = m_pendingTools.at(m_toolIndex);
+                if (cur.call.id != callId)
+                    return;
+                appendToolResultAndContinue(callId, cur.call.name, ok, output);
+            });
+}
+
+OpenAICompatSession::~OpenAICompatSession()
+{
+    m_client.abort();
+    m_executor.stop();
+}
+
+QString OpenAICompatSession::runtimeVersion() const
+{
+    if (m_options.runtime == Runtime::Gemini)
+        return QStringLiteral("openai-compat");
+    return m_options.localBackend;
+}
+
+QList<Approval> OpenAICompatSession::openApprovals() const
+{
+    if (m_openApproval)
+        return {*m_openApproval};
+    return {};
+}
+
+void OpenAICompatSession::recordEvent(EventType type, QJsonObject data)
+{
+    const Event &ev = m_record.append(type, std::move(data));
+    Q_EMIT eventRecorded(ev);
+}
+
+void OpenAICompatSession::start()
+{
+    if (m_state != State::NotStarted)
+        return;
+    m_state = State::Starting;
+
+    if (m_options.runtime == Runtime::Local && m_options.localBackend == QLatin1String("ollama")) {
+        m_ollama.listInstalled([this](bool reachable, const QList<LocalModelInfo> &installed, const QString &error) {
+            if (m_state != State::Starting)
+                return;
+            if (!reachable) {
+                failStartup(QStringLiteral("Cannot connect to Ollama at %1: %2")
+                                .arg(m_options.ollamaUrl.toString(), error));
+                return;
+            }
+            QList<ModelInfo> models;
+            for (const LocalModelInfo &m : installed) {
+                ModelInfo info;
+                info.value = m.name;
+                info.resolvedModel = m.name;
+                info.displayName = m.name;
+                QStringList desc;
+                if (!m.parameterSize.isEmpty())
+                    desc << m.parameterSize;
+                if (!m.quantization.isEmpty())
+                    desc << m.quantization;
+                info.description = desc.join(QStringLiteral(" · "));
+                info.isDefault = models.isEmpty();
+                models.append(info);
+            }
+            if (models.isEmpty() && m_model.isEmpty()) {
+                failStartup(QStringLiteral("No local models installed in Ollama. Install one in Settings -> Models or run `ollama pull qwen2.5-coder:7b`."));
+                return;
+            }
+            finishStartup(models);
+        });
+        return;
+    }
+
+    // Gemini or Open WebUI: list models via OpenAI-compatible GET /models.
+    connect(&m_client, &OpenAICompatClient::modelsListed, this, [this](const QList<OpenAIModelEntry> &entries) {
+        if (m_state != State::Starting)
+            return;
+        QList<ModelInfo> models;
+        for (const OpenAIModelEntry &e : entries) {
+            ModelInfo info;
+            info.value = e.id;
+            info.resolvedModel = e.id;
+            info.displayName = e.displayName;
+            info.isDefault = (m_options.runtime == Runtime::Gemini && e.id == QLatin1String("gemini-2.5-flash"));
+            models.append(info);
+        }
+        if (models.isEmpty() && m_options.runtime == Runtime::Gemini)
+            models = defaultGeminiModels();
+        finishStartup(models);
+    }, Qt::SingleShotConnection);
+
+    connect(&m_client, &OpenAICompatClient::modelsListFailed, this, [this](const QString &error) {
+        if (m_state != State::Starting)
+            return;
+        failStartup(QStringLiteral("Cannot connect to %1 at %2: %3")
+                        .arg(runtimeTitle(m_options.runtime), m_options.baseUrl.toString(), error));
+    }, Qt::SingleShotConnection);
+
+    m_client.listModels(m_options.baseUrl, m_options.apiKey);
+}
+
+void OpenAICompatSession::finishStartup(const QList<ModelInfo> &models)
+{
+    m_models = models;
+    m_modelsReported = true;
+    if (m_model.isEmpty()) {
+        for (const ModelInfo &m : m_models) {
+            if (m.isDefault) {
+                m_model = m.value;
+                break;
+            }
+        }
+        if (m_model.isEmpty() && !m_models.isEmpty())
+            m_model = m_models.first().value;
+        if (m_model.isEmpty() && m_options.runtime == Runtime::Gemini)
+            m_model = QStringLiteral("gemini-2.5-flash");
+    }
+
+    m_state = State::Idle;
+    recordEvent(EventType::SessionStarted, {
+        {QStringLiteral("runtime"), runtimeName(m_options.runtime)},
+        {QStringLiteral("model"), m_model},
+        {QStringLiteral("permission_mode"), permissionModeName(m_mode)},
+        {QStringLiteral("runtime_session_id"), m_sessionId},
+    });
+    Q_EMIT ready();
+}
+
+void OpenAICompatSession::failStartup(const QString &error)
+{
+    m_state = State::Ended;
+    const QString safe = Redactor::redact(error);
+    recordEvent(EventType::Error, {{QStringLiteral("kind"), QStringLiteral("backend_unavailable")},
+                                   {QStringLiteral("message"), safe}});
+    recordEvent(EventType::RuntimeExited, {{QStringLiteral("exit_code"), int(ExitBackendUnavailable)},
+                                           {QStringLiteral("message"), safe}});
+    Q_EMIT ended(ExitBackendUnavailable, safe);
+}
+
+bool OpenAICompatSession::sendPrompt(const QString &text, const QList<PromptAttachment> &attachments)
+{
+    if (m_state != State::Idle)
+        return false;
+
+    ++m_turnCount;
+    m_state = State::Busy;
+    m_turnUsage = QJsonObject{};
+    m_stepUsage = QJsonObject{};
+    m_turnDenials = 0;
+    m_toolRounds = 0;
+    m_retriedWithoutTools = false;
+    m_compacting = false;
+
+    QJsonObject evData{{QStringLiteral("text"), Redactor::redact(text)}};
+    if (!attachments.isEmpty())
+        evData.insert(QStringLiteral("attachments"), attachmentSummaries(attachments));
+    recordEvent(EventType::TurnStarted, evData);
+    Q_EMIT turnStarted();
+
+    // Build user message (supporting both text and image attachments).
+    QString combinedText = text;
+    bool hasImages = false;
+    for (const PromptAttachment &a : attachments) {
+        if (a.kind == PromptAttachment::Kind::Text) {
+            if (!combinedText.isEmpty())
+                combinedText += QStringLiteral("\n\n");
+            combinedText += attachmentText(a);
+        } else {
+            hasImages = true;
+        }
+    }
+
+    if (hasImages) {
+        QJsonArray parts;
+        if (!combinedText.isEmpty())
+            parts.append(QJsonObject{{QStringLiteral("type"), QStringLiteral("text")},
+                                     {QStringLiteral("text"), combinedText}});
+        for (const PromptAttachment &a : attachments) {
+            if (a.kind == PromptAttachment::Kind::Image) {
+                const QString uri = QStringLiteral("data:%1;base64,%2").arg(a.mediaType, a.data);
+                parts.append(QJsonObject{
+                    {QStringLiteral("type"), QStringLiteral("image_url")},
+                    {QStringLiteral("image_url"), QJsonObject{{QStringLiteral("url"), uri}}},
+                });
+            }
+        }
+        m_messages.append(QJsonObject{{QStringLiteral("role"), QStringLiteral("user")},
+                                      {QStringLiteral("content"), parts}});
+    } else {
+        m_messages.append(QJsonObject{{QStringLiteral("role"), QStringLiteral("user")},
+                                      {QStringLiteral("content"), combinedText}});
+    }
+
+    startModelStep();
+    return true;
+}
+
+bool OpenAICompatSession::requestCompact(QString *error)
+{
+    if (m_state != State::Idle) {
+        if (error)
+            *error = QStringLiteral("cannot compact while a turn is running");
+        return false;
+    }
+    if (m_messages.size() < 4) {
+        if (error)
+            *error = QStringLiteral("conversation is too short to compact");
+        return false;
+    }
+
+    ++m_turnCount;
+    m_state = State::Busy;
+    m_turnUsage = QJsonObject{};
+    m_stepUsage = QJsonObject{};
+    m_turnDenials = 0;
+    m_toolRounds = 0;
+    m_compacting = true;
+    Q_EMIT turnStarted();
+
+    QJsonArray reqMessages = buildRequestMessages();
+    reqMessages.append(QJsonObject{
+        {QStringLiteral("role"), QStringLiteral("user")},
+        {QStringLiteral("content"),
+         QStringLiteral("Summarize the conversation so far into a concise handoff covering decisions, modified files, and remaining tasks.")},
+    });
+
+    OpenAIChatRequest req;
+    req.baseUrl = m_options.baseUrl;
+    req.apiKey = m_options.apiKey;
+    req.model = m_model;
+    req.messages = reqMessages;
+    req.stream = true;
+    m_client.sendChatCompletion(req);
+    return true;
+}
+
+QJsonArray OpenAICompatSession::buildRequestMessages() const
+{
+    QJsonArray out;
+    QString sys = m_options.systemPrompt.trimmed();
+    if (!m_toolsDisabled) {
+        const QString toolNote = QStringLiteral(
+            "You are a coding assistant working in %1. Use the provided tools to inspect and edit files or run commands when needed.")
+                                     .arg(m_executor.workingDirectory());
+        sys = sys.isEmpty() ? toolNote : (sys + QStringLiteral("\n\n") + toolNote);
+    }
+    if (m_mode == PermissionMode::Plan) {
+        sys += QStringLiteral("\n\nYou are currently in Plan mode. Only read-only inspection tools are permitted; do not attempt to modify files or run commands.");
+    }
+    const QString skillsBlock = formatEnabledSkillsForSystemPrompt(listSkills());
+    if (!skillsBlock.isEmpty()) {
+        sys = sys.isEmpty() ? skillsBlock : (sys + QStringLiteral("\n\n") + skillsBlock);
+    }
+    if (!sys.isEmpty()) {
+        out.append(QJsonObject{{QStringLiteral("role"), QStringLiteral("system")},
+                               {QStringLiteral("content"), sys}});
+    }
+    for (const QJsonValue &v : m_messages)
+        out.append(v);
+    return out;
+}
+
+void OpenAICompatSession::startModelStep()
+{
+    if (m_state != State::Busy)
+        return;
+
+    m_stepUsage = QJsonObject{};
+    OpenAIChatRequest req;
+    req.baseUrl = m_options.baseUrl;
+    req.apiKey = m_options.apiKey;
+    req.model = m_model;
+    req.messages = buildRequestMessages();
+    if (!m_toolsDisabled)
+        req.tools = OpenTerminalExecutor::toolSchemas();
+    req.stream = true;
+    m_client.sendChatCompletion(req);
+}
+
+void OpenAICompatSession::processNextTool()
+{
+    if (m_state != State::Busy)
+        return;
+    if (m_toolIndex >= m_pendingTools.size()) {
+        m_pendingTools.clear();
+        m_toolIndex = 0;
+        ++m_toolRounds;
+        if (m_toolRounds > kMaxToolRoundsPerTurn) {
+            finishTurn(QStringLiteral("error"), {}, QStringLiteral("tool_loop_limit"),
+                       QStringLiteral("Stopped after %1 tool rounds in one turn").arg(kMaxToolRoundsPerTurn));
+            return;
+        }
+        startModelStep();
+        return;
+    }
+
+    const PendingTool &pt = m_pendingTools.at(m_toolIndex);
+    const QString &tool = pt.call.name;
+    const QJsonObject &args = pt.parsedArgs;
+
+    recordEvent(EventType::ToolCall, {
+        {QStringLiteral("tool_use_id"), pt.call.id},
+        {QStringLiteral("tool"), tool},
+        {QStringLiteral("input"), Redactor::redact(args)},
+    });
+
+    bool outsideWorkspace = false;
+    if (args.contains(QStringLiteral("path"))) {
+        const QString pathArg = args.value(QStringLiteral("path")).toString();
+        if (!pathArg.trimmed().isEmpty())
+            outsideWorkspace = !m_executor.isPathInsideWorkspace(pathArg);
+    }
+
+    const bool readOnly = OpenTerminalExecutor::isReadOnlyTool(tool);
+    const bool editTool = OpenTerminalExecutor::isEditTool(tool);
+
+    bool autoAllow = false;
+    bool autoDeny = false;
+    QString denyReason;
+
+    switch (m_mode) {
+    case PermissionMode::Plan:
+        if (readOnly && !outsideWorkspace) {
+            autoAllow = true;
+        } else {
+            autoDeny = true;
+            denyReason = QStringLiteral("Denied: Plan mode blocks mutating tools, shell commands, and paths outside the workspace.");
+        }
+        break;
+    case PermissionMode::Bypass:
+    case PermissionMode::Auto:
+        autoAllow = true;
+        break;
+    case PermissionMode::AcceptEdits:
+        if ((readOnly || editTool) && !outsideWorkspace)
+            autoAllow = true;
+        break;
+    case PermissionMode::Manual:
+        if (readOnly && !outsideWorkspace)
+            autoAllow = true;
+        break;
+    }
+
+    if (autoAllow) {
+        executeCurrentTool();
+        return;
+    }
+
+    if (autoDeny || m_options.headless) {
+        const QString reason = autoDeny ? denyReason
+                                        : QStringLiteral("Denied: headless run cannot prompt for approval.");
+        ++m_turnDenials;
+        recordEvent(EventType::ApprovalDenied, {
+            {QStringLiteral("tool_use_id"), pt.call.id},
+            {QStringLiteral("tool"), tool},
+            {QStringLiteral("input"), Redactor::redact(args)},
+            {QStringLiteral("reason"), reason},
+        });
+        appendToolResultAndContinue(pt.call.id, tool, false, reason);
+        return;
+    }
+
+    Approval a;
+    a.runtime = m_options.runtime;
+    a.requestId = QStringLiteral("req-%1").arg(m_nextApprovalId++);
+    a.toolUseId = pt.call.id;
+    a.tool = tool;
+    a.description = describeToolCall(tool, args, outsideWorkspace);
+    a.decisionReason = outsideWorkspace
+        ? QStringLiteral("Target path is outside the project workspace")
+        : QStringLiteral("Requires approval in %1 mode").arg(permissionModeName(m_mode));
+    a.input = Redactor::redact(args).toObject();
+
+    m_openApproval = a;
+    recordEvent(EventType::ApprovalRequested, {
+        {QStringLiteral("request_id"), a.requestId},
+        {QStringLiteral("tool_use_id"), a.toolUseId},
+        {QStringLiteral("tool"), a.tool},
+        {QStringLiteral("description"), a.description},
+        {QStringLiteral("input"), a.input},
+    });
+    Q_EMIT approvalRequested(a);
+}
+
+void OpenAICompatSession::executeCurrentTool()
+{
+    if (m_toolIndex >= m_pendingTools.size())
+        return;
+    const PendingTool &pt = m_pendingTools.at(m_toolIndex);
+    m_executor.executeTool(pt.call.id, pt.call.name, pt.parsedArgs);
+}
+
+void OpenAICompatSession::appendToolResultAndContinue(const QString &callId, const QString &toolName,
+                                                      bool ok, const QString &output)
+{
+    const QString safe = Redactor::redact(output);
+    recordEvent(EventType::ToolResult, {
+        {QStringLiteral("tool_use_id"), callId},
+        {QStringLiteral("tool"), toolName},
+        {QStringLiteral("is_error"), !ok},
+        {QStringLiteral("content"), safe},
+    });
+
+    m_messages.append(QJsonObject{
+        {QStringLiteral("role"), QStringLiteral("tool")},
+        {QStringLiteral("tool_call_id"), callId},
+        {QStringLiteral("content"), safe},
+    });
+
+    ++m_toolIndex;
+    processNextTool();
+}
+
+bool OpenAICompatSession::answer(const QString &requestId, ApprovalChoice choice,
+                                 PermissionMode mode, const QJsonArray &)
+{
+    if (!m_openApproval || m_openApproval->requestId != requestId)
+        return false;
+
+    const Approval approval = *m_openApproval;
+    m_openApproval.reset();
+
+    if (choice == ApprovalChoice::Allow || choice == ApprovalChoice::AllowAndSwitchMode) {
+        recordEvent(EventType::ApprovalAllowed, {
+            {QStringLiteral("request_id"), approval.requestId},
+            {QStringLiteral("tool_use_id"), approval.toolUseId},
+            {QStringLiteral("tool"), approval.tool},
+        });
+        Q_EMIT approvalClosed(approval.requestId, QStringLiteral("allowed"));
+
+        if (choice == ApprovalChoice::AllowAndSwitchMode) {
+            if (mode != PermissionMode::Bypass || m_allowBypass) {
+                m_mode = mode;
+                recordEvent(EventType::ModeChanged, {{QStringLiteral("permission_mode"), permissionModeName(m_mode)}});
+                Q_EMIT modeChanged(m_mode);
+            }
+        }
+        executeCurrentTool();
+        return true;
+    }
+
+    ++m_turnDenials;
+    recordEvent(EventType::ApprovalDenied, {
+        {QStringLiteral("request_id"), approval.requestId},
+        {QStringLiteral("tool_use_id"), approval.toolUseId},
+        {QStringLiteral("tool"), approval.tool},
+        {QStringLiteral("input"), approval.input},
+        {QStringLiteral("reason"), QStringLiteral("Denied by user")},
+    });
+    Q_EMIT approvalClosed(approval.requestId, QStringLiteral("denied"));
+    appendToolResultAndContinue(approval.toolUseId, approval.tool, false,
+                                QStringLiteral("The user denied this tool call."));
+    return true;
+}
+
+void OpenAICompatSession::closeOpenApproval(const QString &reason)
+{
+    if (!m_openApproval)
+        return;
+    const QString id = m_openApproval->requestId;
+    m_openApproval.reset();
+    recordEvent(EventType::ApprovalCancelled, {{QStringLiteral("request_id"), id}, {QStringLiteral("reason"), reason}});
+    Q_EMIT approvalClosed(id, reason);
+}
+
+void OpenAICompatSession::finishTurn(const QString &status, const QString &resultText,
+                                     const QString &errorKind, const QString &errorMessage)
+{
+    closeOpenApproval(QStringLiteral("turn_ended"));
+    m_pendingTools.clear();
+    m_toolIndex = 0;
+
+    TurnOutcome outcome;
+    outcome.status = status;
+    outcome.errorKind = errorKind;
+    outcome.errorMessage = Redactor::redact(errorMessage);
+    outcome.usage = m_turnUsage;
+    outcome.denials = m_turnDenials;
+    outcome.denialsComplete = true;
+    outcome.resultText = Redactor::redact(resultText);
+
+    if (m_state != State::Ended)
+        m_state = State::Idle;
+
+    QJsonObject ev{{QStringLiteral("status"), outcome.status}};
+    if (!outcome.errorKind.isEmpty())
+        ev.insert(QStringLiteral("error_kind"), outcome.errorKind);
+    if (!outcome.errorMessage.isEmpty())
+        ev.insert(QStringLiteral("error_message"), outcome.errorMessage);
+    if (!outcome.usage.isEmpty())
+        ev.insert(QStringLiteral("usage"), outcome.usage);
+    recordEvent(EventType::TurnCompleted, ev);
+    Q_EMIT turnFinished(outcome);
+}
+
+void OpenAICompatSession::interrupt()
+{
+    if (m_state == State::Interrupting) {
+        stop();
+        return;
+    }
+    if (m_state != State::Busy)
+        return;
+    m_state = State::Interrupting;
+    m_client.abort();
+    m_executor.cancelActive();
+    closeOpenApproval(QStringLiteral("interrupted"));
+    finishTurn(QStringLiteral("interrupted"), {}, QStringLiteral("interrupted"), QStringLiteral("Turn interrupted"));
+}
+
+bool OpenAICompatSession::requestModel(const QString &value, QString *error)
+{
+    if (m_state != State::Idle) {
+        if (error)
+            *error = QStringLiteral("cannot change model while a turn is running");
+        return false;
+    }
+    const QString trimmed = value.trimmed();
+    if (trimmed.isEmpty()) {
+        if (error)
+            *error = QStringLiteral("model name cannot be empty");
+        return false;
+    }
+    m_model = trimmed;
+    m_toolsDisabled = false;
+    recordEvent(EventType::ModelChanged, {{QStringLiteral("model"), m_model}});
+    Q_EMIT modelChanged(m_model);
+    return true;
+}
+
+bool OpenAICompatSession::requestMode(PermissionMode mode, QString *error)
+{
+    if (m_state != State::Idle) {
+        if (error)
+            *error = QStringLiteral("cannot change permission mode while a turn is running");
+        return false;
+    }
+    if (mode == PermissionMode::Bypass && !m_allowBypass) {
+        if (error)
+            *error = QStringLiteral("Bypass permissions needs \"allowBypassPermissions\": true in settings.json");
+        return false;
+    }
+    m_mode = mode;
+    recordEvent(EventType::ModeChanged, {{QStringLiteral("permission_mode"), permissionModeName(m_mode)}});
+    Q_EMIT modeChanged(m_mode);
+    return true;
+}
+
+void OpenAICompatSession::setBypassPermissionsAllowed(bool allowed)
+{
+    m_allowBypass = allowed;
+}
+
+bool OpenAICompatSession::requestEffort(std::optional<ReasoningEffort>, QString *error)
+{
+    if (error)
+        *error = QStringLiteral("reasoning effort is not supported by %1").arg(runtimeTitle(m_options.runtime));
+    return false;
+}
+
+bool OpenAICompatSession::requestUsage(QString *error)
+{
+    if (m_state != State::Idle) {
+        if (error)
+            *error = QStringLiteral("usage cannot be requested while a turn is running");
+        return false;
+    }
+    UsageReport report;
+    if (m_options.runtime == Runtime::Gemini) {
+        report = GeminiUsageTracker::instance().buildReport(m_model, !m_options.apiKey.isEmpty());
+    } else {
+        report.subscriptionType = runtimeTitle(m_options.runtime);
+        report.rateLimitsAvailable = false;
+        report.rateLimitsUnavailableReason = QStringLiteral("Rate limits are not reported for %1").arg(runtimeTitle(m_options.runtime));
+    }
+    QTimer::singleShot(0, this, [this, report] { Q_EMIT usageReceived(report); });
+    return true;
+}
+
+void OpenAICompatSession::stop()
+{
+    if (m_state == State::Ended)
+        return;
+    m_client.abort();
+    m_ollama.abortAll();
+    m_executor.stop();
+    closeOpenApproval(QStringLiteral("runtime_exited"));
+    m_state = State::Ended;
+    recordEvent(EventType::RuntimeExited, {{QStringLiteral("exit_code"), 0}});
+    Q_EMIT ended(0, {});
+}
+
+} // namespace licode

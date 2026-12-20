@@ -10,6 +10,11 @@ url='https://github.com/liquid-de/licode'
 license=('GPL-3.0-or-later')
 depends=('qt6-base' 'electron44' 'whisper-cpp' 'ffmpeg')
 makedepends=('cmake' 'extra-cmake-modules' 'ninja' 'nodejs' 'npm')
+optdepends=(
+    'ollama: run local AI models such as Qwen and Gemma offline'
+    'open-terminal: sandboxed local terminal and file tool server for local/API models'
+    'open-webui: optional self-hosted model backend'
+)
 
 build() {
     cmake -S "$startdir" -B "$srcdir/build" -G Ninja \

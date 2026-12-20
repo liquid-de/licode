@@ -4,12 +4,14 @@
 #include "config.h"
 
 #include "privatefiles.h"
+#include "redactor.h"
 #include "runtimeenvironment.h"
 
 #include <QDir>
 #include <QJsonObject>
 #include <QLockFile>
 #include <QStandardPaths>
+#include <QUrl>
 
 namespace licode {
 
@@ -126,7 +128,8 @@ UserConfig loadUserConfig(const QString &directory)
                 else
                     cfg.problems.append({QStringLiteral("settings.json"), QStringLiteral("shareSystemPrompt must be true or false")});
             } else if (it.key() == QLatin1String("sharedSystemPrompt") || it.key() == QLatin1String("claudeSystemPrompt")
-                       || it.key() == QLatin1String("codexSystemPrompt")) {
+                       || it.key() == QLatin1String("codexSystemPrompt") || it.key() == QLatin1String("geminiSystemPrompt")
+                       || it.key() == QLatin1String("localSystemPrompt")) {
                 if (!it->isString() || it->toString().size() > kMaxSystemPromptChars) {
                     cfg.problems.append({QStringLiteral("settings.json"),
                                          QStringLiteral("%1 must be a string of at most %2 characters").arg(it.key()).arg(kMaxSystemPromptChars)});
@@ -134,8 +137,12 @@ UserConfig loadUserConfig(const QString &directory)
                     cfg.sharedSystemPrompt = it->toString();
                 } else if (it.key() == QLatin1String("claudeSystemPrompt")) {
                     cfg.claudeSystemPrompt = it->toString();
-                } else {
+                } else if (it.key() == QLatin1String("codexSystemPrompt")) {
                     cfg.codexSystemPrompt = it->toString();
+                } else if (it.key() == QLatin1String("geminiSystemPrompt")) {
+                    cfg.geminiSystemPrompt = it->toString();
+                } else {
+                    cfg.localSystemPrompt = it->toString();
                 }
             } else {
                 cfg.warnings << QStringLiteral("settings.json: unknown key \"%1\" ignored").arg(it.key());
@@ -150,22 +157,97 @@ UserConfig loadUserConfig(const QString &directory)
         for (auto it = providers.object.begin(); it != providers.object.end(); ++it) {
             const bool claude = it.key() == QLatin1String("claude");
             const bool codex = it.key() == QLatin1String("codex");
-            if (!claude && !codex) {
+            const bool gemini = it.key() == QLatin1String("gemini");
+            const bool local = it.key() == QLatin1String("local");
+            if (!claude && !codex && !gemini && !local) {
                 cfg.warnings << QStringLiteral("providers.json: \"%1\" is not used by this release").arg(it.key());
                 continue;
             }
-            const QJsonObject entry = it->toObject();
-            if (!entry.contains(QStringLiteral("path")))
-                continue;
-            (claude ? cfg.claudeOverrideSet : cfg.codexOverrideSet) = true;
-            const QJsonValue path = entry.value(QStringLiteral("path"));
-            if (path.isString())
-                (claude ? cfg.claudePathOverride : cfg.codexPathOverride) = path.toString();
-            else
+            if (!it->isObject()) {
                 cfg.problems.append({QStringLiteral("providers.json"),
-                                     QStringLiteral("%1.path must be a string").arg(it.key())});
+                                     QStringLiteral("%1 must be a JSON object").arg(it.key())});
+                continue;
+            }
+            const QJsonObject entry = it->toObject();
+            if (claude || codex) {
+                if (!entry.contains(QStringLiteral("path")))
+                    continue;
+                (claude ? cfg.claudeOverrideSet : cfg.codexOverrideSet) = true;
+                const QJsonValue path = entry.value(QStringLiteral("path"));
+                if (path.isString())
+                    (claude ? cfg.claudePathOverride : cfg.codexPathOverride) = path.toString();
+                else
+                    cfg.problems.append({QStringLiteral("providers.json"),
+                                         QStringLiteral("%1.path must be a string").arg(it.key())});
+            } else if (gemini) {
+                auto readStr = [&](const char *k, QString &dst) {
+                    const QString key = QString::fromLatin1(k);
+                    if (!entry.contains(key))
+                        return;
+                    const QJsonValue v = entry.value(key);
+                    if (v.isString())
+                        dst = v.toString().trimmed();
+                    else
+                        cfg.problems.append({QStringLiteral("providers.json"),
+                                             QStringLiteral("gemini.%1 must be a string").arg(key)});
+                };
+                readStr("apiKey", cfg.geminiApiKey);
+                QString baseUrl;
+                readStr("baseUrl", baseUrl);
+                if (!baseUrl.isEmpty())
+                    cfg.geminiBaseUrl = baseUrl;
+                QString defaultModel;
+                readStr("defaultModel", defaultModel);
+                if (!defaultModel.isEmpty())
+                    cfg.geminiDefaultModel = defaultModel;
+            } else if (local) {
+                auto readStr = [&](const char *k, QString &dst) {
+                    const QString key = QString::fromLatin1(k);
+                    if (!entry.contains(key))
+                        return;
+                    const QJsonValue v = entry.value(key);
+                    if (v.isString())
+                        dst = v.toString().trimmed();
+                    else
+                        cfg.problems.append({QStringLiteral("providers.json"),
+                                             QStringLiteral("local.%1 must be a string").arg(key)});
+                };
+                QString backend;
+                readStr("backend", backend);
+                if (!backend.isEmpty()) {
+                    if (isLocalBackend(backend))
+                        cfg.localBackend = backend;
+                    else
+                        cfg.problems.append({QStringLiteral("providers.json"),
+                                             QStringLiteral("local.backend must be \"ollama\" or \"open-webui\"")});
+                }
+                QString ollamaUrl;
+                readStr("ollamaUrl", ollamaUrl);
+                if (!ollamaUrl.isEmpty())
+                    cfg.ollamaUrl = ollamaUrl;
+                QString openWebUiUrl;
+                readStr("openWebUiUrl", openWebUiUrl);
+                if (!openWebUiUrl.isEmpty())
+                    cfg.openWebUiUrl = openWebUiUrl;
+                readStr("openWebUiApiKey", cfg.openWebUiApiKey);
+                readStr("openTerminalPath", cfg.openTerminalPath);
+                readStr("openTerminalUrl", cfg.openTerminalUrl);
+                readStr("openTerminalApiKey", cfg.openTerminalApiKey);
+            }
         }
     }
+
+    // Register configured secrets with the redactor so they never leak into events or logs.
+    if (!cfg.geminiApiKey.isEmpty())
+        Redactor::registerSecret(cfg.geminiApiKey);
+    const QString envGeminiKey = qEnvironmentVariable("GEMINI_API_KEY").trimmed();
+    if (!envGeminiKey.isEmpty())
+        Redactor::registerSecret(envGeminiKey);
+    if (!cfg.openWebUiApiKey.isEmpty())
+        Redactor::registerSecret(cfg.openWebUiApiKey);
+    if (!cfg.openTerminalApiKey.isEmpty())
+        Redactor::registerSecret(cfg.openTerminalApiKey);
+
     return cfg;
 }
 
@@ -194,6 +276,10 @@ bool saveUserSettings(const UserConfig &config, QString *error, const QString &d
         obj.insert(QStringLiteral("claudeSystemPrompt"), config.claudeSystemPrompt);
     if (!config.codexSystemPrompt.isEmpty())
         obj.insert(QStringLiteral("codexSystemPrompt"), config.codexSystemPrompt);
+    if (!config.geminiSystemPrompt.isEmpty())
+        obj.insert(QStringLiteral("geminiSystemPrompt"), config.geminiSystemPrompt);
+    if (!config.localSystemPrompt.isEmpty())
+        obj.insert(QStringLiteral("localSystemPrompt"), config.localSystemPrompt);
     return PrivateFiles::writeJson(directory + QStringLiteral("/settings.json"), obj, error);
 }
 
@@ -224,6 +310,108 @@ bool saveProviderOverride(const QString &provider, const QString &path, QString 
         obj.insert(provider, entry);
     }
     return PrivateFiles::writeJson(filePath, obj, error);
+}
+
+bool saveProviderSettings(const UserConfig &config, QString *error, const QString &directory)
+{
+    if (!isLocalBackend(config.localBackend)) {
+        if (error)
+            *error = QStringLiteral("localBackend must be \"ollama\" or \"open-webui\"");
+        return false;
+    }
+    for (const auto &[label, url, allowEmpty] : {
+             std::tuple{QStringLiteral("geminiBaseUrl"), config.geminiBaseUrl, false},
+             std::tuple{QStringLiteral("ollamaUrl"), config.ollamaUrl, false},
+             std::tuple{QStringLiteral("openWebUiUrl"), config.openWebUiUrl, false},
+             std::tuple{QStringLiteral("openTerminalUrl"), config.openTerminalUrl, true},
+         }) {
+        const QString urlErr = validateEndpointUrl(url, allowEmpty);
+        if (!urlErr.isEmpty()) {
+            if (error)
+                *error = QStringLiteral("%1: %2").arg(label, urlErr);
+            return false;
+        }
+    }
+
+    const QString filePath = directory + QStringLiteral("/providers.json");
+    QJsonObject obj;
+    const auto existing = PrivateFiles::readJson(filePath);
+    if (existing.ok)
+        obj = existing.object;
+    else if (existing.exists) {
+        if (error)
+            *error = QStringLiteral("providers.json %1").arg(existing.problem);
+        return false;
+    }
+
+    QJsonObject gemini;
+    if (!config.geminiApiKey.trimmed().isEmpty())
+        gemini.insert(QStringLiteral("apiKey"), config.geminiApiKey.trimmed());
+    if (!config.geminiBaseUrl.trimmed().isEmpty())
+        gemini.insert(QStringLiteral("baseUrl"), config.geminiBaseUrl.trimmed());
+    if (!config.geminiDefaultModel.trimmed().isEmpty())
+        gemini.insert(QStringLiteral("defaultModel"), config.geminiDefaultModel.trimmed());
+    obj.insert(QStringLiteral("gemini"), gemini);
+
+    QJsonObject local;
+    local.insert(QStringLiteral("backend"), config.localBackend);
+    if (!config.ollamaUrl.trimmed().isEmpty())
+        local.insert(QStringLiteral("ollamaUrl"), config.ollamaUrl.trimmed());
+    if (!config.openWebUiUrl.trimmed().isEmpty())
+        local.insert(QStringLiteral("openWebUiUrl"), config.openWebUiUrl.trimmed());
+    if (!config.openWebUiApiKey.trimmed().isEmpty())
+        local.insert(QStringLiteral("openWebUiApiKey"), config.openWebUiApiKey.trimmed());
+    if (!config.openTerminalPath.trimmed().isEmpty())
+        local.insert(QStringLiteral("openTerminalPath"), config.openTerminalPath.trimmed());
+    if (!config.openTerminalUrl.trimmed().isEmpty())
+        local.insert(QStringLiteral("openTerminalUrl"), config.openTerminalUrl.trimmed());
+    if (!config.openTerminalApiKey.trimmed().isEmpty())
+        local.insert(QStringLiteral("openTerminalApiKey"), config.openTerminalApiKey.trimmed());
+    obj.insert(QStringLiteral("local"), local);
+
+    if (!config.geminiApiKey.trimmed().isEmpty())
+        Redactor::registerSecret(config.geminiApiKey.trimmed());
+    if (!config.openWebUiApiKey.trimmed().isEmpty())
+        Redactor::registerSecret(config.openWebUiApiKey.trimmed());
+    if (!config.openTerminalApiKey.trimmed().isEmpty())
+        Redactor::registerSecret(config.openTerminalApiKey.trimmed());
+
+    return PrivateFiles::writeJson(filePath, obj, error);
+}
+
+QString effectiveGeminiApiKey(const UserConfig &config)
+{
+    if (!config.geminiApiKey.trimmed().isEmpty())
+        return config.geminiApiKey.trimmed();
+    return qEnvironmentVariable("GEMINI_API_KEY").trimmed();
+}
+
+bool isLocalBackend(const QString &value)
+{
+    return value == QLatin1String("ollama") || value == QLatin1String("open-webui");
+}
+
+QString validateEndpointUrl(const QString &rawUrl, bool allowEmpty)
+{
+    const QString trimmed = rawUrl.trimmed();
+    if (trimmed.isEmpty())
+        return allowEmpty ? QString() : QStringLiteral("endpoint URL cannot be empty");
+    const QUrl url(trimmed, QUrl::StrictMode);
+    if (!url.isValid() || url.host().isEmpty())
+        return QStringLiteral("invalid URL");
+    if (!url.userName().isEmpty() || !url.password().isEmpty())
+        return QStringLiteral("URL must not contain embedded credentials");
+    const QString scheme = url.scheme().toLower();
+    if (scheme == QLatin1String("https"))
+        return {};
+    if (scheme == QLatin1String("http")) {
+        const QString host = url.host().toLower();
+        if (host == QLatin1String("localhost") || host == QLatin1String("127.0.0.1")
+            || host == QLatin1String("::1") || host == QLatin1String("[::1]"))
+            return {};
+        return QStringLiteral("http:// is only allowed for loopback hosts (localhost, 127.0.0.1, [::1]); use https:// for remote hosts");
+    }
+    return QStringLiteral("URL scheme must be https:// (or http:// on loopback)");
 }
 
 } // namespace licode

@@ -9,7 +9,13 @@
 import claudeColor from '@lobehub/icons-static-svg/icons/claude-color.svg';
 import claudeCodeColor from '@lobehub/icons-static-svg/icons/claudecode-color.svg';
 import codexColor from '@lobehub/icons-static-svg/icons/codex-color.svg';
+import deepseekColor from '@lobehub/icons-static-svg/icons/deepseek-color.svg';
 import geminiColor from '@lobehub/icons-static-svg/icons/gemini-color.svg';
+import gemmaColor from '@lobehub/icons-static-svg/icons/gemma-color.svg';
+import metaColor from '@lobehub/icons-static-svg/icons/meta-color.svg';
+import mistralColor from '@lobehub/icons-static-svg/icons/mistral-color.svg';
+import ollamaMono from '@lobehub/icons-static-svg/icons/ollama.svg';
+import qwenColor from '@lobehub/icons-static-svg/icons/qwen-color.svg';
 
 import licodeIcon from './licode-icon.svg';
 import { h } from './dom';
@@ -19,16 +25,26 @@ import { icon } from './icons';
 const MODELS: [RegExp, string][] = [
   [/claude|opus|sonnet|haiku|anthropic/i, claudeColor],
   [/gemini/i, geminiColor],
+  [/qwen/i, qwenColor],
+  [/gemma/i, gemmaColor],
+  [/deepseek/i, deepseekColor],
+  [/llama|meta/i, metaColor],
+  [/mistral|mixtral|codestral/i, mistralColor],
+  [/ollama|local/i, ollamaMono],
   [/gpt|codex|openai|\bo\d/i, codexColor],
 ];
 
 const RUNTIMES: Record<string, string> = {
   'claude-code': claudeCodeColor,
   claude: claudeCodeColor,
+  codex: codexColor,
+  gemini: geminiColor,
+  local: ollamaMono,
 };
 
 function image(src: string, className: string): HTMLElement {
-  const img = h('img', { class: className }) as HTMLImageElement;
+  const mono = src === ollamaMono ? ' model-icon-mono' : '';
+  const img = h('img', { class: className + mono }) as HTMLImageElement;
   img.alt = '';
   img.src = src;
   img.draggable = false;

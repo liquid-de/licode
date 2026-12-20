@@ -51,6 +51,10 @@ struct Sandbox {
         // Discovery would otherwise find a real codex in /usr/bin (doctor
         // and runtime/check probe Codex too): use the fake everywhere.
         setCodexPath();
+        // Doctor probes Ollama at its default localhost URL: a real one on the
+        // machine would count as usable. Point it at a closed port.
+        setProviderObject(QStringLiteral("local"),
+                          QJsonObject{{QStringLiteral("ollamaUrl"), QStringLiteral("http://127.0.0.1:9")}});
     }
 
     QProcessEnvironment env() const
@@ -76,13 +80,18 @@ struct Sandbox {
 
     void setProviderPath(const QString &provider, const QString &path) const
     {
+        setProviderObject(provider, QJsonObject{{QStringLiteral("path"), path}});
+    }
+
+    void setProviderObject(const QString &provider, const QJsonObject &entry) const
+    {
         const QString file = config + QStringLiteral("/licode/providers.json");
         QJsonObject o;
         QFile f(file);
         if (f.open(QIODevice::ReadOnly))
             o = QJsonDocument::fromJson(f.readAll()).object();
         f.close();
-        o.insert(provider, QJsonObject{{QStringLiteral("path"), path}});
+        o.insert(provider, entry);
         QString err;
         QVERIFY2(licode::PrivateFiles::writeJson(file, o, &err), qPrintable(err));
     }

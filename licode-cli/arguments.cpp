@@ -26,8 +26,8 @@ QString usageText()
         "\n"
         "Options:\n"
         "  -C, --directory DIR          Project folder (default: current folder)\n"
-        "  --runtime RUNTIME            claude (default) or codex\n"
-        "  --model MODEL                Model to request; \"codex:MODEL\" also selects Codex\n"
+        "  --runtime RUNTIME            claude (default), codex, gemini, or local\n"
+        "  --model MODEL                Model to request; \"codex:MODEL\", \"gemini:MODEL\", \"ollama:MODEL\" also select runtime\n"
         "  --resume RUNTIME:ID          Continue a session from your Claude Code or Codex history\n"
         "  --effort LEVEL               Reasoning effort: low, medium, high, xhigh, max\n"
         "  --permission-mode MODE       manual (default), accept-edits, auto, plan, bypass\n"
@@ -113,7 +113,7 @@ Request parseArguments(const QStringList &args)
                     return fail(QStringLiteral("--runtime needs a value"));
                 const auto rt = parseRuntime(args.at(++i));
                 if (!rt)
-                    return fail(QStringLiteral("unknown runtime \"%1\" (expected claude, codex)").arg(args.at(i)));
+                    return fail(QStringLiteral("unknown runtime \"%1\" (expected claude, codex, gemini, local)").arg(args.at(i)));
                 r.runtime = rt;
             } else if (!whatSet && (a == QLatin1String("sessions") || a == QLatin1String("projects")
                                     || a == QLatin1String("skills") || a == QLatin1String("show"))) {
@@ -189,7 +189,7 @@ Request parseArguments(const QStringList &args)
                 return fail(QStringLiteral("--runtime needs a value"));
             const auto rt = parseRuntime(v);
             if (!rt)
-                return fail(QStringLiteral("unknown runtime \"%1\" (expected claude, codex)").arg(v));
+                return fail(QStringLiteral("unknown runtime \"%1\" (expected claude, codex, gemini, local)").arg(v));
             if (r.runtime && *r.runtime != *rt)
                 return fail(QStringLiteral("--runtime %1 conflicts with the runtime --model names").arg(v));
             r.runtime = rt;

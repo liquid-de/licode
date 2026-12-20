@@ -1,0 +1,136 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Licode contributors
+
+#pragma once
+
+#include "agentsession.h"
+#include "local/ollamamanager.h"
+#include "openai/openaicompatclient.h"
+#include "openai/openterminalexecutor.h"
+#include "redactor.h"
+#include "runtimelaunch.h"
+
+#include <QJsonArray>
+#include <QJsonObject>
+#include <QList>
+#include <QProcessEnvironment>
+#include <QString>
+#include <QUrl>
+
+#include <optional>
+
+namespace licode {
+
+struct OpenAICompatOptions {
+    Runtime runtime = Runtime::Local; // Runtime::Gemini or Runtime::Local
+    bool allowBypassPermissions = false;
+    bool headless = false;
+    QString workingDirectory;
+    PermissionMode mode = PermissionMode::Manual;
+    QString model;
+    QString systemPrompt;
+    QUrl baseUrl;        // OpenAI-compatible base URL (/v1beta/openai, /v1, or /api)
+    QString apiKey;
+    QString localBackend = QStringLiteral("ollama"); // "ollama" or "open-webui"
+    QUrl ollamaUrl = QUrl(QStringLiteral("http://127.0.0.1:11434"));
+    QUrl openWebUiUrl = QUrl(QStringLiteral("http://127.0.0.1:8080"));
+    QString openWebUiApiKey;
+    QString openTerminalPath;
+    QString openTerminalUrl;
+    QString openTerminalApiKey;
+    QProcessEnvironment environment;
+};
+
+OpenAICompatOptions openAICompatOptionsFromLaunch(const RuntimeLaunch &launch, PermissionMode mode,
+                                                  const QString &model, const QString &systemPrompt,
+                                                  bool headless = false);
+
+// AgentSession implementation shared by Runtime::Gemini and Runtime::Local
+// (Ollama / Open WebUI). Drives OpenAICompatClient for streaming chat
+// completions and OpenTerminalExecutor for approval-gated coding tools.
+class OpenAICompatSession : public AgentSession
+{
+    Q_OBJECT
+public:
+    explicit OpenAICompatSession(const OpenAICompatOptions &options, QObject *parent = nullptr);
+    ~OpenAICompatSession() override;
+
+    Runtime runtime() const override { return m_options.runtime; }
+    void start() override;
+    bool sendPrompt(const QString &text, const QList<PromptAttachment> &attachments = {}) override;
+    bool requestCompact(QString *error) override;
+    bool answer(const QString &requestId, ApprovalChoice choice,
+                PermissionMode mode = PermissionMode::Manual, const QJsonArray &answers = {}) override;
+    void interrupt() override;
+    bool requestModel(const QString &value, QString *error) override;
+    bool requestMode(PermissionMode mode, QString *error) override;
+    void setBypassPermissionsAllowed(bool allowed) override;
+    bool requestEffort(std::optional<ReasoningEffort> effort, QString *error) override;
+    bool requestUsage(QString *error) override;
+    void stop() override;
+
+    State state() const override { return m_state; }
+    PermissionMode mode() const override { return m_mode; }
+    QString model() const override { return m_model; }
+    std::optional<ReasoningEffort> effort() const override { return std::nullopt; }
+    QList<ReasoningEffort> supportedEfforts() const override { return {}; }
+    QList<ModelInfo> models() const override { return m_models; }
+    bool modelsReported() const override { return m_modelsReported; }
+    QString runtimeVersion() const override;
+    QString runtimeSessionId() const override { return m_sessionId; }
+    QList<Approval> openApprovals() const override;
+    const SessionRecord &record() const override { return m_record; }
+    QStringList stderrTail() const override { return {}; }
+    int turnCount() const override { return m_turnCount; }
+
+private:
+    struct PendingTool {
+        OpenAIToolCall call;
+        QJsonObject parsedArgs;
+    };
+
+    void recordEvent(EventType type, QJsonObject data);
+    void finishStartup(const QList<ModelInfo> &models);
+    void failStartup(const QString &error);
+
+    QJsonArray buildRequestMessages() const;
+    void startModelStep();
+    void processNextTool();
+    void executeCurrentTool();
+    void appendToolResultAndContinue(const QString &callId, const QString &toolName, bool ok, const QString &output);
+    void closeOpenApproval(const QString &reason);
+    void finishTurn(const QString &status, const QString &resultText = {},
+                    const QString &errorKind = {}, const QString &errorMessage = {});
+
+    OpenAICompatOptions m_options;
+    OpenAICompatClient m_client;
+    OllamaManager m_ollama;
+    OpenTerminalExecutor m_executor;
+
+    State m_state = State::NotStarted;
+    PermissionMode m_mode = PermissionMode::Manual;
+    bool m_allowBypass = false;
+    QString m_model;
+    QString m_sessionId;
+    QList<ModelInfo> m_models;
+    bool m_modelsReported = false;
+    SessionRecord m_record;
+    int m_turnCount = 0;
+
+    QJsonArray m_messages;
+    StreamRedactor m_streamRedactor;
+    QJsonObject m_turnUsage;
+    QJsonObject m_stepUsage;
+    int m_turnDenials = 0;
+    int m_toolRounds = 0;
+    bool m_toolsDisabled = false;
+    bool m_retriedWithoutTools = false;
+    bool m_compacting = false;
+
+    QList<PendingTool> m_pendingTools;
+    qsizetype m_toolIndex = 0;
+    std::optional<Approval> m_openApproval;
+    int m_nextApprovalId = 1;
+};
+
+} // namespace licode

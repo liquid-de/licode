@@ -41,10 +41,25 @@ struct UserConfig {
     QString sharedSystemPrompt;
     QString claudeSystemPrompt;
     QString codexSystemPrompt;
+    QString geminiSystemPrompt;
+    QString localSystemPrompt;
     QString claudePathOverride;     // empty when not set
     bool claudeOverrideSet = false; // a "path" key was present, even if invalid
     QString codexPathOverride;      // providers.json {"codex": {"path": ...}}
     bool codexOverrideSet = false;
+
+    // Provider settings persisted privately (0600) in providers.json.
+    QString geminiApiKey;
+    QString geminiBaseUrl = QStringLiteral("https://generativelanguage.googleapis.com/v1beta/openai");
+    QString geminiDefaultModel = QStringLiteral("gemini-2.5-flash");
+    QString localBackend = QStringLiteral("ollama"); // "ollama" or "open-webui"
+    QString ollamaUrl = QStringLiteral("http://127.0.0.1:11434");
+    QString openWebUiUrl = QStringLiteral("http://127.0.0.1:8080");
+    QString openWebUiApiKey;
+    QString openTerminalPath;
+    QString openTerminalUrl;
+    QString openTerminalApiKey;
+
     // A file that exists but is not private or not valid. Its settings are
     // ignored and the problem is a critical configuration error.
     QList<ConfigProblem> problems;
@@ -78,5 +93,15 @@ bool saveClaudeProviderOverride(const QString &claudePath, QString *error,
 // The same for any provider key ("claude", "codex").
 bool saveProviderOverride(const QString &provider, const QString &path, QString *error,
                           const QString &directory = configDirectory());
+bool saveProviderSettings(const UserConfig &config, QString *error,
+                          const QString &directory = configDirectory());
+
+// Returns config.geminiApiKey if set, else the GEMINI_API_KEY environment variable.
+QString effectiveGeminiApiKey(const UserConfig &config);
+bool isLocalBackend(const QString &value);
+// Validates an HTTP(S) endpoint URL: allows http:// only on loopback
+// (localhost, 127.0.0.1, [::1]); requires https:// for remote hosts.
+// Returns an empty string when valid, or a human-readable error message.
+QString validateEndpointUrl(const QString &rawUrl, bool allowEmpty = false);
 
 } // namespace licode

@@ -4,6 +4,8 @@
 #include "doctor.h"
 
 #include "claude/claudeprobe.h"
+#include "local/ollamamanager.h"
+#include "openai/openterminalexecutor.h"
 #include "runtimeversion.h"
 #include "codex/codexprobe.h"
 #include "config.h"
@@ -16,8 +18,11 @@
 #include "runtimeenvironment.h"
 
 #include <QDir>
+#include <QEventLoop>
 #include <QFileInfo>
 #include <QJsonArray>
+#include <QTimer>
+#include <QUrl>
 
 namespace licode::cli {
 
@@ -205,15 +210,95 @@ int runDoctor(const Request &req)
         return usable;
     };
 
-    QJsonObject claude, codexJson;
+    QJsonObject claude, codexJson, geminiJson, localJson;
     const bool claudeUsable = checkRuntime(Runtime::Claude, claude);
     const bool codexUsable = checkRuntime(Runtime::Codex, codexJson);
+
+    // Gemini (API key + endpoint).
+    bool geminiUsable = false;
+    if (!profileSafe) {
+        add("error", "gemini", QStringLiteral("not checked: HOME and the XDG folders must be outside the project"));
+        geminiJson.insert(QStringLiteral("status"), QStringLiteral("unsafe_runtime_environment"));
+    } else {
+        const QString urlErr = validateEndpointUrl(cfg.geminiBaseUrl);
+        const QString apiKey = effectiveGeminiApiKey(cfg);
+        geminiJson.insert(QStringLiteral("endpoint"), cfg.geminiBaseUrl);
+        geminiJson.insert(QStringLiteral("api_key_set"), !apiKey.isEmpty());
+        geminiJson.insert(QStringLiteral("default_model"), cfg.geminiDefaultModel);
+        if (!urlErr.isEmpty()) {
+            add("error", "gemini", QStringLiteral("invalid endpoint URL: %1").arg(urlErr));
+            geminiJson.insert(QStringLiteral("status"), QStringLiteral("invalid_endpoint"));
+        } else if (apiKey.isEmpty()) {
+            add("info", "gemini", QStringLiteral("no Gemini API key configured (set in Settings -> Models or GEMINI_API_KEY)"));
+            geminiJson.insert(QStringLiteral("status"), QStringLiteral("not_configured"));
+        } else {
+            geminiUsable = true;
+            add("ok", "gemini", QStringLiteral("API key configured (%1, default model %2)").arg(cfg.geminiBaseUrl, cfg.geminiDefaultModel));
+            geminiJson.insert(QStringLiteral("status"), QStringLiteral("usable"));
+        }
+    }
+
+    // Local Models (Ollama / Open WebUI + Open Terminal).
+    bool localUsable = false;
+    if (!profileSafe) {
+        add("error", "local", QStringLiteral("not checked: HOME and the XDG folders must be outside the project"));
+        localJson.insert(QStringLiteral("status"), QStringLiteral("unsafe_runtime_environment"));
+    } else {
+        const QString endpoint = cfg.localBackend == QLatin1String("open-webui") ? cfg.openWebUiUrl : cfg.ollamaUrl;
+        const QString urlErr = validateEndpointUrl(endpoint);
+        const QString otPath = OpenTerminalExecutor::discoverOpenTerminal(cfg.openTerminalPath);
+        localJson.insert(QStringLiteral("backend"), cfg.localBackend);
+        localJson.insert(QStringLiteral("endpoint"), endpoint);
+        localJson.insert(QStringLiteral("open_terminal_available"), !otPath.isEmpty() || !cfg.openTerminalUrl.isEmpty());
+        if (!otPath.isEmpty())
+            localJson.insert(QStringLiteral("open_terminal_path"), otPath);
+        if (!urlErr.isEmpty()) {
+            add("error", "local", QStringLiteral("invalid endpoint URL: %1").arg(urlErr));
+            localJson.insert(QStringLiteral("status"), QStringLiteral("invalid_endpoint"));
+        } else {
+            OllamaManager mgr;
+            mgr.configure(cfg.localBackend, QUrl(cfg.ollamaUrl, QUrl::StrictMode),
+                          QUrl(cfg.openWebUiUrl, QUrl::StrictMode), cfg.openWebUiApiKey);
+            bool reachable = false;
+            QList<LocalModelInfo> installed;
+            QString localErr;
+            QEventLoop loop;
+            QTimer::singleShot(3000, &loop, &QEventLoop::quit);
+            mgr.listInstalled([&](bool ok, const QList<LocalModelInfo> &models, const QString &err) {
+                reachable = ok;
+                installed = models;
+                localErr = err;
+                loop.quit();
+            });
+            loop.exec();
+            localJson.insert(QStringLiteral("reachable"), reachable);
+            localJson.insert(QStringLiteral("installed_models"), int(installed.size()));
+            if (reachable) {
+                localUsable = !installed.isEmpty();
+                add("ok", "local", QStringLiteral("%1 reachable at %2 (%3 model(s) installed)")
+                                       .arg(cfg.localBackend, endpoint).arg(installed.size()));
+                localJson.insert(QStringLiteral("status"), localUsable ? QStringLiteral("usable") : QStringLiteral("no_models"));
+            } else {
+                add("info", "local", QStringLiteral("%1 not reachable at %2 (%3)")
+                                         .arg(cfg.localBackend, endpoint, localErr.isEmpty() ? QStringLiteral("timed out") : localErr));
+                localJson.insert(QStringLiteral("status"), QStringLiteral("unreachable"));
+            }
+            if (!otPath.isEmpty())
+                add("ok", "local", QStringLiteral("open-terminal found at %1").arg(tildePath(otPath)));
+            else if (!cfg.openTerminalUrl.isEmpty())
+                add("ok", "local", QStringLiteral("open-terminal configured at %1").arg(cfg.openTerminalUrl));
+            else
+                add("info", "local", QStringLiteral("open-terminal not found (built-in Qt tool fallback will be used)"));
+        }
+    }
+
     // Usable: no critical configuration error, at least one runtime usable,
     // and none that is installed unusable (a runtime that is not installed
     // does not count against the result).
     const bool codexMissing = codexJson.value(QStringLiteral("status")).toString() == QLatin1String("not_found");
     const bool claudeMissing = claude.value(QStringLiteral("status")).toString() == QLatin1String("not_found");
-    const bool usable = (claudeUsable || codexUsable) && (claudeUsable || claudeMissing) && (codexUsable || codexMissing);
+    const bool usable = (claudeUsable || codexUsable || geminiUsable || localUsable)
+        && (claudeUsable || claudeMissing) && (codexUsable || codexMissing);
 
     const QList<ProjectSource> sources = inspectClaudeSources(project) + inspectCodexSources(project);
     const QStringList codexSkills = codexRepositorySkillFolders(inspectCodexSources(project));
@@ -242,6 +327,10 @@ int runDoctor(const Request &req)
             usableBackends.append(QStringLiteral("claude"));
         if (codexUsable)
             usableBackends.append(QStringLiteral("codex"));
+        if (geminiUsable)
+            usableBackends.append(QStringLiteral("gemini"));
+        if (localUsable)
+            usableBackends.append(QStringLiteral("local"));
         writeJsonLine({{QStringLiteral("schema"), kEventSchemaVersion},
                        {QStringLiteral("type"), QStringLiteral("doctor")},
                        {QStringLiteral("licode_version"), QStringLiteral(LICODE_VERSION)},
@@ -250,7 +339,10 @@ int runDoctor(const Request &req)
                        {QStringLiteral("critical_configuration_error"), criticalConfig},
                        {QStringLiteral("config_directory"), profileSafe ? QJsonValue(cfg.directory) : QJsonValue()},
                        {QStringLiteral("backends"),
-                        QJsonObject{{QStringLiteral("claude"), claude}, {QStringLiteral("codex"), codexJson}}},
+                        QJsonObject{{QStringLiteral("claude"), claude},
+                                    {QStringLiteral("codex"), codexJson},
+                                    {QStringLiteral("gemini"), geminiJson},
+                                    {QStringLiteral("local"), localJson}}},
                        {QStringLiteral("findings"), list}});
         return code;
     }
@@ -259,7 +351,8 @@ int runDoctor(const Request &req)
     const struct {
         const char *area;
         const char *title;
-    } sections[] = {{"config", "Configuration"}, {"claude", "Claude Code"}, {"codex", "Codex"}, {"project", "This folder"}};
+    } sections[] = {{"config", "Configuration"}, {"claude", "Claude Code"}, {"codex", "Codex"},
+                    {"gemini", "Gemini"}, {"local", "Local Models"}, {"project", "This folder"}};
     for (const auto &s : sections) {
         bool header = false;
         for (const Finding &f : findings) {
@@ -277,6 +370,10 @@ int runDoctor(const Request &req)
         usableNames << QStringLiteral("Claude Code");
     if (codexUsable)
         usableNames << QStringLiteral("Codex");
+    if (geminiUsable)
+        usableNames << QStringLiteral("Gemini");
+    if (localUsable)
+        usableNames << QStringLiteral("Local Models");
     if (code == ExitSuccess)
         text += QStringLiteral("\nResult: usable: %1.\n").arg(usableNames.join(QStringLiteral(", ")));
     else if (!usableNames.isEmpty() && !criticalConfig)

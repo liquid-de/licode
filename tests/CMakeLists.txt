@@ -35,6 +35,8 @@ licode_add_test(test_interactive)   # 0.1b + E12: the terminal through a pty aga
 licode_add_test(test_app_server)    # 0.1c + E18: licode app-server JSON-RPC against the fake claude
 licode_add_test(test_codex)         # 0.2: the Codex adapter against the fake codex and the pinned schema
 licode_add_test(test_import)        # 0.2: reading synthetic Claude Code and Codex stores
+licode_add_test(test_openai_compat) # Gemini & Local (Ollama/Open WebUI) streaming, tools, permissions, config
+licode_add_test(test_skills_store)  # Native skills, slash commands, and Open WebUI importer
 
 if(BUILD_DESKTOP)
     # E18: the Electron hardening of licode-desktop, checked in a real

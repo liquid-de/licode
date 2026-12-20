@@ -274,6 +274,19 @@ export interface UserConfig {
   shared_system_prompt: string;
   claude_system_prompt: string;
   codex_system_prompt: string;
+  gemini_system_prompt: string;
+  local_system_prompt: string;
+  gemini_api_key_set: boolean;
+  gemini_api_key_in_config: boolean;
+  gemini_base_url: string;
+  gemini_default_model: string;
+  local_backend: 'ollama' | 'open-webui';
+  ollama_url: string;
+  open_webui_url: string;
+  open_webui_api_key_set: boolean;
+  open_terminal_path: string;
+  open_terminal_url: string;
+  open_terminal_api_key_set: boolean;
   problems: { file: string; message: string }[];
   warnings: string[];
 }
@@ -282,20 +295,112 @@ export interface RuntimeCheck {
   runtime: string;
   tested_versions: string[];
   found: boolean;
-  path: string;
-  source: string;
-  override_error: string;
+  path?: string;
+  endpoint?: string;
+  source?: string;
+  override_error?: string;
   version?: string;
   version_error?: string;
   tested?: boolean;
   version_status?: VersionStatus;
   auth?: { logged_in: boolean | null; auth_method: string; api_provider?: string; error: string };
-  // Codex only: the models it offers (model/list).
+  // Models offered by the runtime (Codex, Gemini, Local).
   models?: ModelInfo[];
   models_reported?: boolean;
+  backend?: string;
+  open_terminal_available?: boolean;
+  open_terminal_path?: string;
 }
 
-export type RuntimeName = 'claude' | 'codex';
+export interface LocalInstalledModel {
+  name: string;
+  size_bytes: number;
+  parameter_size: string;
+  quantization: string;
+  family: string;
+  modified_at: string;
+  supports_tools: boolean;
+  supports_vision: boolean;
+}
+
+export interface LocalCatalogModel {
+  name: string;
+  display_name: string;
+  family: string;
+  parameter_size: string;
+  download_size: string;
+  category: string;
+  description: string;
+  supports_tools: boolean;
+  supports_vision: boolean;
+}
+
+export interface LocalModelsListResult {
+  backend: string;
+  reachable: boolean;
+  error: string;
+  open_terminal_available: boolean;
+  open_terminal_path: string;
+  installed: LocalInstalledModel[];
+  catalog: LocalCatalogModel[];
+}
+
+export interface LocalModelPullResult {
+  pull_id: string;
+  model: string;
+}
+
+export interface LocalModelPullProgress {
+  pull_id: string;
+  model: string;
+  status: string;
+  completed: number;
+  total: number;
+  percent: number;
+  done: boolean;
+  ok: boolean;
+  error: string;
+}
+
+export interface NativeSkill {
+  slug: string;
+  name: string;
+  description: string;
+  content: string;
+  enabled: boolean;
+  source: string;
+}
+
+export interface NativeCommand {
+  name: string;
+  title: string;
+  description: string;
+  content: string;
+  argument_hint: string;
+  source: string;
+}
+
+export interface OpenWebUiSkillCandidate extends NativeSkill {
+  conflict: boolean;
+}
+
+export interface OpenWebUiCommandCandidate extends NativeCommand {
+  conflict: boolean;
+}
+
+export interface OpenWebUiImportPreview {
+  skills: OpenWebUiSkillCandidate[];
+  commands: OpenWebUiCommandCandidate[];
+  warnings: string[];
+}
+
+export interface OpenWebUiImportApplyResult {
+  imported_skills: number;
+  imported_commands: number;
+  skipped: number;
+}
+
+export type RuntimeName = 'claude' | 'codex' | 'gemini' | 'local';
 export type VersionStatus = 'verified' | 'unverified' | 'refused';
 
 // A session from the user's own Claude Code or Codex history (import/list),
@@ -473,6 +578,7 @@ export const FORWARDED_NOTIFICATIONS: readonly string[] = [
   'approval/requested',
   'approval/closed',
   'turn/finished',
+  'localModels/pullProgress',
   // Sent by the main process itself: the server stopped unexpectedly, or a
   // second `licode-desktop DIR` asked to open folders.
   'server/exited',

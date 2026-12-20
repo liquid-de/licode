@@ -24,6 +24,11 @@ public:
     static QJsonValue redact(const QJsonValue &value);
 
     static bool isSensitiveKey(const QString &key);
+
+    // Register a configured literal secret (such as a user API key) so it is
+    // always redacted even when its shape does not match a built-in pattern.
+    static void registerSecret(const QString &secret);
+    static void clearRegisteredSecrets();
 };
 
 // Redacts text that arrives in chunks, so a secret split across chunks is

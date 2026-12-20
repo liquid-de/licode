@@ -37,6 +37,7 @@ struct RuntimeLaunch {
     RuntimeEnvironment environment;
     UserConfig config;
     QString executable;
+    QString openTerminalExecutable; // optional open-terminal path for Gemini/Local
     QString version;              // empty until read
     VersionStatus versionStatus = VersionStatus::Refused;
     QStringList verifiedVersions;
@@ -52,7 +53,17 @@ struct RuntimeLaunch {
     {
         if (config.shareSystemPrompt)
             return config.sharedSystemPrompt;
-        return runtime == Runtime::Codex ? config.codexSystemPrompt : config.claudeSystemPrompt;
+        switch (runtime) {
+        case Runtime::Claude:
+            return config.claudeSystemPrompt;
+        case Runtime::Codex:
+            return config.codexSystemPrompt;
+        case Runtime::Gemini:
+            return config.geminiSystemPrompt;
+        case Runtime::Local:
+            return config.localSystemPrompt;
+        }
+        return {};
     }
 };
 

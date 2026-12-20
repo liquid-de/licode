@@ -1,0 +1,827 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-FileCopyrightText: 2026 Licode contributors
+
+#include "agentsession.h"
+#include "config.h"
+#include "local/ollamamanager.h"
+#include "openai/geminiusagetracker.h"
+#include "openai/openaicompatclient.h"
+#include "openai/openaicompatession.h"
+#include "openai/openterminalexecutor.h"
+#include "privatefiles.h"
+#include "redactor.h"
+
+#include <QDir>
+#include <QFile>
+#include <QFileInfo>
+#include <QHostAddress>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QProcess>
+#include <QSignalSpy>
+#include <QTcpServer>
+#include <QTcpSocket>
+#include <QTemporaryDir>
+#include <QTest>
+#include <QTimeZone>
+#include <QTimer>
+
+#include <functional>
+
+using namespace licode;
+
+namespace {
+
+// Minimal local HTTP/1.1 mock server for deterministic tests without network access.
+class MockHttpServer : public QObject
+{
+    Q_OBJECT
+public:
+    struct Request {
+        QByteArray method;
+        QByteArray path;
+        QMap<QByteArray, QByteArray> headers;
+        QByteArray body;
+    };
+
+    using Handler = std::function<void(const Request &, QTcpSocket *)>;
+
+    explicit MockHttpServer(QObject *parent = nullptr)
+        : QObject(parent)
+    {
+        connect(&m_server, &QTcpServer::newConnection, this, [this] {
+            while (QTcpSocket *sock = m_server.nextPendingConnection()) {
+                auto *buf = new QByteArray();
+                connect(sock, &QTcpSocket::disconnected, sock, [sock, buf] {
+                    delete buf;
+                    sock->deleteLater();
+                });
+                connect(sock, &QTcpSocket::readyRead, sock, [this, sock, buf] {
+                    buf->append(sock->readAll());
+                    const qsizetype headerEnd = buf->indexOf("\r\n\r\n");
+                    if (headerEnd < 0)
+                        return;
+                    const QByteArray headerPart = buf->left(headerEnd);
+                    const QList<QByteArray> lines = headerPart.split('\n');
+                    if (lines.isEmpty())
+                        return;
+                    const QList<QByteArray> first = lines.first().trimmed().split(' ');
+                    if (first.size() < 2)
+                        return;
+                    Request req;
+                    req.method = first.at(0);
+                    req.path = first.at(1);
+                    int contentLength = 0;
+                    for (qsizetype i = 1; i < lines.size(); ++i) {
+                        const qsizetype colon = lines.at(i).indexOf(':');
+                        if (colon > 0) {
+                            const QByteArray k = lines.at(i).left(colon).trimmed().toLower();
+                            const QByteArray v = lines.at(i).mid(colon + 1).trimmed();
+                            req.headers.insert(k, v);
+                            if (k == QByteArrayLiteral("content-length"))
+                                contentLength = v.toInt();
+                        }
+                    }
+                    const QByteArray body = buf->mid(headerEnd + 4);
+                    if (body.size() < contentLength)
+                        return;
+                    req.body = body.left(contentLength);
+                    requests.append(req);
+                    sock->disconnect(SIGNAL(readyRead()));
+                    if (handler)
+                        handler(req, sock);
+                });
+            }
+        });
+    }
+
+    bool start() { return m_server.listen(QHostAddress::LocalHost, 0); }
+    quint16 port() const { return m_server.serverPort(); }
+    QUrl baseUrl(const QString &path = {}) const
+    {
+        return QUrl(QStringLiteral("http://127.0.0.1:%1%2").arg(port()).arg(path));
+    }
+
+    static void sendJson(QTcpSocket *sock, int status, const QJsonObject &obj)
+    {
+        const QByteArray payload = QJsonDocument(obj).toJson(QJsonDocument::Compact);
+        QByteArray resp = QByteArrayLiteral("HTTP/1.1 ") + QByteArray::number(status)
+            + QByteArrayLiteral(" OK\r\nContent-Type: application/json\r\nContent-Length: ")
+            + QByteArray::number(payload.size()) + QByteArrayLiteral("\r\nConnection: close\r\n\r\n")
+            + payload;
+        sock->write(resp);
+        sock->flush();
+        sock->disconnectFromHost();
+    }
+
+    static void sendSse(QTcpSocket *sock, const QList<QByteArray> &chunks)
+    {
+        sock->write(QByteArrayLiteral("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n"));
+        for (const QByteArray &c : chunks)
+            sock->write(c);
+        sock->flush();
+        sock->disconnectFromHost();
+    }
+
+    Handler handler;
+    QList<Request> requests;
+
+private:
+    QTcpServer m_server;
+};
+
+} // namespace
+
+class TestOpenAICompat : public QObject
+{
+    Q_OBJECT
+private Q_SLOTS:
+    void testRuntimeParsing();
+    void testConfigPersistenceAndRedaction();
+    void testSseStreamingAndToolCallAssembly();
+    void testMultiTurnToolLoopAndPermissions();
+    void testOllamaManagerListPullCancelDelete();
+    void testHeadlessLocalCli();
+    void testGeminiUsageTracker();
+    void testGeminiSessionRequestUsage();
+};
+
+void TestOpenAICompat::testRuntimeParsing()
+{
+    QCOMPARE(parseRuntime(QStringLiteral("gemini")), std::optional<Runtime>(Runtime::Gemini));
+    QCOMPARE(parseRuntime(QStringLiteral("local")), std::optional<Runtime>(Runtime::Local));
+    QCOMPARE(parseRuntime(QStringLiteral("ollama")), std::optional<Runtime>(Runtime::Local));
+    QCOMPARE(parseRuntime(QStringLiteral("open-webui")), std::optional<Runtime>(Runtime::Local));
+    QCOMPARE(runtimeName(Runtime::Gemini), QStringLiteral("gemini"));
+    QCOMPARE(runtimeTitle(Runtime::Gemini), QStringLiteral("Gemini"));
+    QCOMPARE(runtimeName(Runtime::Local), QStringLiteral("local"));
+    QCOMPARE(runtimeTitle(Runtime::Local), QStringLiteral("Local Models"));
+
+    const QualifiedModel ollama = splitQualifiedModel(QStringLiteral("ollama:qwen2.5-coder:7b"));
+    QCOMPARE(ollama.runtime, std::optional<Runtime>(Runtime::Local));
+    QCOMPARE(ollama.model, QStringLiteral("qwen2.5-coder:7b"));
+
+    const QualifiedModel gemini = splitQualifiedModel(QStringLiteral("gemini:gemini-2.5-flash"));
+    QCOMPARE(gemini.runtime, std::optional<Runtime>(Runtime::Gemini));
+    QCOMPARE(gemini.model, QStringLiteral("gemini-2.5-flash"));
+}
+
+void TestOpenAICompat::testConfigPersistenceAndRedaction()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString cfgDir = dir.path() + QStringLiteral("/licode");
+
+    // URL validation checks.
+    QVERIFY(validateEndpointUrl(QStringLiteral("http://127.0.0.1:11434")).isEmpty());
+    QVERIFY(validateEndpointUrl(QStringLiteral("http://localhost:8080")).isEmpty());
+    QVERIFY(validateEndpointUrl(QStringLiteral("http://[::1]:11434")).isEmpty());
+    QVERIFY(validateEndpointUrl(QStringLiteral("https://generativelanguage.googleapis.com/v1beta/openai")).isEmpty());
+    QVERIFY(!validateEndpointUrl(QStringLiteral("http://example.com/v1")).isEmpty());
+    QVERIFY(!validateEndpointUrl(QStringLiteral("https://user:pass@example.com/v1")).isEmpty());
+    QVERIFY(validateEndpointUrl(QString(), true).isEmpty());
+    QVERIFY(!validateEndpointUrl(QString(), false).isEmpty());
+
+    UserConfig cfg;
+    cfg.geminiApiKey = QStringLiteral("test-gemini-secret-key-987654321");
+    cfg.geminiBaseUrl = QStringLiteral("https://generativelanguage.googleapis.com/v1beta/openai");
+    cfg.geminiDefaultModel = QStringLiteral("gemini-2.5-pro");
+    cfg.localBackend = QStringLiteral("open-webui");
+    cfg.ollamaUrl = QStringLiteral("http://127.0.0.1:11434");
+    cfg.openWebUiUrl = QStringLiteral("http://127.0.0.1:8080");
+    cfg.openWebUiApiKey = QStringLiteral("test-openwebui-secret-key-abcdef");
+    cfg.openTerminalUrl = QStringLiteral("http://127.0.0.1:9999");
+    cfg.openTerminalApiKey = QStringLiteral("test-openterminal-secret-xyz");
+    cfg.geminiSystemPrompt = QStringLiteral("Gemini custom prompt");
+    cfg.localSystemPrompt = QStringLiteral("Local custom prompt");
+
+    QString err;
+    QVERIFY2(saveUserSettings(cfg, &err, cfgDir), qPrintable(err));
+    QVERIFY2(saveProviderSettings(cfg, &err, cfgDir), qPrintable(err));
+
+    // Verify 0600 permissions on providers.json.
+    const QFileInfo fi(cfgDir + QStringLiteral("/providers.json"));
+    QVERIFY(fi.exists());
+    const QFileDevice::Permissions perms = fi.permissions();
+    QVERIFY(!(perms & (QFileDevice::ReadGroup | QFileDevice::WriteGroup | QFileDevice::ExeGroup
+                       | QFileDevice::ReadOther | QFileDevice::WriteOther | QFileDevice::ExeOther)));
+
+    Redactor::clearRegisteredSecrets();
+    const UserConfig loaded = loadUserConfig(cfgDir);
+    QVERIFY(loaded.problems.isEmpty());
+    QCOMPARE(loaded.geminiApiKey, cfg.geminiApiKey);
+    QCOMPARE(loaded.geminiDefaultModel, QStringLiteral("gemini-2.5-pro"));
+    QCOMPARE(loaded.localBackend, QStringLiteral("open-webui"));
+    QCOMPARE(loaded.openWebUiApiKey, cfg.openWebUiApiKey);
+    QCOMPARE(loaded.openTerminalUrl, QStringLiteral("http://127.0.0.1:9999"));
+    QCOMPARE(loaded.openTerminalApiKey, cfg.openTerminalApiKey);
+    QCOMPARE(loaded.geminiSystemPrompt, QStringLiteral("Gemini custom prompt"));
+    QCOMPARE(loaded.localSystemPrompt, QStringLiteral("Local custom prompt"));
+
+    // Registered secrets must be redacted.
+    QCOMPARE(Redactor::redact(QStringLiteral("Key is ") + cfg.geminiApiKey),
+             QStringLiteral("Key is [REDACTED]"));
+    QCOMPARE(Redactor::redact(QStringLiteral("OWUI ") + cfg.openWebUiApiKey),
+             QStringLiteral("OWUI [REDACTED]"));
+    QCOMPARE(Redactor::redact(QStringLiteral("OT ") + cfg.openTerminalApiKey),
+             QStringLiteral("OT [REDACTED]"));
+}
+
+void TestOpenAICompat::testSseStreamingAndToolCallAssembly()
+{
+    MockHttpServer server;
+    QVERIFY(server.start());
+
+    server.handler = [](const MockHttpServer::Request &req, QTcpSocket *sock) {
+        QCOMPARE(req.path, QByteArrayLiteral("/v1/chat/completions"));
+        MockHttpServer::sendSse(sock, {
+            QByteArrayLiteral("data: {\"choices\":[{\"delta\":{\"content\":\"Hello \"}}]}\n\n"),
+            QByteArrayLiteral("data: {\"choices\":[{\"delta\":{\"content\":\"world\"}}]}\n\n"),
+            QByteArrayLiteral("data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"read_file\",\"arguments\":\"{\\\"pa\"}}]}}]}\n\n"),
+            QByteArrayLiteral("data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"th\\\":\\\"README.md\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":5}}\n\n"),
+            QByteArrayLiteral("data: [DONE]\n\n"),
+        });
+    };
+
+    OpenAICompatClient client;
+    QStringList deltas;
+    QJsonObject usage;
+    QString finishedReason;
+    QString finishedText;
+    QList<OpenAIToolCall> finishedCalls;
+
+    connect(&client, &OpenAICompatClient::textDelta, this, [&](const QString &d) { deltas << d; });
+    connect(&client, &OpenAICompatClient::usageReceived, this, [&](const QJsonObject &u) { usage = u; });
+    connect(&client, &OpenAICompatClient::chatFinished, this,
+            [&](const QString &reason, const QString &text, const QList<OpenAIToolCall> &calls) {
+                finishedReason = reason;
+                finishedText = text;
+                finishedCalls = calls;
+            });
+
+    QSignalSpy finishedSpy(&client, &OpenAICompatClient::chatFinished);
+
+    OpenAIChatRequest req;
+    req.baseUrl = server.baseUrl(QStringLiteral("/v1"));
+    req.model = QStringLiteral("qwen2.5-coder:7b");
+    req.messages = QJsonArray{QJsonObject{{QStringLiteral("role"), QStringLiteral("user")},
+                                          {QStringLiteral("content"), QStringLiteral("hi")}}};
+    client.sendChatCompletion(req);
+
+    QVERIFY(finishedSpy.wait(5000));
+    QCOMPARE(deltas, QStringList({QStringLiteral("Hello "), QStringLiteral("world")}));
+    QCOMPARE(finishedText, QStringLiteral("Hello world"));
+    QCOMPARE(finishedReason, QStringLiteral("tool_calls"));
+    QCOMPARE(usage.value(QStringLiteral("prompt_tokens")).toInt(), 10);
+    QCOMPARE(finishedCalls.size(), 1);
+    QCOMPARE(finishedCalls.first().id, QStringLiteral("call_1"));
+    QCOMPARE(finishedCalls.first().name, QStringLiteral("read_file"));
+    QCOMPARE(finishedCalls.first().arguments, QStringLiteral("{\"path\":\"README.md\"}"));
+
+    // Gemini style: two parallel calls, each complete in its own chunk, both at index 0.
+    server.handler = [](const MockHttpServer::Request &, QTcpSocket *sock) {
+        MockHttpServer::sendSse(sock, {
+            QByteArrayLiteral("data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"a\",\"type\":\"function\",\"function\":{\"name\":\"list_files\",\"arguments\":\"{}\"}}]}}]}\n\n"),
+            QByteArrayLiteral("data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"b\",\"type\":\"function\",\"function\":{\"name\":\"search_files\",\"arguments\":\"{\\\"q\\\":\\\"x\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n"),
+            QByteArrayLiteral("data: [DONE]\n\n"),
+        });
+    };
+    client.sendChatCompletion(req);
+    QVERIFY(finishedSpy.wait(5000));
+    QCOMPARE(finishedCalls.size(), 2);
+    QCOMPARE(finishedCalls.at(0).name, QStringLiteral("list_files"));
+    QCOMPARE(finishedCalls.at(0).arguments, QStringLiteral("{}"));
+    QCOMPARE(finishedCalls.at(1).id, QStringLiteral("b"));
+    QCOMPARE(finishedCalls.at(1).name, QStringLiteral("search_files"));
+    QCOMPARE(finishedCalls.at(1).arguments, QStringLiteral("{\"q\":\"x\"}"));
+}
+
+void TestOpenAICompat::testMultiTurnToolLoopAndPermissions()
+{
+    QTemporaryDir ws;
+    QVERIFY(ws.isValid());
+    {
+        QFile f(ws.path() + QStringLiteral("/hello.txt"));
+        QVERIFY(f.open(QIODevice::WriteOnly));
+        f.write("original line\n");
+    }
+
+    MockHttpServer server;
+    QVERIFY(server.start());
+
+    int chatTurn = 0;
+    server.handler = [&](const MockHttpServer::Request &req, QTcpSocket *sock) {
+        if (req.path == QByteArrayLiteral("/api/tags")) {
+            MockHttpServer::sendJson(sock, 200, QJsonObject{
+                {QStringLiteral("models"), QJsonArray{
+                     QJsonObject{{QStringLiteral("name"), QStringLiteral("qwen2.5-coder:7b")},
+                                 {QStringLiteral("size"), 4700000000.0}},
+                 }},
+            });
+            return;
+        }
+        if (req.path == QByteArrayLiteral("/v1/chat/completions")) {
+            ++chatTurn;
+            if (chatTurn == 1) {
+                // Turn 1: ask to write_file (requires approval in Manual mode).
+                MockHttpServer::sendSse(sock, {
+                    QByteArrayLiteral("data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_w1\",\"type\":\"function\",\"function\":{\"name\":\"write_file\",\"arguments\":\"{\\\"path\\\":\\\"created.txt\\\",\\\"content\\\":\\\"hi from tool\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n"),
+                    QByteArrayLiteral("data: [DONE]\n\n"),
+                });
+            } else if (chatTurn == 2) {
+                // Turn 2: after write_file completes, return final text.
+                MockHttpServer::sendSse(sock, {
+                    QByteArrayLiteral("data: {\"choices\":[{\"delta\":{\"content\":\"File created!\"},\"finish_reason\":\"stop\"}]}\n\n"),
+                    QByteArrayLiteral("data: [DONE]\n\n"),
+                });
+            } else if (chatTurn == 3) {
+                // Turn 3 (Plan mode): attempt write_file -> should be auto-denied!
+                MockHttpServer::sendSse(sock, {
+                    QByteArrayLiteral("data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_w2\",\"type\":\"function\",\"function\":{\"name\":\"write_file\",\"arguments\":\"{\\\"path\\\":\\\"blocked.txt\\\",\\\"content\\\":\\\"nope\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n"),
+                    QByteArrayLiteral("data: [DONE]\n\n"),
+                });
+            } else if (chatTurn == 4) {
+                MockHttpServer::sendSse(sock, {
+                    QByteArrayLiteral("data: {\"choices\":[{\"delta\":{\"content\":\"Understood, plan mode.\"},\"finish_reason\":\"stop\"}]}\n\n"),
+                    QByteArrayLiteral("data: [DONE]\n\n"),
+                });
+            } else if (chatTurn == 5) {
+                // Turn 5 (AcceptEdits mode): edit_file in workspace -> auto-allowed!
+                MockHttpServer::sendSse(sock, {
+                    QByteArrayLiteral("data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_e1\",\"type\":\"function\",\"function\":{\"name\":\"edit_file\",\"arguments\":\"{\\\"path\\\":\\\"hello.txt\\\",\\\"old_text\\\":\\\"original line\\\",\\\"new_text\\\":\\\"edited line\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\n"),
+                    QByteArrayLiteral("data: [DONE]\n\n"),
+                });
+            } else {
+                MockHttpServer::sendSse(sock, {
+                    QByteArrayLiteral("data: {\"choices\":[{\"delta\":{\"content\":\"Edited!\"},\"finish_reason\":\"stop\"}]}\n\n"),
+                    QByteArrayLiteral("data: [DONE]\n\n"),
+                });
+            }
+            return;
+        }
+        MockHttpServer::sendJson(sock, 404, {{QStringLiteral("error"), QStringLiteral("not found")}});
+    };
+
+    OpenAICompatOptions opts;
+    opts.runtime = Runtime::Local;
+    opts.workingDirectory = ws.path();
+    opts.mode = PermissionMode::Manual;
+    opts.model = QStringLiteral("qwen2.5-coder:7b");
+    opts.localBackend = QStringLiteral("ollama");
+    opts.ollamaUrl = server.baseUrl();
+    opts.baseUrl = server.baseUrl(QStringLiteral("/v1"));
+
+    OpenAICompatSession session(opts);
+    QSignalSpy readySpy(&session, &AgentSession::ready);
+    QSignalSpy approvalSpy(&session, &AgentSession::approvalRequested);
+    QSignalSpy finishedSpy(&session, &AgentSession::turnFinished);
+
+    session.start();
+    QVERIFY(readySpy.wait(5000));
+    QCOMPARE(session.state(), AgentSession::State::Idle);
+
+    // 1. Manual mode: write_file triggers approvalRequested; allow it.
+    QVERIFY(session.sendPrompt(QStringLiteral("Create created.txt")));
+    QVERIFY(approvalSpy.wait(5000));
+    const Approval req = qvariant_cast<Approval>(approvalSpy.takeFirst().at(0));
+    QCOMPARE(req.tool, QStringLiteral("write_file"));
+    QVERIFY(session.answer(req.requestId, ApprovalChoice::Allow));
+    QVERIFY(finishedSpy.wait(5000));
+    QFile created(ws.path() + QStringLiteral("/created.txt"));
+    QVERIFY(created.exists());
+    QVERIFY(created.open(QIODevice::ReadOnly));
+    QCOMPARE(QString::fromUtf8(created.readAll()), QStringLiteral("hi from tool"));
+
+    // 2. Plan mode: write_file is blocked automatically without approvalRequested.
+    QString err;
+    QVERIFY(session.requestMode(PermissionMode::Plan, &err));
+    finishedSpy.clear();
+    approvalSpy.clear();
+    QVERIFY(session.sendPrompt(QStringLiteral("Try writing blocked.txt")));
+    QVERIFY(finishedSpy.wait(5000));
+    QCOMPARE(approvalSpy.count(), 0);
+    QVERIFY(!QFile::exists(ws.path() + QStringLiteral("/blocked.txt")));
+    const TurnOutcome planOut = qvariant_cast<TurnOutcome>(finishedSpy.takeFirst().at(0));
+    QCOMPARE(planOut.denials, 1);
+
+    // 3. AcceptEdits mode: edit_file inside workspace auto-allows without approvalRequested.
+    QVERIFY(session.requestMode(PermissionMode::AcceptEdits, &err));
+    finishedSpy.clear();
+    approvalSpy.clear();
+    QVERIFY(session.sendPrompt(QStringLiteral("Edit hello.txt")));
+    QVERIFY(finishedSpy.wait(5000));
+    QCOMPARE(approvalSpy.count(), 0);
+    QFile edited(ws.path() + QStringLiteral("/hello.txt"));
+    QVERIFY(edited.open(QIODevice::ReadOnly));
+    QCOMPARE(QString::fromUtf8(edited.readAll()), QStringLiteral("edited line\n"));
+
+    session.stop();
+}
+
+void TestOpenAICompat::testOllamaManagerListPullCancelDelete()
+{
+    const auto catalog = OllamaManager::curatedCatalog();
+    QVERIFY(catalog.size() >= 8);
+    bool hasQwen = false, hasGemma = false;
+    for (const auto &m : catalog) {
+        if (m.name == QLatin1String("qwen2.5-coder:7b"))
+            hasQwen = true;
+        if (m.name == QLatin1String("gemma3:4b"))
+            hasGemma = true;
+    }
+    QVERIFY(hasQwen);
+    QVERIFY(hasGemma);
+
+    MockHttpServer server;
+    QVERIFY(server.start());
+
+    bool holdPullOpen = false;
+    QPointer<QTcpSocket> heldSocket;
+    server.handler = [&](const MockHttpServer::Request &req, QTcpSocket *sock) {
+        if (req.path == QByteArrayLiteral("/api/tags")) {
+            MockHttpServer::sendJson(sock, 200, QJsonObject{
+                {QStringLiteral("models"), QJsonArray{
+                     QJsonObject{
+                         {QStringLiteral("name"), QStringLiteral("qwen2.5-coder:7b")},
+                         {QStringLiteral("size"), 4700000000.0},
+                         {QStringLiteral("details"), QJsonObject{
+                              {QStringLiteral("parameter_size"), QStringLiteral("7.6B")},
+                              {QStringLiteral("quantization_level"), QStringLiteral("Q4_K_M")},
+                              {QStringLiteral("family"), QStringLiteral("qwen2")},
+                          }},
+                     },
+                 }},
+            });
+            return;
+        }
+        if (req.path == QByteArrayLiteral("/api/pull")) {
+            sock->write(QByteArrayLiteral("HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson\r\nConnection: close\r\n\r\n"));
+            sock->write(QByteArrayLiteral("{\"status\":\"pulling manifest\"}\n"));
+            sock->write(QByteArrayLiteral("{\"status\":\"downloading\",\"completed\":50,\"total\":100}\n"));
+            sock->flush();
+            if (holdPullOpen) {
+                heldSocket = sock;
+                return;
+            }
+            sock->write(QByteArrayLiteral("{\"status\":\"success\",\"completed\":100,\"total\":100}\n"));
+            sock->flush();
+            sock->disconnectFromHost();
+            return;
+        }
+        if (req.path == QByteArrayLiteral("/api/delete") && req.method == QByteArrayLiteral("DELETE")) {
+            MockHttpServer::sendJson(sock, 200, QJsonObject{{QStringLiteral("status"), QStringLiteral("deleted")}});
+            return;
+        }
+        MockHttpServer::sendJson(sock, 404, {{QStringLiteral("error"), QStringLiteral("not found")}});
+    };
+
+    OllamaManager mgr;
+    mgr.configure(QStringLiteral("ollama"), server.baseUrl(), server.baseUrl(), {});
+
+    // 1. listInstalled
+    bool listed = false;
+    QList<LocalModelInfo> installed;
+    QEventLoop listLoop;
+    mgr.listInstalled([&](bool ok, const QList<LocalModelInfo> &models, const QString &) {
+        listed = ok;
+        installed = models;
+        listLoop.quit();
+    });
+    QTimer::singleShot(5000, &listLoop, &QEventLoop::quit);
+    listLoop.exec();
+    QVERIFY(listed);
+    QCOMPARE(installed.size(), 1);
+    QCOMPARE(installed.first().name, QStringLiteral("qwen2.5-coder:7b"));
+    QCOMPARE(installed.first().parameterSize, QStringLiteral("7.6B"));
+
+    // 2. startPull (streaming progress to completion)
+    QList<int> percents;
+    bool pullDone = false, pullOk = false;
+    QEventLoop pullLoop;
+    auto conn = connect(&mgr, &OllamaManager::pullProgress, this,
+                        [&](const QString &, const QString &, const QString &, qint64, qint64,
+                            int pct, bool done, bool ok, const QString &) {
+                            percents.append(pct);
+                            if (done) {
+                                pullDone = true;
+                                pullOk = ok;
+                                pullLoop.quit();
+                            }
+                        });
+    const QString pullId = mgr.startPull(QStringLiteral("gemma3:4b"));
+    QVERIFY(!pullId.isEmpty());
+    QTimer::singleShot(5000, &pullLoop, &QEventLoop::quit);
+    pullLoop.exec();
+    disconnect(conn);
+    QVERIFY(pullDone);
+    QVERIFY(pullOk);
+    QVERIFY(percents.contains(50));
+    QVERIFY(percents.contains(100));
+
+    // 3. cancelPull
+    holdPullOpen = true;
+    bool cancelledSignal = false;
+    QEventLoop cancelLoop;
+    auto conn2 = connect(&mgr, &OllamaManager::pullProgress, this,
+                         [&](const QString &id, const QString &, const QString &, qint64, qint64,
+                             int, bool done, bool ok, const QString &err) {
+                             if (!done) {
+                                 QVERIFY(mgr.cancelPull(id));
+                             } else if (!ok && err == QLatin1String("cancelled")) {
+                                 cancelledSignal = true;
+                                 cancelLoop.quit();
+                             }
+                         });
+    mgr.startPull(QStringLiteral("gemma3:12b"));
+    QTimer::singleShot(5000, &cancelLoop, &QEventLoop::quit);
+    cancelLoop.exec();
+    disconnect(conn2);
+    QVERIFY(cancelledSignal);
+    if (heldSocket)
+        heldSocket->disconnectFromHost();
+
+    // 4. deleteModel
+    bool deleted = false;
+    QEventLoop delLoop;
+    mgr.deleteModel(QStringLiteral("qwen2.5-coder:7b"), [&](bool ok, const QString &) {
+        deleted = ok;
+        delLoop.quit();
+    });
+    QTimer::singleShot(5000, &delLoop, &QEventLoop::quit);
+    delLoop.exec();
+    QVERIFY(deleted);
+}
+
+void TestOpenAICompat::testHeadlessLocalCli()
+{
+    MockHttpServer server;
+    QVERIFY(server.start());
+    server.handler = [](const MockHttpServer::Request &req, QTcpSocket *sock) {
+        if (req.path == QByteArrayLiteral("/api/tags")) {
+            MockHttpServer::sendJson(sock, 200, QJsonObject{
+                {QStringLiteral("models"), QJsonArray{
+                     QJsonObject{{QStringLiteral("name"), QStringLiteral("qwen2.5-coder:7b")}},
+                 }},
+            });
+            return;
+        }
+        if (req.path == QByteArrayLiteral("/v1/chat/completions")) {
+            MockHttpServer::sendSse(sock, {
+                QByteArrayLiteral("data: {\"choices\":[{\"delta\":{\"content\":\"Hello from local CLI!\"},\"finish_reason\":\"stop\"}]}\n\n"),
+                QByteArrayLiteral("data: [DONE]\n\n"),
+            });
+            return;
+        }
+        MockHttpServer::sendJson(sock, 404, {{QStringLiteral("error"), QStringLiteral("not found")}});
+    };
+
+    QTemporaryDir homeDir;
+    QTemporaryDir projDir;
+    QVERIFY(homeDir.isValid());
+    QVERIFY(projDir.isValid());
+
+    const QString cfgDir = homeDir.path() + QStringLiteral("/.config/licode");
+    UserConfig cfg;
+    cfg.localBackend = QStringLiteral("ollama");
+    cfg.ollamaUrl = server.baseUrl().toString();
+    QString err;
+    QVERIFY2(saveProviderSettings(cfg, &err, cfgDir), qPrintable(err));
+
+    QProcess proc;
+    QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
+    env.insert(QStringLiteral("HOME"), homeDir.path());
+    env.insert(QStringLiteral("XDG_CONFIG_HOME"), homeDir.path() + QStringLiteral("/.config"));
+    env.insert(QStringLiteral("XDG_DATA_HOME"), homeDir.path() + QStringLiteral("/.local/share"));
+    env.insert(QStringLiteral("XDG_CACHE_HOME"), homeDir.path() + QStringLiteral("/.cache"));
+    env.insert(QStringLiteral("XDG_STATE_HOME"), homeDir.path() + QStringLiteral("/.local/state"));
+    proc.setProcessEnvironment(env);
+    proc.setWorkingDirectory(projDir.path());
+    QSignalSpy procFinished(&proc, &QProcess::finished);
+    proc.start(QStringLiteral(LICODE_BIN), {
+        QStringLiteral("-p"), QStringLiteral("Say hi"),
+        QStringLiteral("--model"), QStringLiteral("ollama:qwen2.5-coder:7b"),
+        QStringLiteral("--output-format"), QStringLiteral("json"),
+    });
+    QVERIFY(procFinished.wait(10000));
+    const QByteArray stdoutBytes = proc.readAllStandardOutput();
+    const QByteArray stderrBytes = proc.readAllStandardError();
+    QVERIFY2(proc.exitCode() == 0, qPrintable(QStringLiteral("exit=%1 stdout=%2 stderr=%3")
+                                                  .arg(proc.exitCode())
+                                                  .arg(QString::fromUtf8(stdoutBytes), QString::fromUtf8(stderrBytes))));
+    const QJsonDocument doc = QJsonDocument::fromJson(stdoutBytes);
+    QVERIFY(doc.isObject());
+    QCOMPARE(doc.object().value(QStringLiteral("status")).toString(), QStringLiteral("success"));
+    QCOMPARE(doc.object().value(QStringLiteral("result")).toString(), QStringLiteral("Hello from local CLI!"));
+}
+
+void TestOpenAICompat::testGeminiUsageTracker()
+{
+    QTemporaryDir dir;
+    QVERIFY(dir.isValid());
+    const QString storagePath = dir.path() + QStringLiteral("/licode/gemini-usage.json");
+    const QDateTime t0(QDate(2026, 12, 20), QTime(10, 0, 0), QTimeZone::utc());
+
+    GeminiUsageTracker tracker(storagePath);
+
+    // 1. Unconfigured API key.
+    {
+        const UsageReport unconf = tracker.buildReport(QStringLiteral("gemini-2.5-flash"), false, t0);
+        QVERIFY(!unconf.rateLimitsAvailable);
+        QCOMPARE(unconf.rateLimitsUnavailableReason,
+                 QStringLiteral("Configure a Gemini API key in Settings \u2192 Models to track Gemini usage."));
+        QVERIFY(unconf.limits.isEmpty());
+    }
+
+    auto findLimit = [](const UsageReport &r, const QString &model, const QString &kind) -> const UsageLimit * {
+        for (const UsageLimit &l : r.limits) {
+            if (l.model == model && l.kind == kind)
+                return &l;
+        }
+        return nullptr;
+    };
+
+    // 2. RPM / TPM / RPD baseline tracking + severity thresholds (gemini-2.5-flash: 10 RPM / 250000 TPM / 250 RPD).
+    for (int i = 0; i < 8; ++i) {
+        tracker.recordRequest(QStringLiteral("gemini-2.5-flash"), 20000, 5000, t0.addSecs(i));
+    }
+    {
+        const UsageReport r = tracker.buildReport(QStringLiteral("gemini-2.5-flash"), true, t0.addSecs(10));
+        QCOMPARE(r.subscriptionType, QStringLiteral("gemini_api"));
+        QVERIFY(r.rateLimitsAvailable);
+
+        const UsageLimit *rpm = findLimit(r, QStringLiteral("gemini-2.5-flash"), QStringLiteral("rpm"));
+        const UsageLimit *tpm = findLimit(r, QStringLiteral("gemini-2.5-flash"), QStringLiteral("tpm"));
+        const UsageLimit *rpd = findLimit(r, QStringLiteral("gemini-2.5-flash"), QStringLiteral("rpd"));
+        QVERIFY(rpm && tpm && rpd);
+
+        QCOMPARE(rpm->windowMinutes, 1);
+        QVERIFY(rpm->hasPrecise);
+        QCOMPARE(rpm->bucketId, QStringLiteral("gemini-2.5-flash"));
+        QCOMPARE(rpm->bucketName, QStringLiteral("gemini-2.5-flash"));
+        QCOMPARE(rpm->usedPercent, 80.0); // 8 / 10
+        QCOMPARE(rpm->severity, QStringLiteral("warning"));
+        QVERIFY(!rpm->resetsAt.isEmpty());
+
+        QCOMPARE(tpm->windowMinutes, 1);
+        QCOMPARE(tpm->usedPercent, 80.0); // 200000 / 250000
+        QCOMPARE(tpm->severity, QStringLiteral("warning"));
+
+        QCOMPARE(rpd->windowMinutes, 1440);
+        QVERIFY(qAbs(rpd->usedPercent - 3.2) < 0.01); // 8 / 250
+        QCOMPARE(rpd->severity, QStringLiteral("normal"));
+        QCOMPARE(rpd->resetsAt, QStringLiteral("2026-12-21T00:00:00Z"));
+    }
+
+    // Add 1 more request -> 9/10 = 90% -> critical.
+    tracker.recordRequest(QStringLiteral("gemini-2.5-flash"), 25000, 0, t0.addSecs(11));
+    {
+        const UsageReport r = tracker.buildReport(QStringLiteral("gemini-2.5-flash"), true, t0.addSecs(12));
+        const UsageLimit *rpm = findLimit(r, QStringLiteral("gemini-2.5-flash"), QStringLiteral("rpm"));
+        const UsageLimit *tpm = findLimit(r, QStringLiteral("gemini-2.5-flash"), QStringLiteral("tpm"));
+        QVERIFY(rpm && tpm);
+        QCOMPARE(rpm->usedPercent, 90.0);
+        QCOMPARE(rpm->severity, QStringLiteral("critical"));
+        QCOMPARE(tpm->usedPercent, 90.0);
+        QCOMPARE(tpm->severity, QStringLiteral("critical"));
+    }
+
+    // 3. Server x-ratelimit-* header override.
+    tracker.recordRateLimitHeaders(
+        QStringLiteral("gemini-2.5-flash"), 200,
+        {
+            {QStringLiteral("x-ratelimit-limit-requests"), QStringLiteral("100")},
+            {QStringLiteral("x-ratelimit-remaining-requests"), QStringLiteral("75")},
+            {QStringLiteral("x-ratelimit-reset-requests"), QStringLiteral("30s")},
+            {QStringLiteral("x-ratelimit-limit-tokens"), QStringLiteral("1000000")},
+            {QStringLiteral("x-ratelimit-remaining-tokens"), QStringLiteral("500000")},
+            {QStringLiteral("x-ratelimit-reset-tokens"), QStringLiteral("45s")},
+        },
+        t0.addSecs(15));
+    {
+        const UsageReport r = tracker.buildReport(QStringLiteral("gemini-2.5-flash"), true, t0.addSecs(20));
+        const UsageLimit *rpm = findLimit(r, QStringLiteral("gemini-2.5-flash"), QStringLiteral("rpm"));
+        const UsageLimit *tpm = findLimit(r, QStringLiteral("gemini-2.5-flash"), QStringLiteral("tpm"));
+        QVERIFY(rpm && tpm);
+        QCOMPARE(rpm->usedPercent, 25.0);
+        QCOMPARE(rpm->severity, QStringLiteral("normal"));
+        QCOMPARE(tpm->usedPercent, 50.0);
+        QCOMPARE(tpm->severity, QStringLiteral("normal"));
+    }
+
+    // 4. HTTP 429 handling.
+    tracker.recordRateLimitHeaders(
+        QStringLiteral("gemini-2.5-flash"), 429,
+        {{QStringLiteral("retry-after"), QStringLiteral("20")}},
+        t0.addSecs(25));
+    {
+        const UsageReport r = tracker.buildReport(QStringLiteral("gemini-2.5-flash"), true, t0.addSecs(30));
+        const UsageLimit *rpm = findLimit(r, QStringLiteral("gemini-2.5-flash"), QStringLiteral("rpm"));
+        QVERIFY(rpm);
+        QCOMPARE(rpm->usedPercent, 100.0);
+        QCOMPARE(rpm->severity, QStringLiteral("critical"));
+    }
+
+    // 5. Persistence and 0600 file permissions.
+    const QFileInfo fi(storagePath);
+    QVERIFY(fi.exists());
+    const QFileDevice::Permissions perms = fi.permissions();
+    QVERIFY(!(perms & (QFileDevice::ReadGroup | QFileDevice::WriteGroup | QFileDevice::ExeGroup
+                       | QFileDevice::ReadOther | QFileDevice::WriteOther | QFileDevice::ExeOther)));
+
+    GeminiUsageTracker reloaded(storagePath);
+    {
+        const UsageReport r = reloaded.buildReport(QStringLiteral("gemini-2.5-flash"), true, t0.addSecs(30));
+        const UsageLimit *rpm = findLimit(r, QStringLiteral("gemini-2.5-flash"), QStringLiteral("rpm"));
+        const UsageLimit *rpd = findLimit(r, QStringLiteral("gemini-2.5-flash"), QStringLiteral("rpd"));
+        QVERIFY(rpm && rpd);
+        QCOMPARE(rpm->usedPercent, 100.0); // 429 snapshot persisted
+        QCOMPARE(rpm->severity, QStringLiteral("critical"));
+        QVERIFY(qAbs(rpd->usedPercent - 3.6) < 0.01); // 9 / 250 persisted
+    }
+}
+
+void TestOpenAICompat::testGeminiSessionRequestUsage()
+{
+    QTemporaryDir ws;
+    QVERIFY(ws.isValid());
+
+    MockHttpServer server;
+    QVERIFY(server.start());
+    server.handler = [](const MockHttpServer::Request &req, QTcpSocket *sock) {
+        if (req.path == QByteArrayLiteral("/v1beta/openai/models")) {
+            MockHttpServer::sendJson(sock, 200, QJsonObject{
+                {QStringLiteral("data"), QJsonArray{
+                     QJsonObject{{QStringLiteral("id"), QStringLiteral("models/gemini-2.5-flash")},
+                                 {QStringLiteral("name"), QStringLiteral("Gemini 2.5 Flash")}},
+                 }},
+            });
+            return;
+        }
+        if (req.path == QByteArrayLiteral("/v1beta/openai/chat/completions")) {
+            sock->write(QByteArrayLiteral(
+                "HTTP/1.1 200 OK\r\n"
+                "Content-Type: text/event-stream\r\n"
+                "x-ratelimit-limit-requests: 10\r\n"
+                "x-ratelimit-remaining-requests: 6\r\n"
+                "x-ratelimit-reset-requests: 60s\r\n"
+                "Connection: close\r\n\r\n"));
+            sock->write(QByteArrayLiteral(
+                "data: {\"choices\":[{\"delta\":{\"content\":\"Hi!\"},\"finish_reason\":\"stop\"}],"
+                "\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":25}}\n\n"));
+            sock->write(QByteArrayLiteral("data: [DONE]\n\n"));
+            sock->flush();
+            sock->disconnectFromHost();
+            return;
+        }
+        MockHttpServer::sendJson(sock, 404, {{QStringLiteral("error"), QStringLiteral("not found")}});
+    };
+
+    OpenAICompatOptions opts;
+    opts.runtime = Runtime::Gemini;
+    opts.workingDirectory = ws.path();
+    opts.mode = PermissionMode::Manual;
+    opts.model = QStringLiteral("gemini-2.5-flash");
+    opts.baseUrl = server.baseUrl(QStringLiteral("/v1beta/openai"));
+    opts.apiKey = QStringLiteral("test-gemini-api-key");
+
+    OpenAICompatSession session(opts);
+    QSignalSpy readySpy(&session, &AgentSession::ready);
+    QSignalSpy usageSpy(&session, &AgentSession::usageReceived);
+    QSignalSpy finishedSpy(&session, &AgentSession::turnFinished);
+
+    session.start();
+    QVERIFY(readySpy.wait(5000));
+
+    // Request usage while idle.
+    QString err;
+    QVERIFY2(session.requestUsage(&err), qPrintable(err));
+    QVERIFY(usageSpy.wait(5000));
+    {
+        const UsageReport report = qvariant_cast<UsageReport>(usageSpy.takeFirst().at(0));
+        QCOMPARE(report.subscriptionType, QStringLiteral("gemini_api"));
+        QVERIFY(report.rateLimitsAvailable);
+        QVERIFY(report.limits.size() >= 3);
+    }
+
+    // Send a prompt -> live usageReceived emitted with server headers reflected.
+    QVERIFY(session.sendPrompt(QStringLiteral("Hello Gemini")));
+    QVERIFY(finishedSpy.wait(5000));
+    QVERIFY(usageSpy.count() >= 1);
+    const UsageReport liveReport = qvariant_cast<UsageReport>(usageSpy.last().at(0));
+    QCOMPARE(liveReport.subscriptionType, QStringLiteral("gemini_api"));
+    QVERIFY(liveReport.rateLimitsAvailable);
+    bool foundRpm = false;
+    for (const UsageLimit &l : liveReport.limits) {
+        if (l.model == QLatin1String("gemini-2.5-flash") && l.kind == QLatin1String("rpm")) {
+            foundRpm = true;
+            QCOMPARE(l.usedPercent, 40.0); // (10 - 6) / 10
+        }
+    }
+    QVERIFY(foundRpm);
+
+    session.stop();
+}
+
+QTEST_MAIN(TestOpenAICompat)
+#include "test_openai_compat.moc"

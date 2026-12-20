@@ -1505,7 +1505,7 @@ private Q_SLOTS:
                                                                                  {QStringLiteral("runtime"), QStringLiteral("codex")}});
         QCOMPARE(inspect.value(QStringLiteral("runtime")).toObject().value(QStringLiteral("name")).toString(), QStringLiteral("codex"));
         QCOMPARE(errorCode(s.call(QStringLiteral("project/inspect"), {{QStringLiteral("directory"), s.sb.project},
-                                                                    {QStringLiteral("runtime"), QStringLiteral("gemini")}})),
+                                                                    {QStringLiteral("runtime"), QStringLiteral("unknown-runtime")}})),
                  -32602);
 
         const QJsonObject started = s.start({{QStringLiteral("model"), QStringLiteral("codex:gpt-fake-1")}});

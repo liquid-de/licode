@@ -7,10 +7,12 @@
 #include "codex/codexhome.h"
 #include "codex/codexversion.h"
 #include "discovery.h"
+#include "skillsstore.h"
 
 #include <QDir>
 #include <QFileInfo>
 #include <QProcessEnvironment>
+#include <QStandardPaths>
 
 namespace licode {
 
@@ -48,7 +50,10 @@ RuntimeLaunch prepareLaunch(Runtime runtime, const QString &directory, Permissio
     // 1. Project and runtime environment, checked before anything is read.
     const QString dir = directory.isEmpty() ? QDir::currentPath() : directory;
     l.project = locateProject(dir);
-    l.sources = runtime == Runtime::Codex ? inspectCodexSources(l.project) : inspectClaudeSources(l.project);
+    if (runtime == Runtime::Codex)
+        l.sources = inspectCodexSources(l.project);
+    else if (runtime == Runtime::Claude)
+        l.sources = inspectClaudeSources(l.project);
     l.environment = runtimeEnvironment(QProcessEnvironment::systemEnvironment(), l.project.roots());
     QString profileError = l.environment.profileDirectoryError();
     if (profileError.isEmpty())
@@ -71,12 +76,57 @@ RuntimeLaunch prepareLaunch(Runtime runtime, const QString &directory, Permissio
                       QStringLiteral("--permission-mode bypass needs \"allowBypassPermissions\": true in %1/settings.json")
                           .arg(tildeDisplayPath(l.config.directory)));
 
-    // 4. Executable discovery.
+    // 4. Executable discovery (or endpoint validation for HTTP-backed runtimes).
     for (const ConfigProblem &p : l.config.problems) {
         if (p.file == QLatin1String("providers.json"))
             return refuse(ExitBackendUnavailable, QStringLiteral("config_error"),
                           QStringLiteral("%1/providers.json %2; fix or remove it (see licode doctor)")
                               .arg(tildeDisplayPath(l.config.directory), p.message));
+    }
+    if (runtime == Runtime::Gemini || runtime == Runtime::Local) {
+        if (runtime == Runtime::Gemini) {
+            const QString urlErr = validateEndpointUrl(l.config.geminiBaseUrl);
+            if (!urlErr.isEmpty())
+                return refuse(ExitBackendUnavailable, QStringLiteral("invalid_endpoint"),
+                              QStringLiteral("Gemini base URL: %1").arg(urlErr));
+            if (effectiveGeminiApiKey(l.config).isEmpty())
+                return refuse(ExitBackendUnavailable, QStringLiteral("missing_api_key"),
+                              QStringLiteral("Gemini API key is not configured (set it in Settings -> Models or GEMINI_API_KEY)"));
+            l.version = QStringLiteral("openai-compat");
+        } else {
+            const QString endpoint = l.config.localBackend == QLatin1String("open-webui")
+                ? l.config.openWebUiUrl
+                : l.config.ollamaUrl;
+            const QString urlErr = validateEndpointUrl(endpoint);
+            if (!urlErr.isEmpty())
+                return refuse(ExitBackendUnavailable, QStringLiteral("invalid_endpoint"),
+                              QStringLiteral("Local backend URL: %1").arg(urlErr));
+            l.version = l.config.localBackend;
+        }
+        const QString otUrlErr = validateEndpointUrl(l.config.openTerminalUrl, true);
+        if (!otUrlErr.isEmpty())
+            return refuse(ExitBackendUnavailable, QStringLiteral("invalid_endpoint"),
+                          QStringLiteral("Open Terminal URL: %1").arg(otUrlErr));
+        l.versionStatus = VersionStatus::Verified;
+
+        // Discover open-terminal optionally (non-fatal if missing; Qt fallback exists).
+        if (!l.config.openTerminalPath.isEmpty()) {
+            const QFileInfo fi(l.config.openTerminalPath);
+            if (fi.isFile() && fi.isExecutable())
+                l.openTerminalExecutable = fi.absoluteFilePath();
+        }
+        if (l.openTerminalExecutable.isEmpty()) {
+            QString foundOt = QStandardPaths::findExecutable(QStringLiteral("open-terminal"));
+            if (foundOt.isEmpty()) {
+                const QString localBin = QDir::homePath() + QStringLiteral("/.local/bin/open-terminal");
+                const QFileInfo fi(localBin);
+                if (fi.isFile() && fi.isExecutable())
+                    foundOt = fi.absoluteFilePath();
+            }
+            l.openTerminalExecutable = foundOt;
+        }
+        // All permission modes are supported for Gemini and Local (Bypass already checked in step 3).
+        return l;
     }
     const bool codex = runtime == Runtime::Codex;
     const DiscoveryResult found = discoverExecutable(DiscoveryOptions::defaults(
@@ -137,6 +187,9 @@ RuntimeLaunch prepareLaunch(Runtime runtime, const QString &directory, Permissio
         const QString claudeSkills = home + QStringLiteral("/.claude/skills");
         if (!home.isEmpty() && QFileInfo(claudeSkills).isDir())
             l.codexExtraSkillRoots << QDir::cleanPath(claudeSkills);
+        const QString licodeSkills = skillsDirectory(l.config.directory);
+        if (QFileInfo(licodeSkills).isDir() && !l.codexExtraSkillRoots.contains(QDir::cleanPath(licodeSkills)))
+            l.codexExtraSkillRoots << QDir::cleanPath(licodeSkills);
     }
     return l;
 }

@@ -8,7 +8,7 @@
 
 import { ATTACHMENT_LIMITS } from '../shared/protocol';
 
-type FieldType = 'string' | 'boolean' | 'integer' | 'string-or-null' | 'attachments' | 'answers';
+type FieldType = 'string' | 'boolean' | 'integer' | 'string-or-null' | 'attachments' | 'answers' | 'import-skills' | 'import-commands';
 
 interface Field {
   type: FieldType;
@@ -23,7 +23,8 @@ const CONTEXT_CONTENT: Field = { type: 'string', required: true, max: 512 * 1024
 const SHA256: Field = { type: 'string', max: 64 };
 const MODES = ['manual', 'accept-edits', 'auto', 'plan', 'bypass'] as const;
 const EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'] as const;
-const RUNTIMES = ['claude', 'codex'] as const;
+const RUNTIMES = ['claude', 'codex', 'gemini', 'local'] as const;
+const LOCAL_BACKENDS = ['ollama', 'open-webui'] as const;
 
 // Every method the renderer may call. `initialize` and `shutdown` belong to
 // the main process only.
@@ -41,11 +42,64 @@ export const BRIDGE_METHODS: Record<string, Record<string, Field>> = {
     shared_system_prompt: { type: 'string', max: 32768 },
     claude_system_prompt: { type: 'string', max: 32768 },
     codex_system_prompt: { type: 'string', max: 32768 },
+    gemini_system_prompt: { type: 'string', max: 32768 },
+    local_system_prompt: { type: 'string', max: 32768 },
+    gemini_api_key: { type: 'string', max: 4096 },
+    gemini_base_url: { type: 'string', max: 4096 },
+    gemini_default_model: { type: 'string', max: 200 },
+    local_backend: { type: 'string', values: LOCAL_BACKENDS },
+    ollama_url: { type: 'string', max: 4096 },
+    open_webui_url: { type: 'string', max: 4096 },
+    open_webui_api_key: { type: 'string', max: 4096 },
+    open_terminal_path: { type: 'string', max: 4096 },
+    open_terminal_url: { type: 'string', max: 4096 },
+    open_terminal_api_key: { type: 'string', max: 4096 },
   },
   'runtime/check': {
     runtime: { type: 'string', values: RUNTIMES },
     claude_path: { type: 'string', max: 4096 },
     codex_path: { type: 'string', max: 4096 },
+    gemini_base_url: { type: 'string', max: 4096 },
+    gemini_api_key: { type: 'string', max: 4096 },
+    local_backend: { type: 'string', values: LOCAL_BACKENDS },
+    ollama_url: { type: 'string', max: 4096 },
+    open_webui_url: { type: 'string', max: 4096 },
+    open_webui_api_key: { type: 'string', max: 4096 },
+  },
+  'localModels/list': {},
+  'localModels/pull': { model: { type: 'string', required: true, max: 200 } },
+  'localModels/cancelPull': { pull_id: { type: 'string', required: true, max: 64 } },
+  'localModels/delete': { model: { type: 'string', required: true, max: 200 } },
+  'skills/list': {},
+  'skills/save': {
+    slug: { type: 'string', max: 64 },
+    name: { type: 'string', required: true, max: 128 },
+    description: { type: 'string', max: 512 },
+    content: { type: 'string', required: true, max: 65536 },
+    enabled: { type: 'boolean' },
+    source: { type: 'string', max: 64 },
+  },
+  'skills/delete': { slug: { type: 'string', required: true, max: 64 } },
+  'commands/list': {},
+  'commands/save': {
+    name: { type: 'string', required: true, max: 64 },
+    title: { type: 'string', max: 128 },
+    description: { type: 'string', max: 512 },
+    content: { type: 'string', required: true, max: 32768 },
+    argument_hint: { type: 'string', max: 128 },
+    source: { type: 'string', max: 64 },
+  },
+  'commands/delete': { name: { type: 'string', required: true, max: 64 } },
+  'openWebUi/previewImport': {
+    source: { type: 'string', required: true, values: ['server', 'json'] },
+    json: { type: 'string', max: 2 * 1024 * 1024 },
+    url: { type: 'string', max: 4096 },
+    api_key: { type: 'string', max: 4096 },
+  },
+  'openWebUi/applyImport': {
+    skills: { type: 'import-skills' },
+    commands: { type: 'import-commands' },
+    overwrite: { type: 'boolean' },
   },
   'developer/setEnabled': { enabled: { type: 'boolean', required: true } },
   'project/inspect': {
@@ -151,6 +205,53 @@ function validateAttachments(value: unknown): Record<string, string>[] {
   });
 }
 
+function validateImportSkills(value: unknown): Record<string, unknown>[] {
+  if (!Array.isArray(value)) throw new BridgeRejection('"skills" must be a list');
+  if (value.length > 200) throw new BridgeRejection('too many skills to import');
+  const allowed = new Set(['slug', 'name', 'description', 'content', 'enabled', 'source']);
+  return value.map((item: unknown) => {
+    if (!isPlainObject(item)) throw new BridgeRejection('a skill item must be an object');
+    const out: Record<string, unknown> = {};
+    for (const key of Object.keys(item)) {
+      if (!allowed.has(key)) throw new BridgeRejection(`unexpected skill field "${key}"`);
+      const v = item[key];
+      if (key === 'enabled') {
+        if (typeof v !== 'boolean') throw new BridgeRejection('skill "enabled" must be a boolean');
+        out[key] = v;
+      } else {
+        if (typeof v !== 'string') throw new BridgeRejection(`skill "${key}" must be a string`);
+        const max = key === 'content' ? 65536 : key === 'description' ? 512 : key === 'name' ? 128 : 64;
+        if (v.length > max) throw new BridgeRejection(`skill "${key}" is too long`);
+        out[key] = v;
+      }
+    }
+    if (typeof out.name !== 'string' || typeof out.content !== 'string')
+      throw new BridgeRejection('a skill item requires "name" and "content"');
+    return out;
+  });
+}
+
+function validateImportCommands(value: unknown): Record<string, unknown>[] {
+  if (!Array.isArray(value)) throw new BridgeRejection('"commands" must be a list');
+  if (value.length > 200) throw new BridgeRejection('too many commands to import');
+  const allowed = new Set(['name', 'title', 'description', 'content', 'argument_hint', 'source']);
+  return value.map((item: unknown) => {
+    if (!isPlainObject(item)) throw new BridgeRejection('a command item must be an object');
+    const out: Record<string, unknown> = {};
+    for (const key of Object.keys(item)) {
+      if (!allowed.has(key)) throw new BridgeRejection(`unexpected command field "${key}"`);
+      const v = item[key];
+      if (typeof v !== 'string') throw new BridgeRejection(`command "${key}" must be a string`);
+      const max = key === 'content' ? 32768 : key === 'description' ? 512 : (key === 'title' || key === 'argument_hint') ? 128 : 64;
+      if (v.length > max) throw new BridgeRejection(`command "${key}" is too long`);
+      out[key] = v;
+    }
+    if (typeof out.name !== 'string' || typeof out.content !== 'string')
+      throw new BridgeRejection('a command item requires "name" and "content"');
+    return out;
+  });
+}
+
 // Returns a fresh copy of the parameters that are allowed, or throws.
 export function validateRequest(
   method: unknown,
@@ -198,6 +299,12 @@ export function validateRequest(
         break;
       case 'attachments':
         out[key] = validateAttachments(value);
+        continue;
+      case 'import-skills':
+        out[key] = validateImportSkills(value);
+        continue;
+      case 'import-commands':
+        out[key] = validateImportCommands(value);
         continue;
     }
     out[key] = value;

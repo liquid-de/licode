@@ -227,6 +227,8 @@ bool removeRuntimeCopy(Runtime runtime, const QString &runtimeSessionId, const Q
         return removePath(project + QLatin1Char('/') + runtimeSessionId + QStringLiteral(".jsonl"), removed, error)
             && removePath(project + QLatin1Char('/') + runtimeSessionId, removed, error);
     }
+    if (runtime != Runtime::Codex)
+        return true;
     // sessions/YYYY/MM/DD/rollout-<time>-<thread id>.jsonl
     const QString suffix = QLatin1Char('-') + runtimeSessionId + QStringLiteral(".jsonl");
     bool ok = true;

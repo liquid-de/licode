@@ -549,7 +549,7 @@ bool parseSessionReference(const QString &text, Runtime *runtime, QString *id)
         return false;
     const auto r = parseRuntime(text.left(colon));
     const QString rest = text.mid(colon + 1);
-    if (!r || !isValidImportedId(rest))
+    if (!r || (*r != Runtime::Claude && *r != Runtime::Codex) || !isValidImportedId(rest))
         return false;
     *runtime = *r;
     *id = rest;
@@ -656,6 +656,8 @@ std::optional<QString> sessionFile(const RuntimeStores &stores, Runtime runtime,
         }
         return std::nullopt;
     }
+    if (runtime != Runtime::Codex)
+        return std::nullopt;
     for (const QFileInfo &f : codexFiles(stores, limits)) {
         if (f.completeBaseName().endsWith(QLatin1Char('-') + id))
             return f.filePath();

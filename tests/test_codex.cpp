@@ -244,7 +244,7 @@ private Q_SLOTS:
         r = parseArguments(args({"-p", "x", "--runtime", "codex"}));
         QCOMPARE(r.runtime, std::optional<Runtime>(Runtime::Codex));
         QVERIFY(r.model.isEmpty());
-        QVERIFY(!parseArguments(args({"-p", "x", "--runtime", "gemini"})).error.isEmpty());
+        QVERIFY(!parseArguments(args({"-p", "x", "--runtime", "unknown-runtime"})).error.isEmpty());
         QVERIFY(!parseArguments(args({"-p", "x", "--runtime", "claude", "--model", "codex:y"})).error.isEmpty());
         QVERIFY(!parseArguments(args({"-p", "x", "--model", "codex:"})).error.isEmpty());
         r = parseArguments(args({"--resume", "codex:01a2b3c4-0000-7000-8000-00000000c0de"}));

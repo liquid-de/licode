@@ -62,11 +62,8 @@ QList<ApprovalOption> approvalOptions(const ClaudeApproval &a)
         out << ApprovalOption{QLatin1Char('n'), QStringLiteral("Skip"), ApprovalChoice::Deny, PermissionMode::Manual};
         return out;
     }
-    if (a.runtime == Runtime::Codex) {
-        // Codex's decisions "accept" and "decline" (E05-equivalent workflow,
-        // approval-accept/approval-decline). "acceptForSession" and execpolicy
-        // amendments would change what later turns may do without asking, so
-        // they are not offered.
+    if (a.runtime == Runtime::Codex || a.runtime == Runtime::Gemini || a.runtime == Runtime::Local) {
+        // Codex / Gemini / Local: explicit allow or deny per tool call.
         out << ApprovalOption{QLatin1Char('y'), QStringLiteral("allow"), ApprovalChoice::Allow, PermissionMode::Manual};
         out << ApprovalOption{QLatin1Char('n'), QStringLiteral("deny"), ApprovalChoice::Deny, PermissionMode::Manual};
         return out;
@@ -113,6 +110,8 @@ QString interactiveModeUnavailableReason(Runtime runtime, PermissionMode mode, c
 {
     if (mode == PermissionMode::Bypass && !config.allowBypassPermissions)
         return QStringLiteral("needs \"allowBypassPermissions\": true in settings.json");
+    if (runtime == Runtime::Gemini || runtime == Runtime::Local)
+        return {};
     if (runtime == Runtime::Codex) {
         const CodexModeSupport s = codexModeSupport(mode, true);
         return s.supported ? QString() : s.reason;

@@ -5,7 +5,10 @@
 
 #include <QJsonArray>
 #include <QJsonObject>
+#include <QMutex>
+#include <QMutexLocker>
 #include <QRegularExpression>
+#include <QSet>
 
 namespace licode {
 
@@ -69,11 +72,45 @@ QString applyRule(const QString &text, const Rule &rule)
     return out;
 }
 
+QMutex &secretMutex()
+{
+    static QMutex m;
+    return m;
+}
+
+QSet<QString> &registeredSecrets()
+{
+    static QSet<QString> s;
+    return s;
+}
+
 } // namespace
+
+void Redactor::registerSecret(const QString &secret)
+{
+    const QString trimmed = secret.trimmed();
+    if (trimmed.size() < 6)
+        return;
+    QMutexLocker lock(&secretMutex());
+    registeredSecrets().insert(trimmed);
+}
+
+void Redactor::clearRegisteredSecrets()
+{
+    QMutexLocker lock(&secretMutex());
+    registeredSecrets().clear();
+}
 
 QString Redactor::redact(const QString &text)
 {
     QString out = text;
+    {
+        QMutexLocker lock(&secretMutex());
+        for (const QString &secret : registeredSecrets()) {
+            if (!secret.isEmpty() && out.contains(secret))
+                out.replace(secret, kMask);
+        }
+    }
     for (const Rule &rule : rules())
         out = applyRule(out, rule);
     return out;
