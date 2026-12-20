@@ -604,9 +604,20 @@ async function main(): Promise<void> {
   const panelBefore = await panel();
   await js(`document.getElementById('toggle-details').click()`);
   const panelOpen = await panel();
+  const savedDetailsOpen = await js<string>(`localStorage.getItem('licode.detailsShown')`);
   await js(`document.getElementById('toggle-details').click()`);
   check('controls-hidden-by-default', !panelBefore.shown && panelBefore.visibility === 'hidden' && panelBefore.pressed === 'false' &&
     panelOpen.shown && panelOpen.visibility === 'visible' && panelOpen.pressed === 'true', { panelBefore, panelOpen });
+  const savedDetailsClosed = await js<string>(`localStorage.getItem('licode.detailsShown')`);
+  const savedSidebar = await js<string[]>(`(() => {
+    const toggle = document.getElementById('toggle-sidebar');
+    toggle.click();
+    const hidden = localStorage.getItem('licode.sidebarShown');
+    toggle.click();
+    return [hidden, localStorage.getItem('licode.sidebarShown')];
+  })()`);
+  check('panel-visibility-saved-on-toggle', savedDetailsOpen === '1' && savedDetailsClosed === '0' && savedSidebar.join() === '0,1',
+    { savedDetailsOpen, savedDetailsClosed, savedSidebar });
   // The model picker in the composer: a menu of the models Claude Code
   // offers, the one in use checked; model icons are images, never markup.
   check('titlebar-session-name', await js<boolean>(`document.querySelector('.titlebar-session-name')?.textContent === document.querySelector('.session-item.active .session-name')?.textContent && !document.querySelector('.titlebar-title button')`));
@@ -1039,6 +1050,33 @@ async function main(): Promise<void> {
       await js(`[...document.querySelectorAll('.session-open')].find(b => b.textContent.includes('Persistence restart check')).click()`);
       const restored = await waitFor(async () => js<boolean>(`document.querySelector('.transcript')?.textContent.includes('Persistence restart check') && document.querySelector('.transcript')?.textContent.includes('Hello from fake Codex.')`), 10000);
       check('saved-session-transcript-restored', restored);
+      const editable = await waitFor(async () => js<boolean>(`!!document.querySelector('.msg.user .edit-prompt:enabled')`), 5000);
+      check('saved-prompt-editable', editable);
+      if (editable) {
+        const opened = await js<boolean>(`(() => {
+          const input = document.querySelector('#composer-input');
+          for (let i = 0; i < 2; ++i) input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+          const editor = document.querySelector('.msg.user textarea');
+          return editor?.value === 'Persistence restart check' && editor.parentElement.textContent.includes('Files changed after this message are not reverted');
+        })()`);
+        check('double-escape-edit', opened);
+        if (opened) {
+          const cancelled = await js<boolean>(`(() => {
+            document.querySelector('.msg.user textarea').dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+            return document.querySelector('.msg.user .msg-body')?.textContent === 'Persistence restart check';
+          })()`);
+          check('cancel-edit', cancelled);
+          await js(`(() => {
+            document.querySelector('.msg.user .edit-prompt').click();
+            const editor = document.querySelector('.msg.user textarea');
+            editor.value = 'Updated after restart';
+            editor.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+          })()`);
+          const replaced = await waitFor(async () => js<boolean>(`document.querySelector('.msg.user .msg-body')?.textContent === 'Updated after restart'
+            && document.querySelectorAll('.msg.user').length === 1 && document.querySelectorAll('.msg.assistant.done').length === 1`), 5000);
+          check('replace-saved-prompt', replaced);
+        }
+      }
     }
     await desktop.server?.stop();
   }

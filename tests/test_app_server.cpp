@@ -831,6 +831,8 @@ private Q_SLOTS:
         QJsonObject r = s.call(QStringLiteral("turn/start"), with({{QStringLiteral("text"), QStringLiteral("again")}}));
         QCOMPARE(errorCode(r), -32003);
         QCOMPARE(errorData(r).value(QStringLiteral("kind")).toString(), QStringLiteral("not_idle"));
+        r = s.call(QStringLiteral("session/editPrompt"), with({{QStringLiteral("turn"), 1}, {QStringLiteral("text"), QStringLiteral("again")}}));
+        QCOMPARE(errorData(r).value(QStringLiteral("kind")).toString(), QStringLiteral("turn_active"));
         r = s.call(QStringLiteral("session/setModel"), with({{QStringLiteral("model"), QStringLiteral("sonnet")}}));
         QCOMPARE(errorData(r).value(QStringLiteral("kind")).toString(), QStringLiteral("model_unavailable"));
 
@@ -1461,7 +1463,7 @@ private Q_SLOTS:
         QVERIFY(!check.value(QStringLiteral("tested")).toBool());
         QCOMPARE(check.value(QStringLiteral("models")).toArray().size(), 2);
 
-        const QJsonObject started = s.start({{QStringLiteral("runtime"), QStringLiteral("codex")}});
+        const QJsonObject started = s.start({{QStringLiteral("runtime"), QStringLiteral("codex")}, {QStringLiteral("save"), true}});
         const QJsonObject session = started.value(QStringLiteral("result")).toObject().value(QStringLiteral("session")).toObject();
         QCOMPARE(session.value(QStringLiteral("runtime")).toObject().value(QStringLiteral("version_status")).toString(),
                  QStringLiteral("unverified"));
@@ -1477,6 +1479,11 @@ private Q_SLOTS:
                 && e.value(QStringLiteral("trigger")).toString() == QLatin1String("manual");
         }
         QVERIFY(compacted);
+        auto edit = params;
+        edit.insert(QStringLiteral("turn"), 1);
+        edit.insert(QStringLiteral("text"), QStringLiteral("changed"));
+        QCOMPARE(errorData(s.call(QStringLiteral("session/editPrompt"), edit)).value(QStringLiteral("kind")).toString(),
+                 QStringLiteral("rewind_unavailable"));
     }
 
     void assistantImages()
@@ -1570,6 +1577,111 @@ private Q_SLOTS:
         }
         QVERIFY(!s.result(QStringLiteral("saved/delete"), {{QStringLiteral("id"), savedId}}).isEmpty());
         QVERIFY(!QFileInfo::exists(licode::SessionStore(s.sb.home + QStringLiteral("/.local/share/licode/sessions")).imageDirectory(savedId)));
+    }
+
+    void editPromptRefused()
+    {
+        for (bool save : {false, true}) {
+            Server s;
+            s.writeFakeCodex({{QStringLiteral("FAKE_CODEX_REVERT_ERROR"), QStringLiteral("1")}});
+            QVERIFY(s.initialize());
+            const auto start = s.start({{QStringLiteral("runtime"), QStringLiteral("codex")}, {QStringLiteral("save"), save}});
+            const auto snap = start.value(QStringLiteral("result")).toObject().value(QStringLiteral("session")).toObject();
+            QCOMPARE(snap.value(QStringLiteral("can_rewind")).toBool(), save);
+            QVERIFY(s.waitState("idle"));
+            QJsonObject params{{QStringLiteral("session_id"), snap.value(QStringLiteral("session_id"))},
+                               {QStringLiteral("text"), QStringLiteral("keep this")}};
+            QVERIFY(!s.result(QStringLiteral("turn/start"), params).isEmpty());
+            QVERIFY(s.waitMethod("turn/finished"));
+            const auto before = s.result(QStringLiteral("session/events"), params);
+            params.insert(QStringLiteral("text"), QStringLiteral("refused edit"));
+            params.insert(QStringLiteral("turn"), 1);
+            const auto failure = s.call(QStringLiteral("session/editPrompt"), params);
+            QCOMPARE(errorData(failure).value(QStringLiteral("kind")).toString(),
+                     save ? QStringLiteral("rewind_failed") : QStringLiteral("rewind_unavailable"));
+            QCOMPARE(s.result(QStringLiteral("session/events"), params), before);
+        }
+    }
+
+    void editPrompt_data() { savedSessionsRestart_data(); }
+
+    void editPrompt()
+    {
+        QFETCH(QString, runtime);
+        Server s(fixture(synthetic("synthetic-attachments.jsonl"), {{QStringLiteral("FAKE_CLAUDE_MODE"), QStringLiteral("rewind")}}));
+        s.writeFakeCodex({});
+        QVERIFY(s.initialize());
+        const auto start = s.start({{QStringLiteral("runtime"), runtime}, {QStringLiteral("save"), true}});
+        const auto snap = start.value(QStringLiteral("result")).toObject().value(QStringLiteral("session")).toObject();
+        QVERIFY(snap.value(QStringLiteral("can_rewind")).toBool());
+        QVERIFY(s.waitState("idle"));
+        const QJsonObject saved{{QStringLiteral("id"), snap.value(QStringLiteral("saved_id"))}};
+        QJsonObject params{{QStringLiteral("session_id"), snap.value(QStringLiteral("session_id"))}};
+        for (const auto &text : {QStringLiteral("keep"), QStringLiteral("discard"), QStringLiteral("later")}) {
+            s.notes.clear();
+            params.insert(QStringLiteral("text"), text);
+            QVERIFY(!s.result(QStringLiteral("turn/start"), params).isEmpty());
+            QVERIFY(s.waitMethod("turn/finished"));
+        }
+        s.notes.clear();
+        params.insert(QStringLiteral("turn"), 2);
+        params.insert(QStringLiteral("text"), QStringLiteral("replacement"));
+        const auto edited = s.result(QStringLiteral("session/editPrompt"), params);
+        QCOMPARE(edited.value(QStringLiteral("session")).toObject().value(QStringLiteral("turn_count")).toInt(), 2);
+        QVERIFY(s.waitMethod("turn/finished"));
+        const auto note = s.waitMethod("session/rewound");
+        QVERIFY(note);
+        QCOMPARE(note->value(QStringLiteral("params")).toObject().value(QStringLiteral("turn")).toInt(), 2);
+        if (runtime == QLatin1String("claude")) {
+            QStringList args;
+            for (const auto &entry : s.sb.fakeLog())
+                if (entry.value(QStringLiteral("argv")).toArray().contains(QStringLiteral("-p")))
+                    args = entry.value(QStringLiteral("argv")).toVariant().toStringList();
+            QVERIFY(args.contains(QStringLiteral("--resume")));
+            QVERIFY(!args.contains(QStringLiteral("--fork-session")));
+            QCOMPARE(args.value(args.indexOf(QStringLiteral("--resume-session-at")) + 1), QStringLiteral("00000000-0000-4000-8000-000000000001"));
+        } else {
+            QString before;
+            for (const auto &request : s.sb.codexRequests())
+                if (request.value(QStringLiteral("method")) == QLatin1String("thread/revert"))
+                    before = request.value(QStringLiteral("params")).toObject().value(QStringLiteral("beforeTurnId")).toString();
+            QCOMPARE(before, QStringLiteral("fake-turn-2"));
+        }
+        auto check = [](const QJsonObject &history) {
+            const auto body = QJsonDocument(history.value(QStringLiteral("events")).toArray()).toJson();
+            QVERIFY(body.contains("keep"));
+            QVERIFY(body.contains("replacement"));
+            QVERIFY(!body.contains("discard"));
+            QVERIFY(!body.contains("later"));
+        };
+        check(s.result(QStringLiteral("session/events"), params));
+        check(s.result(QStringLiteral("saved/read"), saved));
+        s.result(QStringLiteral("shutdown"));
+        QVERIFY(s.waitExit(10000));
+        s.notes.clear();
+        s.p.start();
+        QVERIFY(s.p.waitForStarted());
+        QVERIFY(s.initialize());
+        const auto resumed = s.start({{QStringLiteral("resume"), QString(QStringLiteral("saved:") + saved.value(QStringLiteral("id")).toString())}});
+        QVERIFY(s.waitState("idle"));
+        params.insert(QStringLiteral("session_id"), resumed.value(QStringLiteral("result")).toObject().value(QStringLiteral("session")).toObject().value(QStringLiteral("session_id")));
+        check(s.result(QStringLiteral("session/events"), params));
+        params.insert(QStringLiteral("turn"), 1);
+        params.insert(QStringLiteral("text"), QStringLiteral("new title"));
+        QVERIFY(!s.result(QStringLiteral("session/editPrompt"), params).isEmpty());
+        QVERIFY(s.waitMethod("turn/finished"));
+        const auto history = s.result(QStringLiteral("saved/read"), saved);
+        QCOMPARE(history.value(QStringLiteral("session")).toObject().value(QStringLiteral("title")).toString(), QStringLiteral("new title"));
+        QCOMPARE(history.value(QStringLiteral("session")).toObject().value(QStringLiteral("turns")).toInt(), 1);
+        QVERIFY(!QJsonDocument(history).toJson().contains("replacement"));
+        s.notes.clear();
+        s.result(QStringLiteral("session/clear"), params);
+        QVERIFY(s.waitState("idle"));
+        QVERIFY(!s.result(QStringLiteral("turn/start"), params).isEmpty());
+        QVERIFY(s.waitMethod("turn/finished"));
+        params.insert(QStringLiteral("conversation"), 1);
+        QCOMPARE(errorData(s.call(QStringLiteral("session/editPrompt"), params)).value(QStringLiteral("kind")).toString(),
+                 QStringLiteral("rewind_unavailable"));
     }
 
     void savedSessionsRestart_data()

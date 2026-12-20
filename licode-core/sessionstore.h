@@ -58,7 +58,7 @@ public:
     bool save(const SavedSession &session, QString *error) const;
     // Keeps the newest events within kMaxEventsBytes of JSON.
     bool saveEvents(const QString &id, const QJsonArray &events, QString *error) const;
-    QJsonArray readEvents(const QString &id, bool *truncated = nullptr) const;
+    QJsonArray readEvents(const QString &id, bool *truncated = nullptr, int turns = -1) const;
     // Deletes the record and its events (not the runtime copy).
     bool remove(const QString &id, QString *error) const;
     QString imageDirectory(const QString &id) const;

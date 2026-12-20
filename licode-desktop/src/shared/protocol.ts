@@ -107,6 +107,8 @@ export interface SessionSnapshot {
   supported_efforts: string[];
   open_approvals: Approval[];
   turn_count: number;
+  can_rewind: boolean;
+  rewind_turns: number[];
   working_tree_available: boolean;
   working_tree_unavailable_reason: string;
   capture_notes: string[];
@@ -126,9 +128,15 @@ export interface SessionEvent {
   [key: string]: unknown;
 }
 
-// A picture or text file sent with `turn/start` (`attachments`): an image
-// carries base64 `data`, a text file its `text`. `turn_started` events list
-// only `{type, name, media_type?, bytes}`.
+export type EditPromptParams = {
+  session_id: string;
+  conversation: number;
+  turn: number;
+  text: string;
+  attachments?: PromptAttachment[];
+};
+
+// Events include only summaries. Edits must resend the original contents.
 export interface PromptAttachment {
   type: 'image' | 'text';
   name: string;
@@ -584,6 +592,7 @@ export const FORWARDED_NOTIFICATIONS: readonly string[] = [
   'session/ended',
   'session/closed',
   'session/cleared',
+  'session/rewound',
   'session/controlFailed',
   'session/usage',
   'session/contextChanged',

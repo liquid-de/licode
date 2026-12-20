@@ -384,7 +384,7 @@ OpenAICompatSession::OpenAICompatSession(const OpenAICompatOptions &options, QOb
     , m_mode(options.mode)
     , m_allowBypass(options.allowBypassPermissions)
     , m_model(options.model.trimmed())
-    , m_sessionId(QUuid::createUuid().toString(QUuid::WithoutBraces))
+    , m_sessionId(options.savedSessionId.isEmpty() ? QUuid::createUuid().toString(QUuid::WithoutBraces) : options.savedSessionId)
 {
     m_ollama.configure(options.localBackend, options.ollamaUrl, options.openWebUiUrl, options.openWebUiApiKey);
 
@@ -547,8 +547,7 @@ QList<Approval> OpenAICompatSession::openApprovals() const
 
 void OpenAICompatSession::recordEvent(EventType type, QJsonObject data)
 {
-    const Event &ev = m_record.append(type, std::move(data));
-    Q_EMIT eventRecorded(ev);
+    appendEvent(type, std::move(data));
 }
 
 void OpenAICompatSession::start()
@@ -659,12 +658,27 @@ void OpenAICompatSession::failStartup(const QString &error)
     Q_EMIT ended(ExitBackendUnavailable, safe);
 }
 
+bool OpenAICompatSession::rewindToTurn(int turn, QString *error)
+{
+    if (m_state != State::Idle || !m_rewindPoints.contains(turn)) {
+        if (error)
+            *error = QStringLiteral("No message history for that turn");
+        return false;
+    }
+    const qsizetype size = m_rewindPoints.value(turn).toInteger();
+    while (m_messages.size() > size)
+        m_messages.removeLast();
+    completeRewind(turn);
+    return true;
+}
+
 bool OpenAICompatSession::sendPrompt(const QString &text, const QList<PromptAttachment> &attachments)
 {
     if (m_state != State::Idle)
         return false;
 
-    ++m_turnCount;
+    ++m_turns;
+    m_rewindPoints.insert(m_turns, m_messages.size());
     m_state = State::Busy;
     m_turnUsage = QJsonObject{};
     m_stepUsage = QJsonObject{};
@@ -673,7 +687,7 @@ bool OpenAICompatSession::sendPrompt(const QString &text, const QList<PromptAtta
     m_retriedWithoutTools = false;
     m_compacting = false;
 
-    QJsonObject evData{{QStringLiteral("text"), Redactor::redact(text)}};
+    QJsonObject evData{{QStringLiteral("turn"), m_turns}, {QStringLiteral("text"), Redactor::redact(text)}};
     if (!attachments.isEmpty())
         evData.insert(QStringLiteral("attachments"), attachmentSummaries(attachments));
     recordEvent(EventType::TurnStarted, evData);
@@ -730,13 +744,14 @@ bool OpenAICompatSession::requestCompact(QString *error)
         return false;
     }
 
-    ++m_turnCount;
+    ++m_turns;
     m_state = State::Busy;
     m_turnUsage = QJsonObject{};
     m_stepUsage = QJsonObject{};
     m_turnDenials = 0;
     m_toolRounds = 0;
     m_compacting = true;
+    recordEvent(EventType::TurnStarted, {{QStringLiteral("turn"), m_turns}, {QStringLiteral("text"), QStringLiteral("/compact")}});
     Q_EMIT turnStarted();
 
     QJsonArray reqMessages = buildRequestMessages();

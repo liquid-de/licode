@@ -83,6 +83,8 @@ QStringList ClaudeHeadlessRun::claudeArguments(const ClaudeRunOptions &o)
     if (!o.resumeSessionId.isEmpty())
     {
         args << QStringLiteral("--resume") << o.resumeSessionId;
+        if (!o.resumeSessionAt.isEmpty())
+            args << QStringLiteral("--resume-session-at") << o.resumeSessionAt;
         if (!o.persistSession || o.forkSession)
             args << QStringLiteral("--fork-session");
     }

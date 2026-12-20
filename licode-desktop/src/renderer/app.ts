@@ -28,6 +28,7 @@ import type {
   ContextStatus,
   DiffFile,
   DiffView,
+  EditPromptParams,
   LicodeBridge,
   Notification,
   ProjectSource,
@@ -101,9 +102,8 @@ interface SessionUI {
   submittingDraft: boolean;
   // Pasted pictures and files waiting in the composer.
   attachments: PromptAttachment[];
-  // Attachments of prompts sent but not yet seen as turn_started: their
-  // pictures become the sent message's thumbnails.
-  outgoing: PromptAttachment[][];
+  outgoing: QueuedPrompt[];
+  editor?: { cancel: () => void; sending: boolean };
 }
 
 const sessions = new Map<string, SessionUI>();
@@ -570,6 +570,7 @@ async function startSession(params: Record<string, unknown>, prompt?: string, at
       ui.tools.clear();
       if (history.result.truncated) notice(ui, 'info', 'Earlier messages were truncated.');
       for (const event of [...history.result.events, ...live]) onEvent(ui, event);
+      updateEditButtons(ui);
     } else notice(ui, 'error', errorText(history.error));
   }
   void refreshSaved();
@@ -2105,20 +2106,27 @@ function promptCommands(snap?: SessionSnapshot): PromptCommand[] {
 
 async function submitPrompt(ui: SessionUI, text: string, attachments: PromptAttachment[] = []): Promise<BridgeResult> {
   const session_id = ui.snap.session_id;
-  if (attachments.length) {
-    // Queued before the call: turn_started may arrive before the answer.
-    ui.outgoing.push(attachments);
-    const r = await call('turn/start', { session_id, text, attachments });
-    const index = ui.outgoing.indexOf(attachments);
-    if (!r.ok && index !== -1) ui.outgoing.splice(index, 1);
-    return r;
-  }
-  switch (text.trim()) {
+  if (!attachments.length) switch (text.trim()) {
     case '/plan': return call('session/setMode', { session_id, mode: 'plan' });
     case '/compact': return call('session/compact', { session_id });
     case '/clear': return call('session/clear', { session_id });
-    default: return call('turn/start', { session_id, text });
   }
+  return sendMessage(ui, { text, attachments });
+}
+
+// The event can arrive before the RPC reply. Keep the original text
+// (including unexpanded commands) and files only in this window.
+async function sendMessage(ui: SessionUI, prompt: QueuedPrompt, turn?: number): Promise<BridgeResult> {
+  const { session_id, conversation } = ui.snap;
+  const { text, attachments } = prompt;
+  const params = { session_id, text, ...(attachments.length ? { attachments } : {}) };
+  ui.outgoing.push(prompt);
+  const r = turn === undefined
+    ? await call('turn/start', params)
+    : await call('session/editPrompt', { ...params, conversation, turn } satisfies EditPromptParams);
+  const index = ui.outgoing.indexOf(prompt);
+  if (!r.ok && index !== -1) ui.outgoing.splice(index, 1);
+  return r;
 }
 
 function removeQueuedPrompt(ui: SessionUI, prompt: QueuedPrompt): void {
@@ -2127,7 +2135,7 @@ function removeQueuedPrompt(ui: SessionUI, prompt: QueuedPrompt): void {
 }
 
 async function drainPromptQueue(ui: SessionUI): Promise<void> {
-  if (ui.snap.state !== 'idle' || ui.sendingPrompt || ui.interruptingForPrompt || serverDown) return;
+  if (ui.snap.state !== 'idle' || ui.editor?.sending || ui.sendingPrompt || ui.interruptingForPrompt || serverDown) return;
   const prompt = ui.promptQueue[0];
   if (!prompt || prompt.error) return;
   const snapshot = ui.snap;
@@ -2360,8 +2368,20 @@ function renderComposer(ui: SessionUI): void {
       updateComposerPlaceholder(ui, input);
     }
   });
+  let lastEscape = -Infinity;
   input.addEventListener('keydown', (e) => {
     if (e.isComposing) return;
+    if (e.key === 'Escape' && !e.shiftKey && !e.ctrlKey && !e.altKey && !e.metaKey
+        && !input.value && !ui.attachments.length && ui.snap.state === 'idle' && menuEl.hidden) {
+      if (e.repeat) return;
+      if (e.timeStamp - lastEscape < 450) {
+        const last = ui.transcript.querySelectorAll<HTMLButtonElement>('.msg.user .edit-prompt');
+        last.item(last.length - 1)?.click();
+        lastEscape = -Infinity;
+      } else lastEscape = e.timeStamp;
+      return;
+    }
+    lastEscape = -Infinity;
     if ((e.key === 'Tab' || e.key === 'ArrowRight') && !e.shiftKey && !e.ctrlKey && !e.altKey && !e.metaKey
         && !input.value && ui.snap.state === 'idle' && ui.promptSuggestion) {
       e.preventDefault();
@@ -2417,7 +2437,7 @@ function renderComposer(ui: SessionUI): void {
   attach.wire(composer);
   box.append(queue, composer);
   renderControls(ui);
-  if (hadFocus || (s.state !== 'ended' && !busy && !ui.approvals.length && !dialogEl.open)) input.focus();
+  if (!ui.editor && (hadFocus || (s.state !== 'ended' && !busy && !ui.approvals.length && !dialogEl.open))) input.focus();
 }
 
 // Where a chat started from the welcome screen runs: a private folder, or
@@ -2700,6 +2720,68 @@ function renderAssistantImage(ui: SessionUI, event: SessionEvent): void {
   });
 }
 
+const rewindWarning = 'Files changed after this message are not reverted';
+
+function updateEditButtons(ui: SessionUI): void {
+  const { can_rewind, rewind_turns, state } = ui.snap;
+  const allowed = new Set(rewind_turns);
+  for (const button of ui.transcript.querySelectorAll<HTMLButtonElement>('.edit-prompt')) {
+    const turn = Number(button.closest<HTMLElement>('.msg.user')?.dataset.turn);
+    button.hidden = !can_rewind;
+    button.disabled = serverDown || state !== 'idle' || !allowed.has(turn) || !!ui.editor?.sending;
+    button.dataset.tooltip = state !== 'idle' ? 'Editing requires an idle session'
+      : !allowed.has(turn) ? 'No rewind point for this message in the current context'
+      : `Edit and replace this message and all later turns. ${rewindWarning}`;
+    button.parentElement!.dataset.tooltip = can_rewind ? '' : 'This runtime requires a saved session to edit messages';
+  }
+}
+
+function editMessage(ui: SessionUI, bubble: HTMLElement, turn: number, original: string,
+                     attached: AttachmentSummary[], sent?: PromptAttachment[]): void {
+  if (serverDown || ui.editor?.sending || ui.snap.state !== 'idle' || !ui.snap.rewind_turns.includes(turn)) return;
+  ui.editor?.cancel();
+  const previous = Array.from(bubble.childNodes);
+  const input = h('textarea', { 'aria-label': 'Edit message', value: original });
+  const cancel = () => {
+    bubble.replaceChildren(...previous);
+    bubble.classList.remove('editing');
+    ui.editor = undefined;
+    updateEditButtons(ui);
+    if (ui.snap.session_id === current) document.getElementById('composer-input')?.focus();
+  };
+  const editor = { cancel, sending: false };
+  ui.editor = editor;
+  const submit = async () => {
+    if (ui.editor !== editor || editor.sending || ui.snap.state !== 'idle' || (!input.value.trim() && !sent?.length)) return;
+    editor.sending = input.disabled = send.disabled = dismiss.disabled = true;
+    updateEditButtons(ui);
+    const r = await sendMessage(ui, { text: input.value, attachments: sent ?? [] }, turn);
+    if (!r.ok && ui.editor === editor) {
+      editor.sending = input.disabled = send.disabled = dismiss.disabled = false;
+      notice(ui, 'error', errorText(r.error));
+      updateEditButtons(ui);
+      input.focus();
+    }
+  };
+  const send = h('button', { class: 'primary', onclick: () => void submit() }, 'Send');
+  const dismiss = h('button', { onclick: cancel }, 'Cancel');
+  input.addEventListener('keydown', (e) => {
+    if (e.isComposing || e.shiftKey || (e.key !== 'Escape' && e.key !== 'Enter')) return;
+    e.preventDefault();
+    e.stopPropagation();
+    if (e.key === 'Escape') cancel();
+    else if (!e.repeat) void submit();
+  });
+  bubble.classList.add('editing');
+  bubble.replaceChildren(h('div', { class: 'composer' }, h('div', { class: 'composer-box' },
+    attached.length ? sent ? sentChips(attached, sent) : h('div', { class: 'edit-warning' }, 'Original attachments unavailable. They will be dropped.') : null,
+    input, h('div', { class: 'edit-warning' }, `Sending replaces this message and all later turns. ${rewindWarning}.`),
+    buttonRow(dismiss, send))));
+  input.focus();
+  input.setSelectionRange(input.value.length, input.value.length);
+  bubble.scrollIntoView({ block: 'nearest' });
+}
+
 function onEvent(ui: SessionUI, e: SessionEvent): void {
   ui.events.push(e);
   if (ui.events.length > MAX_DEBUG_EVENTS) ui.events.splice(0, ui.events.length - MAX_DEBUG_EVENTS);
@@ -2720,7 +2802,9 @@ function onEvent(ui: SessionUI, e: SessionEvent): void {
       ui.activity = h('div', { class: 'turn-activity' }, icon('sparkle'), h('span', { class: 'activity-label' }));
       const attached = Array.isArray(e.attachments) ? (e.attachments as AttachmentSummary[]) : [];
       // This window's own prompt: its pictures are still in memory.
-      const sent = attached.length ? ui.outgoing.shift() : undefined;
+      const outgoing = ui.outgoing.shift();
+      const sent = outgoing?.attachments.length === attached.length ? outgoing.attachments : undefined;
+      const turn = Number(e.turn);
       if (!ui.title) {
         const first = String(e.text ?? '').trim().split('\n')[0] || String(attached[0]?.name ?? '');
         ui.title = first.length > 80 ? `${first.slice(0, 79)}…` : first;
@@ -2735,10 +2819,13 @@ function onEvent(ui: SessionUI, e: SessionEvent): void {
         t.appendChild(
           h(
             'div',
-            { class: 'msg user' },
-            attached.length ? sentChips(attached, sent?.length === attached.length ? sent : undefined) : null,
+            { class: 'msg user', 'data-turn': String(turn) },
+            attached.length ? sentChips(attached, sent) : null,
             text.trim() || !attached.length ? h('div', { class: 'msg-body' }, visibleText(text)) : null,
-            h('div', { class: 'msg-actions' }, copyButton('tool-button', () => text, copyText, false)),
+            h('div', { class: 'msg-actions' }, copyButton('tool-button', () => text, copyText, false),
+              h('button', { class: 'tool-button edit-prompt', 'aria-label': 'Edit', disabled: true, hidden: !ui.snap.can_rewind,
+                onclick: (event) => editMessage(ui, (event.currentTarget as HTMLElement).closest<HTMLElement>('.msg.user')!,
+                  turn, outgoing?.text ?? text, attached, sent) }, icon('compose'))),
           ),
         ),
       );
@@ -4764,6 +4851,8 @@ function onNotification(n: Notification): void {
       break;
     case 'session/updated':
       ui.snap = p.session as SessionSnapshot;
+      if (ui.snap.state !== 'idle' && !ui.editor?.sending) ui.editor?.cancel();
+      updateEditButtons(ui);
       if (ui.snap.runtime.name === 'claude' && ui.snap.models_reported && ui.snap.models.length) {
         claudeModels = ui.snap.models;
       }
@@ -4829,7 +4918,26 @@ function onNotification(n: Notification): void {
       );
       break;
     }
+    case 'session/rewound': {
+      if (p.conversation !== ui.snap.conversation || !Number.isInteger(p.turn)) break;
+      const bubble = ui.transcript.querySelector<HTMLElement>(`.msg.user[data-turn="${p.turn}"]`);
+      if (bubble) {
+        while (bubble.nextSibling) bubble.nextSibling.remove();
+        bubble.remove();
+      }
+      const at = ui.events.findIndex((e) => e.type === 'turn_started' && e.turn === p.turn);
+      ui.events.splice(at < 0 ? 0 : at);
+      if (p.turn === 1) ui.title = '';
+      ui.editor = undefined;
+      ui.response = ui.stream = null;
+      ui.responseText = [];
+      ui.promptSuggestion = '';
+      finishActivity(ui);
+      break;
+    }
     case 'session/cleared':
+      ui.editor = undefined;
+      ui.outgoing = [];
       ui.title = '';
       ui.promptSuggestion = '';
       renderSidebar();
@@ -4888,8 +4996,7 @@ async function openPending(): Promise<void> {
 
 const titleBar = new TitleBar($('#titlebar'), bridge);
 
-// The side panels, for this run of the app: the sidebar starts shown and
-// the Session panel hidden, as in Open WebUI.
+// The sidebar starts shown and the Session panel hidden on a fresh profile.
 function panelShown(which: 'sidebar' | 'details'): boolean {
   return which === 'sidebar' ? !document.body.classList.contains('hide-sidebar') : document.body.classList.contains('show-details');
 }
@@ -4901,6 +5008,7 @@ function togglePanel(which: 'sidebar' | 'details'): void {
     hideTooltip();
   }
   else document.body.classList.toggle('show-details');
+  store(`licode.${which}Shown`, panelShown(which) ? '1' : '0');
   updatePanelButtons();
   // Files may have changed outside Licode while the panel was closed.
   const ui = current ? sessions.get(current) : undefined;
@@ -5014,7 +5122,6 @@ function initPanelResize(which: 'sidebar' | 'details'): void {
     const up = () => {
       document.body.classList.remove('resizing');
       handle.removeEventListener('pointermove', move);
-  store(`licode.${which}Shown`, panelShown(which) ? '1' : '0');
       handle.removeEventListener('pointerup', up);
       handle.removeEventListener('pointercancel', up);
     };
@@ -5048,6 +5155,8 @@ function init(): void {
   $('#welcome-avatar').append(appIcon());
   $('#welcome-place').append(icon('folder'), h('span', null, 'Open project…'));
   $('#welcome-settings').append(icon('gear'), h('span', null, 'Settings…'));
+  if (store('licode.sidebarShown') === '0') document.body.classList.add('hide-sidebar');
+  if (store('licode.detailsShown') === '1') document.body.classList.add('show-details');
   updatePanelButtons();
   initPanelResize('sidebar');
   initPanelResize('details');
@@ -5096,5 +5205,3 @@ function init(): void {
 }
 
 init();
-  if (store('licode.sidebarShown') === '0') document.body.classList.add('hide-sidebar');
-  if (store('licode.detailsShown') === '1') document.body.classList.add('show-details');

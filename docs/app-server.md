@@ -56,6 +56,7 @@ Every request except `initialize` needs an initialized connection.
 | `session/setTrust` | `session_id`, `trust` (`open_restricted` or `trust_project`) | `{session}` (starts a new conversation if the launch mode changes) |
 | `session/clear` | `session_id` | `{session}`: a new conversation in the same folder; refused during a turn |
 | `session/compact` | `session_id` | `{turn}`; starts context compaction between turns, with normal turn notifications and interruption |
+| `session/editPrompt` | `session_id`, `turn`, `text`, `attachments?`, `conversation?` | `{session}` after rewind and submission of the replacement prompt |
 | `session/events` | `session_id` | `{events}` kept for the session (raw lines only in Developer mode) |
 | `session/setModel` | `session_id`, `model` (a `claude:`/`codex:` prefix must name the session's runtime: another runtime needs a new session) | `{requested}` |
 | `session/setMode` | `session_id`, `mode` | `{session, applies}`: `now`, or `next_conversation` for an ended session |
@@ -121,6 +122,26 @@ files, sent to the runtime before the prompt text:
 `text`. The server reads no files: only what the client sends. The
 `turn_started` event lists `attachments: [{type, name, media_type?, bytes}]`,
 never their contents.
+
+## Editing sent prompts
+
+Snapshots expose `can_rewind` and `rewind_turns`, the editable `turn_started.turn`
+numbers while idle. Supply the snapshot's `conversation` to reject stale
+requests even when a new conversation reuses a turn number. Edits use the
+same text and attachment rules as `turn/start`. Clients must resend attachments.
+
+`session/editPrompt` removes the target prompt and everything after it from
+runtime context and recorded history. Files changed after this message are not
+reverted. The replacement reuses the turn number. The server sends
+`session/rewound` before the new `turn_started`. A running turn or compaction
+returns `-32003` with kind `turn_active`. A stale conversation, unsupported
+session, or missing checkpoint (including prompts before the last compaction)
+returns `rewind_unavailable`. Runtime refusal returns `rewind_failed`.
+
+Claude and Codex require persisted sessions. Claude uses the preceding
+assistant UUID (a fresh session for turn one), Codex the target turn ID.
+Gemini and Local checkpoints exist only for prompts sent in the live session.
+`session/events` includes the retained saved history on resume.
 
 ## Session panel (`context/*`)
 
@@ -189,6 +210,7 @@ and the runtime keeps its restricted launch.
 | `saved/changed` | `{}` after a saved session is deleted |
 | `session/controlFailed` | a model, mode or effort change the runtime refused |
 | `session/usage` | the `/usage` report (limits, extra usage), or why it is unavailable |
+| `session/rewound` | `{session_id, turn, conversation}` removes the given turn and all following events |
 | `session/cleared` | `{session_id, conversation}` after `session/clear` or a change through `session/setTrust` |
 | `session/contextChanged` | `{session_id, sections}`: `environment` when the Git branch changed, `memory` when the memory folder did; call `context/get` again |
 

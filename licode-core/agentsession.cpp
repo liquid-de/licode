@@ -6,6 +6,45 @@
 
 namespace licode {
 
+void AgentSession::restoreHistory(const QJsonArray &events, int turns)
+{
+    for (const auto &v : events) {
+        QJsonObject data = v.toObject();
+        const QString name = data.take(QStringLiteral("type")).toString();
+        data.remove(QStringLiteral("schema"));
+        data.remove(QStringLiteral("seq"));
+        for (int i = 0; i < int(EventType::Raw); ++i) {
+            const auto type = EventType(i);
+            if (eventTypeName(type) != name)
+                continue;
+            if (type == EventType::TurnStarted)
+                m_turns = data.value(QStringLiteral("turn")).toInt();
+            if (type == EventType::Compaction)
+                m_rewindPoints.clear();
+            indexEvent(m_record.append(type, data));
+            break;
+        }
+    }
+    m_turns = turns;
+}
+
+void AgentSession::appendEvent(EventType type, QJsonObject data)
+{
+    const Event &event = m_record.append(type, std::move(data));
+    if (type == EventType::Compaction)
+        m_rewindPoints.clear();
+    indexEvent(event);
+    emit eventRecorded(event);
+}
+
+void AgentSession::completeRewind(int turn)
+{
+    m_record.truncateFromTurn(turn);
+    m_turns = turn - 1;
+    m_rewindPoints.erase(m_rewindPoints.lowerBound(turn), m_rewindPoints.end());
+    emit rewindFinished({});
+}
+
 bool isQuestionRequest(const Approval &a)
 {
     return a.tool == QLatin1String("AskUserQuestion") || a.tool == QLatin1String("request_user_input");

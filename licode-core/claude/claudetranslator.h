@@ -19,6 +19,7 @@ namespace licode {
 struct ClaudeTranslation {
     QList<std::pair<EventType, QJsonObject>> events;
 
+    std::optional<QString> assistantUuid;
     std::optional<QJsonObject> init;            // system/init, raw
     std::optional<QString> reportedMode;        // permission mode from init or a status message
     std::optional<QJsonObject> approvalRequest; // control_request can_use_tool, raw

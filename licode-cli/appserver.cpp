@@ -451,8 +451,13 @@ struct ServerSession {
     // first conversation resumes, and the events of earlier app runs.
     std::optional<SavedSession> saved;
     QString savedResumeId;
-    QJsonArray savedEvents;
-    int savedTurnsBefore = 0;
+    struct Edit {
+        QJsonValue id;
+        int turn;
+        QString text;
+        QList<PromptAttachment> attachments;
+    };
+    std::optional<Edit> edit;
     PermissionMode mode = PermissionMode::Manual;
     QString model;
     std::optional<ReasoningEffort> effort;
@@ -1151,6 +1156,8 @@ private:
             return sessionCompact(p);
         if (m == QLatin1String("session/requestUsage"))
             return sessionRequestUsage(p);
+        if (m == QLatin1String("session/editPrompt"))
+            return turnStart(p, id);
         if (m == QLatin1String("turn/start"))
             return turnStart(p);
         if (m == QLatin1String("turn/interrupt"))
@@ -1748,7 +1755,11 @@ private:
         QJsonArray models;
         QJsonArray efforts;
         QJsonArray approvals;
+        QJsonArray rewindTurns;
         if (c) {
+            if (c->canRewind() && c->state() == AgentSession::State::Idle)
+                for (int turn : c->rewindTurns())
+                    rewindTurns.append(turn);
             models = modelsToJson(c->models());
             for (ReasoningEffort e : c->supportedEfforts())
                 efforts.append(reasoningEffortName(e));
@@ -1813,6 +1824,8 @@ private:
             {QStringLiteral("supported_efforts"), efforts},
             {QStringLiteral("open_approvals"), approvals},
             {QStringLiteral("turn_count"), c ? c->turnCount() : 0},
+            {QStringLiteral("can_rewind"), c && c->canRewind()},
+            {QStringLiteral("rewind_turns"), rewindTurns},
             {QStringLiteral("working_tree_available"), s.baseline.workingTreeUnavailableReason().isEmpty()},
             {QStringLiteral("working_tree_unavailable_reason"), s.baseline.workingTreeUnavailableReason()},
             {QStringLiteral("capture_notes"), QJsonArray::fromStringList(s.baseline.captureNotes())},
@@ -1972,8 +1985,6 @@ private:
         s->id = QStringLiteral("s%1").arg(m_nextSession++);
         if (saved) {
             s->savedResumeId = saved->runtimeSessionId;
-            s->savedEvents = SessionStore().readEvents(saved->id);
-            s->savedTurnsBefore = saved->turns;
             s->saved = saved;
         } else if (save) {
             SavedSession record;
@@ -2089,6 +2100,7 @@ private:
         } else if (s.launch.runtime == Runtime::Gemini || s.launch.runtime == Runtime::Local) {
             OpenAICompatOptions o = openAICompatOptionsFromLaunch(s.launch, s.mode, s.model, systemPrompt, false);
             o.environment = environment;
+            o.savedSessionId = savedResume;
             if (!usageOnly) {
                 o.imageTool = [this, id = s.id](const QString &tool, const QJsonObject &args) -> QPair<bool, QString> {
                     try {
@@ -2135,6 +2147,8 @@ private:
     {
         constructAgent(s);
         AgentSession *c = s.agent.get();
+        if (s.conversation == 1 && s.saved && s.saved->turns > 0)
+            c->restoreHistory(SessionStore().readEvents(s.saved->id, nullptr, s.saved->turns), s.saved->turns);
         const QString id = s.id;
         auto find = [this, id]() -> ServerSession * {
             auto it = m_sessions.find(id);
@@ -2178,6 +2192,10 @@ private:
                 }
                 deliverSessionMessage(*s);
             }
+        });
+        connect(c, &AgentSession::rewindFinished, this, [this, find](const QString &error) {
+            if (ServerSession *s = find())
+                finishEdit(*s, error);
         });
         connect(c, &AgentSession::turnStarted, this, [this, find] {
             if (ServerSession *s = find()) {
@@ -2254,6 +2272,8 @@ private:
             if (!s)
                 return;
             cancelImageJob(*s);
+            if (s->edit)
+                finishEdit(*s, QStringLiteral("Runtime stopped during rewind"));
             // Before Claude was ever ready this is a failed start: the same
             // exit code the terminal and `licode -p` would leave with.
             const int exitCode = !s->everReady && code == 0 ? int(ExitBackendUnavailable) : code;
@@ -2296,8 +2316,6 @@ private:
             QString error;
             if (!removeRuntimeCopy(s.saved->runtime, s.saved->runtimeSessionId, s.saved->directory, runtimeHome(), &removed, &error))
                 qWarning("licode app-server: %s", qPrintable(error));
-            s.savedEvents = {};
-            s.savedTurnsBefore = 0;
             s.saved->turns = 0;
             s.saved->title.clear();
             if (!SessionStore().saveEvents(s.saved->id, {}, &error))
@@ -2313,7 +2331,7 @@ private:
     void savedTurnFinished(ServerSession &s)
     {
         savedConversationStarted(s);
-        QJsonArray events = s.savedEvents;
+        QJsonArray events;
         for (const Event &e : s.agent->record().events()) {
             if (e.type == EventType::Raw)
                 continue;
@@ -2324,7 +2342,7 @@ private:
             }
             events.append(ev);
         }
-        s.saved->turns = s.savedTurnsBefore + s.agent->turnCount();
+        s.saved->turns = s.agent->turnCount();
         s.saved->model = s.agent->model().isEmpty() ? s.saved->model : s.agent->model();
         s.saved->mode = permissionModeName(s.agent->mode());
         if (const auto effort = s.agent->effort())
@@ -2373,7 +2391,7 @@ private:
     {
         const SavedSession saved = savedParam(p);
         bool truncated = false;
-        const QJsonArray events = SessionStore().readEvents(saved.id, &truncated);
+        const QJsonArray events = SessionStore().readEvents(saved.id, &truncated, saved.turns);
         return QJsonObject{{QStringLiteral("session"), savedJson(saved)},
                            {QStringLiteral("events"), events},
                            {QStringLiteral("truncated"), truncated}};
@@ -2461,6 +2479,8 @@ private:
 
     void stopAgent(ServerSession &s)
     {
+        if (s.edit)
+            finishEdit(s, QStringLiteral("Session closed during rewind"));
         cancelSessionChange(s.id);
         cancelImageJob(s);
         if (!s.agent)
@@ -2484,7 +2504,7 @@ private:
     QJsonValue sessionClear(const Params &p)
     {
         ServerSession &s = session(p);
-        if (s.agent && s.agent->isTurnActive())
+        if (s.edit || (s.agent && s.agent->isTurnActive()))
             throw wrongState(QStringLiteral("turn_active"), QStringLiteral("a turn is running; interrupt it first"));
         if (s.agent && s.agent->state() != AgentSession::State::Ended) {
             s.mode = s.agent->mode();
@@ -2769,9 +2789,38 @@ private:
         return QJsonObject{{QStringLiteral("requested"), true}};
     }
 
-    QJsonValue turnStart(const Params &p)
+    void finishEdit(ServerSession &s, const QString &error)
+    {
+        if (!s.edit)
+            return;
+        const auto edit = std::move(*s.edit);
+        s.edit.reset();
+        if (!error.isEmpty()) {
+            respondError(edit.id, wrongState(QStringLiteral("rewind_failed"), error));
+            publishState(s);
+            return;
+        }
+        notify(QStringLiteral("session/rewound"), {{QStringLiteral("session_id"), s.id},
+                                                  {QStringLiteral("turn"), edit.turn},
+                                                  {QStringLiteral("conversation"), s.conversation}});
+        if (s.saved) {
+            if (edit.turn == 1)
+                s.saved->title.clear();
+            savedTurnFinished(s);
+        }
+        if (!s.agent->sendPrompt(edit.text, edit.attachments)) {
+            respondError(edit.id, wrongState(QStringLiteral("not_idle"), QStringLiteral("the prompt was not accepted")));
+            publishState(s);
+            return;
+        }
+        respond(edit.id, QJsonObject{{QStringLiteral("session"), snapshot(s)}});
+    }
+
+    std::optional<QJsonValue> turnStart(const Params &p, std::optional<QJsonValue> editId = {})
     {
         ServerSession &s = session(p);
+        if (editId && (s.edit || (s.agent && s.agent->isTurnActive())))
+            throw wrongState(QStringLiteral("turn_active"), QStringLiteral("wait until the turn finishes"));
         const QList<PromptAttachment> attachments = attachmentsParam(p);
         const QString text = p.string("text", attachments.isEmpty(), kMaxPromptChars);
         if (text.trimmed().isEmpty() && attachments.isEmpty())
@@ -2798,6 +2847,25 @@ private:
             }
             if (!isRuntimeCommand)
                 promptText = expandCommandText(text, listCommands());
+        }
+        if (editId) {
+            const auto turn = p.integer("turn", 1, std::numeric_limits<int>::max());
+            if (!turn)
+                Params::bad(QStringLiteral("missing turn"));
+            const auto conversation = p.integer("conversation", 1, std::numeric_limits<int>::max());
+            if ((conversation && *conversation != s.conversation) || !c.canRewind() || !c.rewindTurns().contains(*turn))
+                throw wrongState(QStringLiteral("rewind_unavailable"), QStringLiteral("cannot edit this turn"));
+            if (promptText.trimmed().isEmpty() && attachments.isEmpty())
+                Params::bad(QStringLiteral("empty expanded prompt"));
+            s.edit = ServerSession::Edit{*editId, int(*turn), promptText, attachments};
+            QString error;
+            if (!c.rewindToTurn(*turn, &error)) {
+                s.edit.reset();
+                throw wrongState(QStringLiteral("rewind_unavailable"), error);
+            }
+            if (s.edit)
+                publishState(s);
+            return std::nullopt;
         }
         if (!c.sendPrompt(promptText, attachments))
             throw wrongState(QStringLiteral("not_idle"), QStringLiteral("the prompt was not accepted"));

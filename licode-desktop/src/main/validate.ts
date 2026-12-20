@@ -145,6 +145,13 @@ export const BRIDGE_METHODS: Record<string, Record<string, Field>> = {
   'session/compact': { session_id: SESSION_ID },
   'session/requestUsage': { session_id: SESSION_ID },
   'runtime/requestUsage': { runtime: { type: 'string', required: true, values: RUNTIMES } },
+  'session/editPrompt': {
+    session_id: SESSION_ID,
+    conversation: { type: 'integer' },
+    turn: { type: 'integer', required: true },
+    text: { type: 'string', required: true, max: 1024 * 1024 },
+    attachments: { type: 'attachments' },
+  },
   'turn/start': {
     session_id: SESSION_ID,
     text: { type: 'string', required: true, max: 1024 * 1024 },

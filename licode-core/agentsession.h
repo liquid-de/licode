@@ -10,6 +10,7 @@
 #include <QJsonArray>
 #include <QJsonObject>
 #include <QList>
+#include <QMap>
 #include <QObject>
 #include <QString>
 #include <QStringList>
@@ -230,11 +231,18 @@ public:
         emit eventRecorded(m_record.append(EventType::Image, std::move(image)));
     }
     virtual QStringList stderrTail() const = 0;
-    virtual int turnCount() const = 0;
+    int turnCount() const { return m_turns; }
+    void restoreHistory(const QJsonArray &events, int turns);
+    virtual bool canRewind() const = 0;
+    // Success accepts the request. Wait for rewindFinished (possibly
+    // synchronous) or ended before sending the replacement prompt.
+    virtual bool rewindToTurn(int turn, QString *error) = 0;
+    QList<int> rewindTurns() const { return m_rewindPoints.keys(); }
 
 Q_SIGNALS:
     void eventRecorded(const licode::Event &event);
     void ready();
+    void rewindFinished(const QString &error);
     void turnStarted();
     void turnFinished(const licode::TurnOutcome &outcome);
     void approvalRequested(const licode::Approval &approval);
@@ -252,7 +260,13 @@ Q_SIGNALS:
     void ended(int exitCode, const QString &message);
 
 protected:
+    void completeRewind(int turn);
+    virtual void indexEvent(const Event &) {}
+    void appendEvent(EventType type, QJsonObject data);
     SessionRecord m_record;
+    int m_turns = 0;
+    // Runtime-specific resume markers, indexed by the prompt to replace.
+    QMap<int, QJsonValue> m_rewindPoints;
 };
 
 } // namespace licode

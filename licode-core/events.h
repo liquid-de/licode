@@ -55,6 +55,7 @@ public:
     // Assigns the next sequence number and stores the event.
     const Event &append(EventType type, QJsonObject data);
     const QList<Event> &events() const { return m_events; }
+    void truncateFromTurn(int turn);
     void clear() { m_events.clear(); }
 
 private:
