@@ -1868,7 +1868,10 @@ private:
             environment.insert(QStringLiteral("LICODE_SESSION_CAPABILITY"), s.capability);
             QString executable = QCoreApplication::applicationFilePath();
             executable.replace(QLatin1Char('\''), QStringLiteral("'\\''"));
-            systemPrompt += QStringLiteral("\n\nLicode sessions: use '%1' session '<JSON object>' during an active turn. Pass these instructions to runtime subagents that need the session commands. "
+            systemPrompt += QStringLiteral("\n\nLicode sessions: use '%1' session '<JSON object>' during an active turn. "
+                "Always include the word \"session\"; never run bare licode or licode -p, which start a new nested run. "
+                "Example: '%1' session '{\"action\":\"list\"}' (shorthand: '%1' session list). Report only what the command prints. "
+                "Pass these instructions to runtime subagents that need the session commands. "
                 "Actions: {\"action\":\"start\",\"prompt\":\"task\"} launches a nested session in your project; optional directory (absolute), scratch, runtime, model, effort, parent_session_id (empty for top-level). "
                 "Before specifying a model, run {\"action\":\"models\",\"runtime\":\"codex\"} for Codex or use \"claude\" for Claude. Use a returned model value, or omit model to use the runtime default. "
                 "{\"action\":\"list\"} lists live desktop sessions including your own (self=true), with their model and saved_id; optionally filter by absolute directory. "
