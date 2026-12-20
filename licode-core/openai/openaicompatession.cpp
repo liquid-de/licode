@@ -842,7 +842,7 @@ QJsonArray OpenAICompatSession::buildRequestMessages() const
     if (m_mode == PermissionMode::Plan) {
         sys += QStringLiteral("\n\nYou are currently in Plan mode. Only read-only inspection tools are permitted; do not attempt to modify files or run commands.");
     }
-    const QString skillsBlock = formatEnabledSkillsForSystemPrompt(listSkills());
+    const QString skillsBlock = m_options.worker ? QString() : formatEnabledSkillsForSystemPrompt(listSkills());
     if (!skillsBlock.isEmpty()) {
         sys = sys.isEmpty() ? skillsBlock : (sys + QStringLiteral("\n\n") + skillsBlock);
     }

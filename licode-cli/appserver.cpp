@@ -2104,6 +2104,9 @@ private:
                 systemPrompt += QStringLiteral("\n\n");
             systemPrompt += s.trustedInstructions;
         }
+        // Local workers run with a small context: they get no session commands,
+        // skills or image tools, only their brief and the file tools.
+        const bool localWorker = s.launch.runtime == Runtime::Local && !s.creatorId.isEmpty();
         QProcessEnvironment environment = s.launch.environment.environment;
         if (!usageOnly && m_bridge.isListening()) {
             s.capability = QUuid::createUuid().toString(QUuid::WithoutBraces);
@@ -2111,22 +2114,23 @@ private:
             environment.insert(QStringLiteral("LICODE_SESSION_CAPABILITY"), s.capability);
             QString executable = QCoreApplication::applicationFilePath();
             executable.replace(QLatin1Char('\''), QStringLiteral("'\\''"));
-            systemPrompt += QStringLiteral("\n\nLicode sessions: use '%1' session '<JSON object>' during an active turn. "
-                "Always include the word \"session\"; never run bare licode or licode -p, which start a new nested run. "
-                "Example: '%1' session '{\"action\":\"list\"}' (shorthand: '%1' session list). Report only what the command prints. "
-                "Pass these instructions to runtime subagents that need the session commands. "
-                "Actions: {\"action\":\"start\",\"prompt\":\"task\"} launches a nested session in your project; optional directory (absolute), scratch, runtime, model, effort, parent_session_id (empty for top-level). "
-                "Before specifying a model, run {\"action\":\"models\",\"runtime\":\"codex\"} for Codex or use \"claude\" for Claude. Use a returned model value, or omit model to use the runtime default. "
-                "{\"action\":\"list\"} lists live desktop sessions including your own (self=true), with their model and saved_id; optionally filter by absolute directory. "
-                "{\"action\":\"list_saved\",\"directory\":\"/absolute/path\"} lists saved records for that folder. {\"action\":\"close\",\"session_id\":\"s2\"} closes a live session and keeps its saved history. "
-                "{\"action\":\"delete\",\"id\":\"saved-record-id\"} deletes saved history and its runtime transcript and closes any associated live session. Close acts immediately; delete waits for desktop confirmation. Use only for user-requested changes, and handle your own session last because closing it stops your turn. "
-                "{\"action\":\"status\",\"session_id\":\"s2\"} returns your worker's state and latest result; {\"action\":\"send\",\"session_id\":\"s2\",\"text\":\"follow-up\"} messages any session, including parents, siblings and other workers. Messages start a turn when idle or queue while busy. {\"action\":\"receive\"} reads and removes the oldest queued message during your turn (null when empty). Unread messages start a turn when you become idle. Runtime subagents can register a separate inbox with {\"action\":\"register\",\"label\":\"your name\"}; pass its returned agent_id on send and receive. To address a registered subagent, use its session_id and recipient_agent_id from list. Poll receive for your inbox; unregister with your agent_id when finished. "
-                "{\"action\":\"publish_image\",\"path\":\"path/to/image.png\",\"caption\":\"Short description\"} displays an existing PNG, JPEG, WebP, GIF or SVG inline in this chat. Relative paths resolve in the command's working directory. "
-                "{\"action\":\"generate_image\",\"prompt\":\"Describe the image\",\"caption\":\"Short description\"} requests a generated image from the configured provider and displays it inline when ready. "
-                "Use generate_image for AI-generated images so the user's configured image provider is used. Use publish_image for images made by code. "
-                "{\"action\":\"image_status\"} reports the result; generation can continue after your response. "
-                "A Licode child may add \"target\":\"parent\" to put the image in its requesting parent's active turn. "
-                "Workers inherit the launching session permission mode (Bypass becomes Accept edits) with restricted project configuration. Launch workers only when the user requests delegation.").arg(executable);
+            if (!localWorker)
+                systemPrompt += QStringLiteral("\n\nLicode sessions: use '%1' session '<JSON object>' during an active turn. "
+                    "Always include the word \"session\"; never run bare licode or licode -p, which start a new nested run. "
+                    "Example: '%1' session '{\"action\":\"list\"}' (shorthand: '%1' session list). Report only what the command prints. "
+                    "Pass these instructions to runtime subagents that need the session commands. "
+                    "Actions: {\"action\":\"start\",\"prompt\":\"task\"} launches a nested session in your project; optional directory (absolute), scratch, runtime, model, effort, parent_session_id (empty for top-level). "
+                    "Before specifying a model, run {\"action\":\"models\",\"runtime\":\"codex\"} for Codex or use \"claude\" for Claude. Use a returned model value, or omit model to use the runtime default. "
+                    "{\"action\":\"list\"} lists live desktop sessions including your own (self=true), with their model and saved_id; optionally filter by absolute directory. "
+                    "{\"action\":\"list_saved\",\"directory\":\"/absolute/path\"} lists saved records for that folder. {\"action\":\"close\",\"session_id\":\"s2\"} closes a live session and keeps its saved history. "
+                    "{\"action\":\"delete\",\"id\":\"saved-record-id\"} deletes saved history and its runtime transcript and closes any associated live session. Close acts immediately; delete waits for desktop confirmation. Use only for user-requested changes, and handle your own session last because closing it stops your turn. "
+                    "{\"action\":\"status\",\"session_id\":\"s2\"} returns your worker's state and latest result; {\"action\":\"send\",\"session_id\":\"s2\",\"text\":\"follow-up\"} messages any session, including parents, siblings and other workers. Messages start a turn when idle or queue while busy. {\"action\":\"receive\"} reads and removes the oldest queued message during your turn (null when empty). Unread messages start a turn when you become idle. Runtime subagents can register a separate inbox with {\"action\":\"register\",\"label\":\"your name\"}; pass its returned agent_id on send and receive. To address a registered subagent, use its session_id and recipient_agent_id from list. Poll receive for your inbox; unregister with your agent_id when finished. "
+                    "{\"action\":\"publish_image\",\"path\":\"path/to/image.png\",\"caption\":\"Short description\"} displays an existing PNG, JPEG, WebP, GIF or SVG inline in this chat. Relative paths resolve in the command's working directory. "
+                    "{\"action\":\"generate_image\",\"prompt\":\"Describe the image\",\"caption\":\"Short description\"} requests a generated image from the configured provider and displays it inline when ready. "
+                    "Use generate_image for AI-generated images so the user's configured image provider is used. Use publish_image for images made by code. "
+                    "{\"action\":\"image_status\"} reports the result; generation can continue after your response. "
+                    "A Licode child may add \"target\":\"parent\" to put the image in its requesting parent's active turn. "
+                    "Workers inherit the launching session permission mode (Bypass becomes Accept edits) with restricted project configuration. Launch workers only when the user requests delegation.").arg(executable);
         }
         if (s.launch.runtime == Runtime::Codex) {
             CodexRunOptions o;
@@ -2150,7 +2154,8 @@ private:
             OpenAICompatOptions o = openAICompatOptionsFromLaunch(s.launch, s.mode, s.model, systemPrompt, false);
             o.environment = environment;
             o.savedSessionId = savedResume;
-            if (!usageOnly) {
+            o.worker = localWorker;
+            if (!usageOnly && !localWorker) {
                 o.imageTool = [this, id = s.id](const QString &tool, const QJsonObject &args) -> QPair<bool, QString> {
                     try {
                         auto &source = session({{{QStringLiteral("session_id"), id}}});

@@ -323,6 +323,10 @@ during a turn to read the next message. Use `list_saved` with an absolute
 directory to find saved records. `close` keeps saved history. `delete`
 removes the saved history and its runtime transcript when present. Both
 require desktop confirmation.
+
+Local-model workers get a lean system prompt to save context: their
+configured system prompt and project instructions, but no session commands,
+skills or image tools.
 See [agent-launched sessions](docs/app-server.md#agent-launched-sessions).
 
 ### Interactive terminal

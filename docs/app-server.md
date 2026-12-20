@@ -291,7 +291,7 @@ To address a subagent, use its owning `session_id` and `recipient_agent_id`
 they do not start a session turn. Registered subagents can also exchange
 messages while their enclosing session is idle. Unregister with `{"action":"unregister","agent_id":"…"}`
 when done. Registrations last until unregistered or the enclosing conversation resets.
-Locally installed runtimes and local project directories are supported. Workers inherit the launching session’s permission mode, except that Bypass becomes Accept edits, and use restricted project configuration.
+Locally installed runtimes and local project directories are supported. Workers inherit the launching session’s permission mode, except that Bypass becomes Accept edits, and use restricted project configuration. Local-model workers get no session-command instructions, skills or image tools in their system prompt.
 
 The app server announces agent-created sessions with `session/updated` before
 their runtime starts. Snapshots expose `parent_session_id` and
