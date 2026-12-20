@@ -4977,38 +4977,44 @@ function userMenu(anchor: HTMLElement): void {
   ]);
 }
 
-// The sidebar's width: dragged from its edge, kept between runs.
-const SIDEBAR_MIN = 220;
-const SIDEBAR_MAX = 480;
+// The panels' widths: dragged from their edges, kept between runs.
+const PANEL_LIMITS = { sidebar: [220, 480], details: [260, 640] } as const;
 
-function setSidebarWidth(px: number): void {
-  const w = Math.round(Math.max(SIDEBAR_MIN, Math.min(SIDEBAR_MAX, px)));
-  document.documentElement.style.setProperty('--sidebar-width', `${w}px`);
+function store(key: string, value?: string): string | null {
   try {
-    localStorage.setItem('licode.sidebarWidth', String(w));
+    if (value !== undefined) localStorage.setItem(key, value);
+    return localStorage.getItem(key);
   } catch {
-    // Storage may be unavailable; the width still applies for this run.
+    return null; // Storage may be unavailable; the setting still applies for this run.
   }
 }
 
-function initSidebarResize(): void {
-  try {
-    const saved = Number(localStorage.getItem('licode.sidebarWidth'));
-    if (saved) setSidebarWidth(saved);
-  } catch {
-    // Keep the default width.
-  }
-  const handle = $('#sidebar-resizer');
+function setPanelWidth(which: 'sidebar' | 'details', px: number, save = true): void {
+  const [min, max] = PANEL_LIMITS[which];
+  const w = Math.round(Math.max(min, Math.min(max, px)));
+  document.documentElement.style.setProperty(`--${which}-width`, `${w}px`);
+  if (save) store(`licode.${which}Width`, String(w));
+}
+
+function initPanelResize(which: 'sidebar' | 'details'): void {
+  const saved = Number(store(`licode.${which}Width`));
+  if (saved) setPanelWidth(which, saved, false);
+  const handle = $(`#${which}-resizer`);
+  // The sidebar grows to the right of its left edge; the Session panel to the left of its right edge.
+  const widthAt = (x: number): number => {
+    const r = $('#app').getBoundingClientRect();
+    return which === 'sidebar' ? x - r.left : r.right - x;
+  };
   handle.addEventListener('pointerdown', (e) => {
     if (e.button !== 0) return;
     e.preventDefault();
     handle.setPointerCapture(e.pointerId);
     document.body.classList.add('resizing');
-    const left = $('#sidebar').getBoundingClientRect().left;
-    const move = (ev: PointerEvent) => setSidebarWidth(ev.clientX - left);
+    const move = (ev: PointerEvent) => setPanelWidth(which, widthAt(ev.clientX));
     const up = () => {
       document.body.classList.remove('resizing');
       handle.removeEventListener('pointermove', move);
+  store(`licode.${which}Shown`, panelShown(which) ? '1' : '0');
       handle.removeEventListener('pointerup', up);
       handle.removeEventListener('pointercancel', up);
     };
@@ -5017,11 +5023,11 @@ function initSidebarResize(): void {
     handle.addEventListener('pointercancel', up);
   });
   handle.addEventListener('keydown', (e) => {
-    const now = $('#sidebar').getBoundingClientRect().width;
-    if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
-      e.preventDefault();
-      setSidebarWidth(now + (e.key === 'ArrowLeft' ? -16 : 16));
-    }
+    if (e.key !== 'ArrowLeft' && e.key !== 'ArrowRight') return;
+    e.preventDefault();
+    const now = $(`#${which}`).getBoundingClientRect().width;
+    const grow = (e.key === 'ArrowRight') === (which === 'sidebar');
+    setPanelWidth(which, now + (grow ? 16 : -16));
   });
 }
 
@@ -5043,7 +5049,8 @@ function init(): void {
   $('#welcome-place').append(icon('folder'), h('span', null, 'Open project…'));
   $('#welcome-settings').append(icon('gear'), h('span', null, 'Settings…'));
   updatePanelButtons();
-  initSidebarResize();
+  initPanelResize('sidebar');
+  initPanelResize('details');
   initUsageIndicator();
   $('#open-project').addEventListener('click', () => void openProject());
   $('#welcome-place').addEventListener('click', () => void openProject(undefined, welcomeDraft(), {}, takeWelcomeAttachments()));
@@ -5089,3 +5096,5 @@ function init(): void {
 }
 
 init();
+  if (store('licode.sidebarShown') === '0') document.body.classList.add('hide-sidebar');
+  if (store('licode.detailsShown') === '1') document.body.classList.add('show-details');
