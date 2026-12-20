@@ -26,6 +26,9 @@ constexpr int kMaxToolRoundsPerTurn = 25;
 // Identical consecutive tool-call steps allowed before the turn is stopped
 // (the first repeat gets a warning, the next one ends the turn).
 constexpr int kMaxIdenticalToolRepeats = 2;
+// A local model's turn stops once a step used this share of num_ctx: beyond it
+// the backend silently drops the start of the conversation (system prompt and task).
+constexpr int kContextFullPercent = 80;
 
 QString describeToolCall(const QString &tool, const QJsonObject &args, bool outsideWorkspace)
 {
@@ -337,6 +340,15 @@ QList<ModelInfo> classifyGeminiModels(const QList<OpenAIModelEntry> &entries,
     return models;
 }
 
+qint64 usedContextTokens(const QJsonObject &usage)
+{
+    const auto count = [&usage](const char *openAiKey, const char *ollamaKey) {
+        const QJsonValue v = usage.value(QLatin1StringView(openAiKey));
+        return v.isDouble() ? v.toInteger(0) : usage.value(QLatin1StringView(ollamaKey)).toInteger(0);
+    };
+    return count("prompt_tokens", "prompt_eval_count") + count("completion_tokens", "eval_count");
+}
+
 OpenAICompatOptions openAICompatOptionsFromLaunch(const RuntimeLaunch &launch, PermissionMode mode,
                                                   const QString &model, const QString &systemPrompt,
                                                   bool headless)
@@ -536,6 +548,21 @@ OpenAICompatSession::OpenAICompatSession(const OpenAICompatOptions &options, QOb
                                QStringLiteral("Stopped: the model repeated the same tool call %1 times in a row")
                                    .arg(m_toolRepeats + 1));
                     return;
+                }
+                if (const int limit = contextLimit(); limit > 0) {
+                    const qint64 used = usedContextTokens(m_stepUsage);
+                    if (used * 100 >= qint64(limit) * kContextFullPercent) {
+                        for (const PendingTool &pt : std::as_const(m_pendingTools)) {
+                            m_messages.append(QJsonObject{
+                                {QStringLiteral("role"), QStringLiteral("tool")},
+                                {QStringLiteral("tool_call_id"), pt.call.id},
+                                {QStringLiteral("content"), QStringLiteral("Not run: the context window is nearly full.")},
+                            });
+                        }
+                        finishTurn(QStringLiteral("error"), safeText, QStringLiteral("context_full"),
+                                   QStringLiteral("Stopped: %1 of %2 context tokens used").arg(used).arg(limit));
+                        return;
+                    }
                 }
                 m_repeatNudgePending = m_toolRepeats > 0;
                 m_toolIndex = 0;
@@ -946,6 +973,15 @@ static QJsonObject imageToolSchema(const QString &name, const QString &descripti
                                                     {QStringLiteral("parameters"), parameters}}}};
 }
 
+int OpenAICompatSession::contextLimit() const
+{
+    if (m_options.runtime != Runtime::Local)
+        return 0;
+    const LocalModelParams params = mergeLocalModelParams(m_options.localModelParams.value(QStringLiteral("*")),
+                                                          m_options.localModelParams.value(m_model));
+    return params.numCtx.value_or(0);
+}
+
 QJsonObject OpenAICompatSession::requestParams() const
 {
     if (m_options.runtime != Runtime::Local)
@@ -1118,6 +1154,15 @@ void OpenAICompatSession::executeCurrentTool()
         appendToolResultAndContinue(id, tool, ok, output);
         return;
     }
+    ToolLimits limits;
+    if (m_options.runtime == Runtime::Local) {
+        // About 1/16 of the context per tool result (4 characters per token).
+        const int ctx = contextLimit();
+        limits.maxOutputChars = ctx > 0 ? qBound(2000, ctx / 4, 32000) : 8000;
+        limits.maxReadLines = 300;
+        limits.maxOverwriteLines = 80;
+    }
+    m_executor.setLimits(limits);
     m_executor.executeTool(pt.call.id, pt.call.name, pt.parsedArgs);
 }
 

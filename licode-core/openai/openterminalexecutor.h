@@ -26,6 +26,18 @@ struct OpenTerminalOptions {
     QProcessEnvironment environment;
 };
 
+// Extra limits for small-context models. 0 means no extra limit.
+struct ToolLimits {
+    qsizetype maxOutputChars = 0; // every tool result; the head and tail are kept
+    int maxReadLines = 0;         // read_file without a range returns at most this many lines
+    int maxOverwriteLines = 0;    // write_file refuses to replace a longer existing file
+};
+
+// Shortens text to at most maxChars characters plus one marker line
+// "[... N characters omitted ...]", keeping about 2/3 from the start and 1/3
+// from the end. Cuts at line boundaries where the kept parts contain one.
+QString capToolOutput(const QString &text, qsizetype maxChars);
+
 // Executes coding tools (read_file, list_files, search_files, write_file,
 // edit_file, run_command) for OpenAICompatSession inside workingDirectory.
 // Uses open-terminal when configured or available, with a safe built-in Qt
@@ -44,6 +56,7 @@ public:
 
     bool isPathInsideWorkspace(const QString &rawPath, QString *resolvedPath = nullptr) const;
     QString workingDirectory() const { return m_workingDir; }
+    void setLimits(const ToolLimits &limits) { m_limits = limits; }
 
     void executeTool(const QString &callId, const QString &toolName, const QJsonObject &arguments);
     void cancelActive();
@@ -68,6 +81,7 @@ private:
     void finishTool(const QString &callId, bool ok, const QString &output);
 
     OpenTerminalOptions m_options;
+    ToolLimits m_limits;
     QString m_workingDir;
     QString m_openTerminalBin;
 
