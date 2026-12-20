@@ -253,7 +253,13 @@ input.switch:checked::after { transform: translateX(12px); }
 #banner { background: var(--danger); color: #fff; padding: 8px 14px; display: flex; gap: 12px; align-items: center; }
 #banner button { color: #fff; border-color: rgb(255 255 255 / 0.5); }
 #banner[hidden] { display: none; }
-#session-view { display: flex; flex-direction: column; flex: 1; min-height: 0; }
+#session-view { display: flex; flex: 1; min-height: 0; }
+.session-column { display: flex; flex-direction: column; flex: 1; min-width: 0; min-height: 0; container-type: inline-size; }
+/* A narrow conversation (side pane and Session panel open): the pickers keep
+   their icons, their names stay in the tooltip and label. */
+@container (max-width: 520px) {
+  .composer-model > span, .composer-effort > span { display: none; }
+}
 #session-view[hidden], #welcome[hidden] { display: none; }
 
 /* The welcome screen and an empty chat: a greeting over a centred composer. */
@@ -289,7 +295,7 @@ input.switch:checked::after { transform: translateX(12px); }
 .empty-hero .lead { margin-bottom: 22px; }
 body.empty-chat .empty-hero { display: block; }
 body.empty-chat .transcript { display: none; }
-body.empty-chat #session-view { justify-content: center; padding-bottom: 12vh; }
+body.empty-chat .session-column { justify-content: center; padding-bottom: 12vh; }
 body.empty-chat #composer { flex: none; }
 
 /* The conversation is one centred column; the scroll bar stays at the edge. */
@@ -932,4 +938,26 @@ dialog.editor .dialog-body { flex: 1; min-height: 0; display: flex; flex-directi
 
 .assistant-image figcaption {
   margin-top: 0.35rem;
+}
+
+/* ------------------------------------------------------ side questions */
+/* The `/btw` pane: a small chat beside the conversation. */
+.side-pane {
+  flex: none; width: clamp(280px, 34%, 440px); min-height: 0; display: flex; flex-direction: column;
+  border-left: 1px solid var(--hairline); background: color-mix(in srgb, var(--surface) 40%, var(--bg));
+}
+.side-pane-header { display: flex; align-items: center; gap: 4px; padding: 10px 10px 8px 16px; }
+.side-pane-title { flex: 1; min-width: 0; display: flex; flex-direction: column; font-weight: 500; font-size: 13.5px; }
+.side-pane-title .small { font-weight: 400; }
+.side-pane-log { flex: 1; min-height: 0; overflow-y: auto; display: flex; flex-direction: column; gap: 12px; padding: 8px 16px 16px; }
+.side-pane-log .msg { font-size: 13.5px; line-height: 1.6; }
+.side-pane-log .msg.user .msg-body { border-radius: 18px; padding: 6px 14px; }
+.side-pane-answer { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+.side-pane-answer .msg-body { overflow-wrap: anywhere; }
+.side-pane-error { color: var(--danger); }
+.side-pane-empty { margin: auto 0; text-align: center; padding: 0 12px; }
+.side-pane-composer.composer { padding: 0 12px 12px; }
+.side-pane-composer .composer-box { padding: 8px 8px 6px 14px; border-radius: 20px; }
+@media (max-width: 900px) {
+  .side-pane { width: 46%; min-width: 240px; }
 }

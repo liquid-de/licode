@@ -54,6 +54,14 @@ QList<ModelInfo> classifyGeminiModels(const QList<OpenAIModelEntry> &entries,
                                       const QUrl &baseUrl,
                                       const QString &configuredDefault = {});
 
+// The request for a side question (`/btw`): the system prompt with a note
+// that this is a side question, the conversation as plain text turns, the
+// earlier side questions and the new one. Tool calls and results become text
+// (the request has no tools, and a running turn may be half-way through a
+// tool round) and consecutive text turns of one role are merged.
+QJsonArray sideQuestionMessages(const QString &systemPrompt, const QJsonArray &conversation,
+                                const QList<SideExchange> &history, const QString &question);
+
 // AgentSession implementation shared by Runtime::Gemini and Runtime::Local
 // (Ollama / Open WebUI). Drives OpenAICompatClient for streaming chat
 // completions and OpenTerminalExecutor for approval-gated coding tools.
@@ -76,6 +84,9 @@ public:
     void setBypassPermissionsAllowed(bool allowed) override;
     bool requestEffort(std::optional<ReasoningEffort> effort, QString *error) override;
     bool requestUsage(QString *error) override;
+    // A separate request beside the conversation, with no tools.
+    bool askSideQuestion(const QString &id, const QString &question, const QList<SideExchange> &history,
+                         QString *error) override;
     void stop() override;
 
     State state() const override { return m_state; }
@@ -112,6 +123,8 @@ private:
 
     OpenAICompatOptions m_options;
     OpenAICompatClient m_client;
+    OpenAICompatClient m_sideClient;
+    QString m_sideId; // the side question being answered, if any
     OllamaManager m_ollama;
     OpenTerminalExecutor m_executor;
 

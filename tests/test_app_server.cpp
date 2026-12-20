@@ -1369,6 +1369,80 @@ private Q_SLOTS:
         ::close(keep);
     }
 
+    // `/btw`: a side question during a turn goes to Claude as a
+    // side_question control request with the client's history, the answer
+    // comes back as session/sideAnswer, and neither joins the conversation.
+    void sideQuestion()
+    {
+        Server s(fixture(synthetic("synthetic-side-question.jsonl")));
+        QVERIFY(s.initialize());
+        const QString sid = s.start().value(QStringLiteral("result")).toObject().value(QStringLiteral("session")).toObject()
+                                .value(QStringLiteral("session_id")).toString();
+        QVERIFY(s.waitState("idle"));
+        auto ask = [&](const QJsonValue &text, const QJsonValue &history = QJsonValue::Undefined) {
+            QJsonObject p{{QStringLiteral("session_id"), sid}, {QStringLiteral("text"), text}};
+            if (!history.isUndefined())
+                p.insert(QStringLiteral("history"), history);
+            return s.call(QStringLiteral("session/sideQuestion"), p);
+        };
+        QCOMPARE(errorCode(ask(QStringLiteral("  "))), -32602);
+        QCOMPARE(errorCode(ask(QStringLiteral("q"), QJsonArray{QStringLiteral("not an entry")})), -32602);
+        QCOMPARE(errorCode(ask(QStringLiteral("q"), QJsonArray{QJsonObject{{QStringLiteral("question"), QStringLiteral("q")}}})), -32602);
+        QCOMPARE(errorCode(s.call(QStringLiteral("session/sideQuestion"), {{QStringLiteral("session_id"), QStringLiteral("nope")},
+                                                                         {QStringLiteral("text"), QStringLiteral("q")}})), -32004);
+
+        QVERIFY(s.result(QStringLiteral("turn/start"), {{QStringLiteral("session_id"), sid}, {QStringLiteral("text"), QStringLiteral("prompt")}})
+                    .contains(QStringLiteral("turn")));
+        QVERIFY(s.waitState("busy"));
+        const QJsonArray history{QJsonObject{{QStringLiteral("question"), QStringLiteral("earlier?")},
+                                             {QStringLiteral("response"), QStringLiteral("earlier answer")}}};
+        const QString first = ask(QStringLiteral("What is the codeword?"), history).value(QStringLiteral("result")).toObject()
+                                  .value(QStringLiteral("request_id")).toString();
+        QVERIFY(!first.isEmpty());
+        auto answerFor = [&](const QString &requestId) {
+            return s.waitNote([&](const QJsonObject &n) {
+                return n.value(QStringLiteral("method")).toString() == QLatin1String("session/sideAnswer")
+                    && n.value(QStringLiteral("params")).toObject().value(QStringLiteral("request_id")).toString() == requestId;
+            });
+        };
+        const auto answered = answerFor(first);
+        QVERIFY(answered);
+        const QJsonObject a = answered->value(QStringLiteral("params")).toObject();
+        QCOMPARE(a.value(QStringLiteral("session_id")).toString(), sid);
+        QCOMPARE(a.value(QStringLiteral("text")).toString(), QStringLiteral("The codeword is PELICAN."));
+        QVERIFY(!a.contains(QStringLiteral("error")));
+
+        // Claude refuses the second one: the reason comes back as `error`.
+        const QString second = ask(QStringLiteral("And again?")).value(QStringLiteral("result")).toObject()
+                                   .value(QStringLiteral("request_id")).toString();
+        const auto refused = answerFor(second);
+        QVERIFY(refused);
+        QCOMPARE(refused->value(QStringLiteral("params")).toObject().value(QStringLiteral("error")).toString(),
+                 QStringLiteral("side_question_busy"));
+        QVERIFY(s.waitMethod("turn/finished"));
+
+        // Claude got the question and the history as sent.
+        QJsonObject request;
+        for (const QJsonObject &l : s.sb.fakeLog()) {
+            const QJsonObject m = QJsonDocument::fromJson(l.value(QStringLiteral("stdin")).toString().toUtf8()).object();
+            const QJsonObject r = m.value(QStringLiteral("request")).toObject();
+            if (r.value(QStringLiteral("subtype")).toString() == QLatin1String("side_question")) {
+                request = r;
+                break;
+            }
+        }
+        QCOMPARE(request.value(QStringLiteral("question")).toString(), QStringLiteral("What is the codeword?"));
+        QCOMPARE(request.value(QStringLiteral("history")).toArray(), history);
+
+        // Nothing of it is in the session's events.
+        const QJsonArray events = s.result(QStringLiteral("session/events"), {{QStringLiteral("session_id"), sid}})
+                                      .value(QStringLiteral("events")).toArray();
+        QVERIFY(!events.isEmpty());
+        const QByteArray all = QJsonDocument(events).toJson(QJsonDocument::Compact);
+        QVERIFY(!all.contains("PELICAN"));
+        QVERIFY(!all.contains("codeword"));
+    }
+
     // Pasted pictures and text files: checked, sent to Claude as content
     // blocks, and named (without contents) in turn_started.
     void turnAttachments()

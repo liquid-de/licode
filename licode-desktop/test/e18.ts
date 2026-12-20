@@ -1054,6 +1054,47 @@ async function main(): Promise<void> {
   } else {
     check('prompt-queue-opens-test-session', false);
   }
+
+  // `/btw` during a turn: answered in the side pane, never queued or sent
+  // as a prompt; the turn goes on.
+  const sideFixture = path.join(process.env.E18_SCRATCH!, 'side-question.jsonl');
+  fs.writeFileSync(sideFixture, [
+    ...recorded.slice(0, 3),
+    user,
+    { dir: 'in', msg: { type: 'control_request', request: { subtype: 'side_question' } } },
+    { dir: 'out', msg: { type: 'control_response', response: { subtype: 'success', request_id: '*', response: { response: 'It is **holding** for the test.', synthetic: false } } } },
+    result,
+  ].map((line) => JSON.stringify(line)).join('\n') + '\n');
+  fs.writeFileSync(fakeConfigPath, JSON.stringify({ ...fakeConfig, FAKE_CLAUDE_FIXTURE: sideFixture }));
+  await js(`document.getElementById('new-chat').click()`);
+  const sideSession = await waitFor(async () => js<boolean>(`(() => {
+    const input = document.getElementById('composer-input');
+    return input && !input.disabled && document.querySelectorAll('.transcript .msg').length === 0;
+  })()`), 5000);
+  if (sideSession) {
+    await enterPrompt('Hold for a side question');
+    const busy = await waitFor(() => js<boolean>(`!!document.querySelector('#composer button[aria-label="Interrupt"]')`), 5000);
+    await enterPrompt('/btw What are you doing?');
+    const answered = await waitFor(() => js<boolean>(
+      `document.querySelector('.side-pane .side-pane-answer .msg-body strong')?.textContent === 'holding'`), 5000);
+    const shown = await js<{ queued: number; sent: string[]; question: string; draft: string }>(`({
+      queued: document.querySelectorAll('.queued-prompt').length,
+      sent: [...document.querySelectorAll('.transcript .msg.user .msg-body')].map((el) => el.textContent),
+      question: document.querySelector('.side-pane .msg.user .msg-body')?.textContent ?? '',
+      draft: document.getElementById('composer-input').value,
+    })`);
+    const finished = await waitFor(() => js<boolean>(`!document.querySelector('#composer button.stop')`), 5000);
+    check('side-question-answered-beside-turn', busy && answered && finished && shown.queued === 0 && shown.draft === ''
+      && shown.question === 'What are you doing?' && JSON.stringify(shown.sent) === JSON.stringify(['Hold for a side question']), shown);
+    if (process.env.E18_SCREENSHOTS) fs.writeFileSync(path.join(process.env.E18_SCREENSHOTS, 'side-pane.png'), (await wc.capturePage()).toPNG());
+    const closed = await js<boolean>(`(() => {
+      document.querySelector('.side-pane-input').dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+      return !document.querySelector('.side-pane');
+    })()`);
+    check('side-pane-closes-on-escape', closed);
+  } else {
+    check('side-question-opens-test-session', false);
+  }
   fs.writeFileSync(fakeConfigPath, JSON.stringify(fakeConfig));
 
   // Save a completed conversation through the desktop bridge, then restart

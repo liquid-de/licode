@@ -61,6 +61,7 @@ Every request except `initialize` needs an initialized connection.
 | `session/setMode` | `session_id`, `mode` | `{session, applies}`: `now`, or `next_conversation` for an ended session |
 | `session/setEffort` | `session_id`, `effort` | `{session}` |
 | `session/requestUsage` | `session_id` | `{}`; the report arrives as `session/usage` |
+| `session/sideQuestion` | `session_id`, `text` (at most 32768 characters), `history?` (at most 50 `{question, response}` string pairs, responses at most 262144 characters) | `{request_id}`; the answer arrives as `session/sideAnswer`. Idle or busy sessions; one at a time (`-32003` `side_question_unavailable`, also for Codex) |
 | `turn/start` | `session_id`, `text`, `attachments?` | `{turn}`; `text` may be empty when there are attachments |
 | `turn/interrupt` | `session_id`, optional `turn` (current turn count) | `{state}`; open approvals close and `turn/finished` follows. Supplying `turn` targets that turn and makes repeat requests while interrupting safe. |
 | `approval/answer` | `session_id`, `request_id`, `decision` (`allow`, `deny`, `allow_and_switch_mode`), `mode?`, `answers?` | Only the options listed in the approval are accepted. For question requests, `allow` requires one answer array per question, containing zero-based option indices or custom text strings. |
@@ -189,8 +190,19 @@ and the runtime keeps its restricted launch.
 | `saved/changed` | `{}` after a saved session is deleted |
 | `session/controlFailed` | a model, mode or effort change the runtime refused |
 | `session/usage` | the `/usage` report (limits, extra usage), or why it is unavailable |
+| `session/sideAnswer` | `{session_id, request_id, text}` or `{session_id, request_id, error}` for a `session/sideQuestion` |
 | `session/cleared` | `{session_id, conversation}` after `session/clear` or a change through `session/setTrust` |
 | `session/contextChanged` | `{session_id, sections}`: `environment` when the Git branch changed, `memory` when the memory folder did; call `context/get` again |
+
+`session/sideQuestion` (`/btw`) asks about the conversation without joining it:
+no tools run, no event is recorded and nothing is saved. The client keeps the
+earlier side questions and sends them back as `history`. Claude Code gets a
+`side_question` control request, which it answers from the session's context,
+during a turn too (Verified, 2.1.353; a version without it refuses the
+request, and the refusal comes back as `error`). Gemini and local models get a separate request
+with no tools: the system prompt, the conversation with tool calls and results
+as text, the history and the question. If the runtime stops first, the answer is an
+`error`.
 
 A `compaction` event contains `trigger: "manual" | "auto"`, with numeric `tokens_before` and `tokens_after` when the runtime reports them. Automatic compaction may occur during an ordinary turn. Only the normal turn outcome ends it.
 

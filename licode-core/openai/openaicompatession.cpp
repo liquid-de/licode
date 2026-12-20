@@ -7,6 +7,7 @@
 #include "openai/geminiusagetracker.h"
 #include "skillsstore.h"
 
+#include <QHash>
 #include <QJsonDocument>
 #include <QMap>
 #include <QRegularExpression>
@@ -387,6 +388,24 @@ OpenAICompatSession::OpenAICompatSession(const OpenAICompatOptions &options, QOb
     , m_sessionId(QUuid::createUuid().toString(QUuid::WithoutBraces))
 {
     m_ollama.configure(options.localBackend, options.ollamaUrl, options.openWebUiUrl, options.openWebUiApiKey);
+
+    connect(&m_sideClient, &OpenAICompatClient::chatFinished, this,
+            [this](const QString &, const QString &fullText, const QList<OpenAIToolCall> &) {
+                const QString id = std::exchange(m_sideId, QString());
+                if (id.isEmpty())
+                    return;
+                const QString answer = Redactor::redact(fullText).trimmed();
+                if (answer.isEmpty())
+                    Q_EMIT sideQuestionFailed(id, QStringLiteral("The model gave no answer"));
+                else
+                    Q_EMIT sideQuestionAnswered(id, answer);
+            });
+    connect(&m_sideClient, &OpenAICompatClient::chatFailed, this,
+            [this](const QString &, const QString &message, int) {
+                const QString id = std::exchange(m_sideId, QString());
+                if (!id.isEmpty())
+                    Q_EMIT sideQuestionFailed(id, Redactor::redact(message).left(500));
+            });
 
     connect(&m_client, &OpenAICompatClient::textDelta, this, [this](const QString &delta) {
         if (m_state != State::Busy || m_compacting)
@@ -783,6 +802,73 @@ QJsonArray OpenAICompatSession::buildRequestMessages() const
     return out;
 }
 
+QJsonArray sideQuestionMessages(const QString &systemPrompt, const QJsonArray &conversation,
+                                const QList<SideExchange> &history, const QString &question)
+{
+    constexpr qsizetype kMaxArguments = 1000;
+    constexpr qsizetype kMaxResult = 4000;
+    auto cut = [](const QString &text, qsizetype max) {
+        return text.size() > max ? text.left(max) + QStringLiteral(" [...]") : text;
+    };
+    QJsonArray out;
+    auto add = [&out](const QString &role, const QJsonValue &content) {
+        if (content.isString() && content.toString().trimmed().isEmpty())
+            return;
+        if (!out.isEmpty()) {
+            QJsonObject last = out.last().toObject();
+            const QJsonValue previous = last.value(QStringLiteral("content"));
+            if (last.value(QStringLiteral("role")).toString() == role && previous.isString() && content.isString()) {
+                last.insert(QStringLiteral("content"), QString(previous.toString() + QStringLiteral("\n\n") + content.toString()));
+                out.replace(out.size() - 1, last);
+                return;
+            }
+        }
+        out.append(QJsonObject{{QStringLiteral("role"), role}, {QStringLiteral("content"), content}});
+    };
+
+    QString sys = systemPrompt.trimmed();
+    const QString note = QStringLiteral(
+        "The user is asking a quick side question about the conversation below while the work goes on. "
+        "Answer it briefly and directly from what the conversation shows. You have no tools for this answer, "
+        "and neither the question nor the answer becomes part of the conversation.");
+    sys = sys.isEmpty() ? note : sys + QStringLiteral("\n\n") + note;
+    out.append(QJsonObject{{QStringLiteral("role"), QStringLiteral("system")}, {QStringLiteral("content"), sys}});
+
+    QHash<QString, QString> toolNames; // tool_call_id -> name
+    for (const QJsonValue &v : conversation) {
+        const QJsonObject m = v.toObject();
+        const QString role = m.value(QStringLiteral("role")).toString();
+        const QJsonValue content = m.value(QStringLiteral("content"));
+        if (role == QLatin1String("tool")) {
+            const QString id = m.value(QStringLiteral("tool_call_id")).toString();
+            add(QStringLiteral("assistant"), QStringLiteral("[Result of %1]\n%2")
+                                                 .arg(toolNames.value(id, QStringLiteral("tool")),
+                                                      cut(content.toString(), kMaxResult)));
+        } else if (role == QLatin1String("assistant")) {
+            QStringList parts;
+            if (content.isString())
+                parts << content.toString();
+            for (const QJsonValue &c : m.value(QStringLiteral("tool_calls")).toArray()) {
+                const QJsonObject call = c.toObject();
+                const QJsonObject fn = call.value(QStringLiteral("function")).toObject();
+                const QString name = fn.value(QStringLiteral("name")).toString();
+                toolNames.insert(call.value(QStringLiteral("id")).toString(), name);
+                parts << QStringLiteral("[Called %1 %2]").arg(name, cut(fn.value(QStringLiteral("arguments")).toString(), kMaxArguments));
+            }
+            parts.removeAll(QString());
+            add(QStringLiteral("assistant"), parts.join(QStringLiteral("\n")));
+        } else if (role == QLatin1String("user")) {
+            add(QStringLiteral("user"), content);
+        }
+    }
+    for (const SideExchange &e : history) {
+        add(QStringLiteral("user"), e.question);
+        add(QStringLiteral("assistant"), e.response);
+    }
+    add(QStringLiteral("user"), question);
+    return out;
+}
+
 static bool isImageTool(const QString &tool)
 {
     return tool == QLatin1String("generate_image") || tool == QLatin1String("publish_image")
@@ -1150,10 +1236,37 @@ bool OpenAICompatSession::requestUsage(QString *error)
     return true;
 }
 
+bool OpenAICompatSession::askSideQuestion(const QString &id, const QString &question,
+                                          const QList<SideExchange> &history, QString *error)
+{
+    auto refuse = [error](const QString &why) {
+        if (error)
+            *error = why;
+        return false;
+    };
+    if (m_state != State::Idle && m_state != State::Busy)
+        return refuse(m_state == State::Ended ? QStringLiteral("the session has ended")
+                                              : QStringLiteral("side questions need a running conversation"));
+    if (!m_sideId.isEmpty())
+        return refuse(QStringLiteral("a side question is already being answered"));
+    m_sideId = id;
+    OpenAIChatRequest req;
+    req.baseUrl = m_options.baseUrl;
+    req.apiKey = m_options.apiKey;
+    req.model = m_model;
+    req.messages = sideQuestionMessages(m_options.systemPrompt, m_messages, history, question);
+    req.stream = true;
+    m_sideClient.sendChatCompletion(req);
+    return true;
+}
+
 void OpenAICompatSession::stop()
 {
     if (m_state == State::Ended)
         return;
+    m_sideClient.abort();
+    if (const QString id = std::exchange(m_sideId, QString()); !id.isEmpty())
+        Q_EMIT sideQuestionFailed(id, QStringLiteral("The session ended before answering"));
     m_client.abort();
     m_ollama.abortAll();
     m_executor.stop();
