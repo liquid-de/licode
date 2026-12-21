@@ -17,6 +17,7 @@
 #include "runtimeenvironment.h"
 #include "sessioncontext.h"
 #include "sessionstore.h"
+#include "sessionnamer.h"
 #include "testutil.h"
 
 #include <QDir>
@@ -34,6 +35,38 @@ class TestCore : public QObject
 {
     Q_OBJECT
 private Q_SLOTS:
+    void sessionNamerCleanName()
+    {
+        using licode::cli::SessionNamer;
+        QCOMPARE(SessionNamer::cleanName(QStringLiteral("\n  **Title:** \"Fix dock blur\".\nextra")), QStringLiteral("Fix dock blur"));
+        QCOMPARE(SessionNamer::cleanName(QStringLiteral("# Session name: `Archive sessions`")), QStringLiteral("Archive sessions"));
+        QCOMPARE(SessionNamer::cleanName(QStringLiteral(" \n\t\n")), QString());
+        const QString longName = SessionNamer::cleanName(QString(QStringLiteral("word ")).repeated(30));
+        QVERIFY(longName.size() <= SessionNamer::kMaxNameChars);
+        QVERIFY(longName.endsWith(QLatin1String("word")));
+        QVERIFY(!SessionNamer::systemPrompt({}).contains(QLatin1String("naming rules")));
+        QVERIFY(SessionNamer::systemPrompt(QStringLiteral("  Use English. ")).endsWith(QLatin1String("\nUse English.")));
+        QVERIFY(SessionNamer::userMessage(QStringLiteral("Do it"), {}).contains(QLatin1String("<first_request>\nDo it\n")));
+        QVERIFY(!SessionNamer::userMessage(QStringLiteral("Do it"), {}).contains(QLatin1String("first_reply")));
+    }
+
+    void sessionNamingSettings()
+    {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        licode::UserConfig c = licode::loadUserConfig(dir.path());
+        QVERIFY(c.sessionNaming);
+        QVERIFY(c.sessionNamingPrompt.isEmpty());
+        c.sessionNaming = false;
+        c.sessionNamingPrompt = QStringLiteral("Start with the repo name");
+        QString error;
+        QVERIFY2(licode::saveUserSettings(c, &error, dir.path()), qPrintable(error));
+        const licode::UserConfig loaded = licode::loadUserConfig(dir.path());
+        QVERIFY(!loaded.sessionNaming);
+        QCOMPARE(loaded.sessionNamingPrompt, QStringLiteral("Start with the repo name"));
+        QVERIFY(loaded.problems.isEmpty());
+    }
+
     void structuredQuestions()
     {
         Approval a;

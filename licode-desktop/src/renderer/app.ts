@@ -718,7 +718,7 @@ const expandedGroups = new Set<string>();
 const GROUP_LIMIT = 8;
 
 function sessionTitle(ui: SessionUI): string {
-  return ui.title || (ui.snap.scratch ? ui.snap.label : 'New session');
+  return ui.snap.title || ui.title || (ui.snap.scratch ? ui.snap.label : 'New session');
 }
 
 function folderName(dir: string): string {
@@ -3840,6 +3840,15 @@ async function openSettings(initialTab = 'general'): Promise<void> {
       };
       promptMode.addEventListener('change', showPromptMode);
       showPromptMode();
+      const sessionNaming = h('input', { type: 'checkbox', id: 'session-naming' }) as HTMLInputElement;
+      sessionNaming.checked = c.session_naming ?? true;
+      const namingPrompt = h('textarea', { id: 'session-naming-prompt', class: 'system-prompt', value: c.session_naming_prompt ?? '' }) as HTMLTextAreaElement;
+      namingPrompt.rows = 4;
+      namingPrompt.maxLength = 4096;
+      namingPrompt.placeholder = 'e.g. Start with the repository name. Use English.';
+      const showNaming = () => (namingPrompt.disabled = !sessionNaming.checked);
+      sessionNaming.addEventListener('change', showNaming);
+      showNaming();
 
       // --- Models tab: Local Models & Google Gemini ---
       const localBackend = h('select', { id: 'local-backend', 'aria-label': 'Local backend' },
@@ -4308,6 +4317,8 @@ async function openSettings(initialTab = 'general'): Promise<void> {
           codex_system_prompt: codexPrompt.value,
           gemini_system_prompt: geminiPrompt.value,
           local_system_prompt: localPrompt.value,
+          session_naming: sessionNaming.checked,
+          session_naming_prompt: namingPrompt.value,
           gemini_base_url: geminiBaseUrl.value.trim(),
           gemini_default_model: geminiDefaultModel.value.trim(),
           image_provider: imageProvider.value,
@@ -4889,6 +4900,11 @@ async function openSettings(initialTab = 'general'): Promise<void> {
             h('p', { class: 'muted small' }, 'Custom instructions are added to the provider’s built-in instructions for new sessions. Leave a prompt blank to use the provider’s defaults.'),
             sharedFields,
             providerFields,
+            h('h3', null, 'Session names'),
+            h('label', { class: 'toggle' }, sessionNaming, ' Generate session names'),
+            h('p', { class: 'muted small' }, 'After the first turn, the session’s provider names it with a short request (Claude Code uses Haiku). Off: the first line of the first prompt.'),
+            h('label', { for: namingPrompt.id }, 'Naming rules (optional)'),
+            namingPrompt,
           ],
         ],
         [
@@ -5122,6 +5138,8 @@ function onNotification(n: Notification): void {
       renderSidebar();
       if (ui.snap.session_id === current) renderUsageIndicator();
       if (ui.snap.session_id === current) {
+        document.title = `${visibleText(sessionTitle(ui))} — Licode`;
+        renderTitlebar(ui);
         renderApproval(ui);
         renderComposer(ui);
         renderDetails(ui);
@@ -5187,7 +5205,10 @@ function onNotification(n: Notification): void {
       }
       const at = ui.events.findIndex((e) => e.type === 'turn_started' && e.turn === p.turn);
       ui.events.splice(at < 0 ? 0 : at);
-      if (p.turn === 1) ui.title = '';
+      if (p.turn === 1) {
+        ui.title = '';
+        ui.snap.title = '';
+      }
       ui.editor = undefined;
       ui.response = ui.stream = null;
       ui.responseText = [];
@@ -5201,6 +5222,7 @@ function onNotification(n: Notification): void {
       ui.editor = undefined;
       ui.outgoing = [];
       ui.title = '';
+      ui.snap.title = '';
       ui.promptSuggestion = '';
       renderSidebar();
       if (ui.snap.session_id === current) renderMain();

@@ -17,6 +17,7 @@
 #include "openai/openaicompatession.h"
 #include "openai/openterminalexecutor.h"
 #include "imagegeneration.h"
+#include "sessionnamer.h"
 #include "import/runtimestores.h"
 #include "config.h"
 #include "diff/diffjson.h"
@@ -1354,6 +1355,8 @@ private:
             {QStringLiteral("codex_system_prompt"), c.codexSystemPrompt},
             {QStringLiteral("gemini_system_prompt"), c.geminiSystemPrompt},
             {QStringLiteral("local_system_prompt"), c.localSystemPrompt},
+            {QStringLiteral("session_naming"), c.sessionNaming},
+            {QStringLiteral("session_naming_prompt"), c.sessionNamingPrompt},
             {QStringLiteral("gemini_api_key_set"), !effectiveGeminiApiKey(c).isEmpty()},
             {QStringLiteral("gemini_api_key_in_config"), !c.geminiApiKey.isEmpty()},
             {QStringLiteral("gemini_base_url"), c.geminiBaseUrl},
@@ -1416,6 +1419,9 @@ private:
             c.geminiSystemPrompt = p.string("gemini_system_prompt", true, kMaxSystemPromptChars);
         if (p.o.contains(QStringLiteral("local_system_prompt")))
             c.localSystemPrompt = p.string("local_system_prompt", true, kMaxSystemPromptChars);
+        c.sessionNaming = p.boolean("session_naming").value_or(c.sessionNaming);
+        if (p.o.contains(QStringLiteral("session_naming_prompt")))
+            c.sessionNamingPrompt = p.string("session_naming_prompt", true, kMaxSessionNamingPromptChars);
         QString err;
         if (p.o.contains(QStringLiteral("image_provider"))) {
             const QString provider = p.string("image_provider", true, 16);
@@ -1900,6 +1906,7 @@ private:
             {QStringLiteral("resumed_from"), s.resumeId.isEmpty() ? QJsonValue(QJsonValue::Null)
                                                                   : QJsonValue(runtimeName(s.launch.runtime) + QLatin1Char(':') + s.resumeId)},
             {QStringLiteral("saved_id"), s.saved ? QJsonValue(s.saved->id) : QJsonValue(QJsonValue::Null)},
+            {QStringLiteral("title"), s.saved ? s.saved->title : QString()},
             {QStringLiteral("conversation"), s.conversation},
             {QStringLiteral("state"), c ? sessionStateName(c->state()) : QStringLiteral("ended")},
             {QStringLiteral("mode"), permissionModeName(mode)},
@@ -2454,16 +2461,25 @@ private:
     void savedTurnFinished(ServerSession &s)
     {
         savedConversationStarted(s);
+        const bool untitled = s.saved->title.isEmpty();
+        QString firstPrompt;
+        QString firstReply;
+        int turnsSeen = 0;
         QJsonArray events;
         for (const Event &e : s.agent->record().events()) {
             if (e.type == EventType::Raw)
                 continue;
             const QJsonObject ev = e.toJson();
-            if (s.saved->title.isEmpty() && ev.value(QStringLiteral("type")).toString() == QLatin1String("turn_started")) {
-                const QString first = ev.value(QStringLiteral("text")).toString().trimmed().section(QLatin1Char('\n'), 0, 0);
-                s.saved->title = Redactor::redact(first).left(120);
-            }
+            if (e.type == EventType::TurnStarted && ++turnsSeen == 1)
+                firstPrompt = ev.value(QStringLiteral("text")).toString();
+            else if (e.type == EventType::Text && turnsSeen == 1 && firstReply.size() < 2000)
+                firstReply += ev.value(QStringLiteral("text")).toString() + QLatin1Char('\n');
             events.append(ev);
+        }
+        if (untitled && !firstPrompt.trimmed().isEmpty()) {
+            const QString first = firstPrompt.trimmed().section(QLatin1Char('\n'), 0, 0);
+            s.saved->title = Redactor::redact(first).left(120);
+            nameSession(s, firstPrompt, firstReply);
         }
         s.saved->turns = s.agent->turnCount();
         s.saved->model = s.agent->model().isEmpty() ? s.saved->model : s.agent->model();
@@ -2476,6 +2492,52 @@ private:
         QString error;
         if (!SessionStore().saveEvents(s.saved->id, events, &error))
             qWarning("licode app-server: could not save session events: %s", qPrintable(error));
+    }
+
+    // Replaces the first-prompt title with a generated name, unless the
+    // title changed meanwhile (cleared conversation, rewound first turn).
+    void nameSession(const ServerSession &s, const QString &prompt, const QString &reply)
+    {
+        const UserConfig config = loadUserConfig(s.launch.config.directory);
+        if (!config.sessionNaming || !s.agent)
+            return;
+        auto *namer = new SessionNamer(this);
+        connect(namer, &SessionNamer::finished, this,
+                [this, namer, savedId = s.saved->id, fallback = s.saved->title](const QString &name) {
+                    namer->deleteLater();
+                    if (!name.isEmpty())
+                        applySessionName(savedId, fallback, name);
+                });
+        QString error;
+        if (!namer->start(config, {s.launch.runtime, s.agent->model(), Redactor::redact(prompt), Redactor::redact(reply)},
+                          &error)) {
+            qWarning("licode app-server: could not name session: %s", qPrintable(error));
+            namer->deleteLater();
+        }
+    }
+
+    void applySessionName(const QString &savedId, const QString &fallback, const QString &name)
+    {
+        for (const auto &[id, s] : m_sessions) {
+            if (!s->saved || s->saved->id != savedId)
+                continue;
+            if (s->saved->title != fallback)
+                return;
+            s->saved->title = name;
+            persistSaved(*s);
+            publishState(*s);
+            notify(QStringLiteral("saved/changed"), {});
+            return;
+        }
+        std::optional<SavedSession> saved = SessionStore().find(savedId);
+        if (!saved || saved->title != fallback)
+            return;
+        saved->title = name;
+        QString error;
+        if (!SessionStore().save(*saved, &error))
+            qWarning("licode app-server: could not save session: %s", qPrintable(error));
+        else
+            notify(QStringLiteral("saved/changed"), {});
     }
 
     QJsonObject savedJson(const SavedSession &saved) const

@@ -604,7 +604,9 @@ letting the backend silently drop the start of the conversation.
   "shareSystemPrompt": true,
   "sharedSystemPrompt": "",
   "claudeSystemPrompt": "",
-  "codexSystemPrompt": ""
+  "codexSystemPrompt": "",
+  "sessionNaming": true,
+  "sessionNamingPrompt": ""
 }
 ```
 
@@ -616,6 +618,16 @@ Settings → System prompts lets you share custom instructions across all models
 and Codex (`false`). The selected prompt supplements the runtime's built-in
 instructions when a session starts. Each prompt can be left empty or contain up
 to 32,768 characters.
+
+Saved sessions are named after their first turn (`sessionNaming: true`, the
+default): one short request to the session's own provider (Claude Code with
+Haiku, Codex at low effort, Gemini's default model, or the session's local
+model) turns the first prompt and reply into a name of at most 60 characters.
+Claude Code and Codex run in an empty temporary folder without session
+persistence. Until the name arrives, or when naming is off or fails, the title
+is the first line of the first prompt. `sessionNamingPrompt` (Settings → System
+prompts → Naming rules, up to 4,096 characters) adds your own rules, e.g.
+"Start with the repository name".
 
 `diffMaxFileBytes` and `diffMaxTotalBytes` are the Session diff snapshot's
 limits per file and in total, in bytes (positive whole numbers).

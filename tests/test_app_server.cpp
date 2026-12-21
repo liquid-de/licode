@@ -752,6 +752,7 @@ private Q_SLOTS:
         }
         QCOMPARE(threadStarts, 1);
 
+        s.result(QStringLiteral("config/write"), {{QStringLiteral("session_naming"), false}});
         const auto started = s.start({{QStringLiteral("directory"), otherProject}, {QStringLiteral("save"), true}});
         const auto saved = started.value(QStringLiteral("result")).toObject().value(QStringLiteral("session")).toObject();
         const QString savedId = saved.value(QStringLiteral("saved_id")).toString();
@@ -1632,6 +1633,7 @@ private Q_SLOTS:
         QVERIFY(!check.value(QStringLiteral("tested")).toBool());
         QCOMPARE(check.value(QStringLiteral("models")).toArray().size(), 2);
 
+        s.result(QStringLiteral("config/write"), {{QStringLiteral("session_naming"), false}});
         const QJsonObject started = s.start({{QStringLiteral("runtime"), QStringLiteral("codex")}, {QStringLiteral("save"), true}});
         const QJsonObject session = started.value(QStringLiteral("result")).toObject().value(QStringLiteral("session")).toObject();
         QCOMPARE(session.value(QStringLiteral("runtime")).toObject().value(QStringLiteral("version_status")).toString(),
@@ -1667,6 +1669,7 @@ private Q_SLOTS:
         const auto configured = s.result(QStringLiteral("config/write"), preference);
         QCOMPARE(configured.value(QStringLiteral("image_provider")), preference.value(QStringLiteral("image_provider")));
         QVERIFY(configured.value(QStringLiteral("image_provider_fallback")).toBool());
+        s.result(QStringLiteral("config/write"), {{QStringLiteral("session_naming"), false}});
         const QJsonObject started = s.start({{QStringLiteral("save"), true}});
         const QJsonObject snapshot = started.value(QStringLiteral("result")).toObject().value(QStringLiteral("session")).toObject();
         const QString savedId = snapshot.value(QStringLiteral("saved_id")).toString();
@@ -1780,6 +1783,7 @@ private Q_SLOTS:
         Server s(fixture(synthetic("synthetic-attachments.jsonl"), {{QStringLiteral("FAKE_CLAUDE_MODE"), QStringLiteral("rewind")}}));
         s.writeFakeCodex({});
         QVERIFY(s.initialize());
+        s.result(QStringLiteral("config/write"), {{QStringLiteral("session_naming"), false}});
         const auto start = s.start({{QStringLiteral("runtime"), runtime}, {QStringLiteral("save"), true}});
         const auto snap = start.value(QStringLiteral("result")).toObject().value(QStringLiteral("session")).toObject();
         QVERIFY(snap.value(QStringLiteral("can_rewind")).toBool());
@@ -1853,6 +1857,47 @@ private Q_SLOTS:
                  QStringLiteral("rewind_unavailable"));
     }
 
+    // After the first turn a saved session is named by a separate, tool-less
+    // Claude run (Haiku, scratch folder) that gets the user's naming rules.
+    void generatedSessionName()
+    {
+        Server s(fixture(synthetic("synthetic-attachments.jsonl")));
+        QVERIFY(s.initialize());
+        s.result(QStringLiteral("config/write"), {{QStringLiteral("session_naming_prompt"), QStringLiteral("Rule: prefer short names")}});
+        QVERIFY(s.result(QStringLiteral("config/read")).value(QStringLiteral("session_naming")).toBool());
+        const auto started = s.start({{QStringLiteral("save"), true}});
+        const auto snap = started.value(QStringLiteral("result")).toObject().value(QStringLiteral("session")).toObject();
+        const QString savedId = snap.value(QStringLiteral("saved_id")).toString();
+        QVERIFY(s.waitState("idle"));
+        s.result(QStringLiteral("turn/start"), {{QStringLiteral("session_id"), snap.value(QStringLiteral("session_id"))},
+                                                {QStringLiteral("text"), QStringLiteral("Look at these attachments\nsecond line")}});
+        QVERIFY(s.waitMethod("turn/finished"));
+        const auto named = s.waitNote([](const QJsonObject &n) {
+            return n.value(QStringLiteral("method")).toString() == QLatin1String("session/updated")
+                && n.value(QStringLiteral("params")).toObject().value(QStringLiteral("session")).toObject()
+                       .value(QStringLiteral("title")).toString() == QLatin1String("I see a picture and a file");
+        });
+        QVERIFY(named);
+        const auto history = s.result(QStringLiteral("saved/read"), {{QStringLiteral("id"), savedId}});
+        QCOMPARE(history.value(QStringLiteral("session")).toObject().value(QStringLiteral("title")).toString(),
+                 QStringLiteral("I see a picture and a file"));
+
+        bool namerSeen = false;
+        bool rulesSent = false;
+        for (const QJsonObject &line : s.sb.fakeLog()) {
+            const QJsonArray argv = line.value(QStringLiteral("argv")).toArray();
+            if (argv.contains(QStringLiteral("haiku"))) {
+                namerSeen = true;
+                QVERIFY(line.value(QStringLiteral("cwd")).toString() != s.sb.project);
+                QVERIFY(argv.contains(QStringLiteral("--no-session-persistence")));
+            }
+            if (line.value(QStringLiteral("stdin")).toString().contains(QLatin1String("Rule: prefer short names")))
+                rulesSent = true;
+        }
+        QVERIFY(namerSeen);
+        QVERIFY(rulesSent);
+    }
+
     void savedSessionsRestart_data()
     {
         QTest::addColumn<QString>("runtime");
@@ -1865,6 +1910,7 @@ private Q_SLOTS:
         QFETCH(QString, runtime);
         Server s(fixture(synthetic("synthetic-attachments.jsonl")));
         QVERIFY(s.initialize());
+        s.result(QStringLiteral("config/write"), {{QStringLiteral("session_naming"), false}});
         const auto started = s.start({{QStringLiteral("runtime"), runtime},
                                       {QStringLiteral("save"), true}});
         const auto snap = started.value(QStringLiteral("result")).toObject().value(QStringLiteral("session")).toObject();

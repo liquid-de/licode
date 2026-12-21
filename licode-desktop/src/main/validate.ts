@@ -44,6 +44,8 @@ export const BRIDGE_METHODS: Record<string, Record<string, Field>> = {
     codex_system_prompt: { type: 'string', max: 32768 },
     gemini_system_prompt: { type: 'string', max: 32768 },
     local_system_prompt: { type: 'string', max: 32768 },
+    session_naming: { type: 'boolean' },
+    session_naming_prompt: { type: 'string', max: 4096 },
     gemini_api_key: { type: 'string', max: 4096 },
     gemini_base_url: { type: 'string', max: 4096 },
     gemini_default_model: { type: 'string', max: 200 },
