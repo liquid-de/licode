@@ -427,7 +427,7 @@ constexpr int kVerifyTimeoutMs = 10 * 60 * 1000;
 constexpr qsizetype kVerifyOutputChars = 6000;
 constexpr int kMaxVerifyRetries = 2;
 
-constexpr auto kSessionActions = "start, models, list, list_saved, close, delete, status, send, receive, publish_image, generate_image, image_status, register or unregister";
+constexpr auto kSessionActions = "start, models, list, list_saved, rename, close, delete, status, send, receive, publish_image, generate_image, image_status, register or unregister";
 
 struct SessionChange {
     QString requestId;
@@ -444,6 +444,7 @@ struct ServerSession {
     QString creatorId;
     QString capability;
     QString initialPrompt;
+    QString title; // an unsaved session's title, set by session/rename (saved ones use saved->title)
     QString lastResult;
     QString lastStatus;
     QString lastErrorKind;    // why the last turn ended with an error, e.g. "tool_loop_limit"
@@ -867,7 +868,7 @@ private:
                                             {QStringLiteral("parent_session_id"), s->parentId},
                                             {QStringLiteral("self"), id == source->id},
                                             {QStringLiteral("label"), s->label},
-                                            {QStringLiteral("title"), s->saved ? s->saved->title : QString()},
+                                            {QStringLiteral("title"), s->saved ? s->saved->title : s->title},
                                             {QStringLiteral("saved_id"), s->saved ? QJsonValue(s->saved->id) : QJsonValue(QJsonValue::Null)},
                                             {QStringLiteral("runtime"), runtimeName(s->launch.runtime)},
                                             {QStringLiteral("model"), s->agent->model().isEmpty() ? s->model : s->agent->model()},
@@ -890,6 +891,21 @@ private:
                 }
             }
             return sessions;
+        }
+        if (action == QLatin1String("rename")) {
+            if (source->agent->mode() == PermissionMode::Plan)
+                throw RpcFailure{InvalidRequest, QStringLiteral("session changes are unavailable in plan mode")};
+            const RenameTarget target = renameTarget(p);
+            const QString title = p.string("title", false, 200);
+            if (!title.trimmed().isEmpty())
+                return renameNow(target, title);
+            generateTitle(target, [reply](const QString &name, const RpcFailure *failure) {
+                if (failure)
+                    reply({{QStringLiteral("error"), failure->message}});
+                else
+                    reply({{QStringLiteral("result"), QJsonObject{{QStringLiteral("title"), name}}}});
+            });
+            return QJsonValue::Undefined;
         }
         if (action == QLatin1String("close")) {
             if (source->agent->mode() == PermissionMode::Plan)
@@ -1199,6 +1215,8 @@ private:
             return answerSessionChange(p);
         if (m == QLatin1String("session/close"))
             return sessionClose(p);
+        if (m == QLatin1String("session/rename"))
+            return sessionRename(p, id);
         if (m == QLatin1String("session/setTrust"))
             return sessionSetTrust(p);
         if (m == QLatin1String("session/clear"))
@@ -1922,7 +1940,7 @@ private:
             {QStringLiteral("resumed_from"), s.resumeId.isEmpty() ? QJsonValue(QJsonValue::Null)
                                                                   : QJsonValue(runtimeName(s.launch.runtime) + QLatin1Char(':') + s.resumeId)},
             {QStringLiteral("saved_id"), s.saved ? QJsonValue(s.saved->id) : QJsonValue(QJsonValue::Null)},
-            {QStringLiteral("title"), s.saved ? s.saved->title : QString()},
+            {QStringLiteral("title"), s.saved ? s.saved->title : s.title},
             {QStringLiteral("conversation"), s.conversation},
             {QStringLiteral("state"), c ? sessionStateName(c->state()) : QStringLiteral("ended")},
             {QStringLiteral("mode"), permissionModeName(mode)},
@@ -2188,7 +2206,7 @@ private:
                     "Actions: {\"action\":\"start\",\"prompt\":\"task\"} launches a nested session in your project; optional directory (absolute), scratch, runtime, model, effort, parent_session_id (empty for top-level), and verify: a sh command Licode runs in the worker's folder after each of its turns; a failure goes back to the worker at most twice. "
                     "Before specifying a model, run {\"action\":\"models\",\"runtime\":\"codex\"} for Codex or use \"claude\" for Claude. Use a returned model value, or omit model to use the runtime default. "
                     "{\"action\":\"list\"} lists live desktop sessions including your own (self=true), with their model and saved_id; optionally filter by absolute directory. "
-                    "{\"action\":\"list_saved\",\"directory\":\"/absolute/path\"} lists saved records for that folder. {\"action\":\"close\",\"session_id\":\"s2\"} closes a live session and keeps its saved history. "
+                    "{\"action\":\"list_saved\",\"directory\":\"/absolute/path\"} lists saved records for that folder. {\"action\":\"rename\",\"session_id\":\"s2\",\"title\":\"Short name\"} renames a live session (or a saved record with \"id\"); omit title to generate a name from its first prompt. {\"action\":\"close\",\"session_id\":\"s2\"} closes a live session and keeps its saved history. "
                     "{\"action\":\"delete\",\"id\":\"saved-record-id\"} deletes saved history and its runtime transcript and closes any associated live session. Close acts immediately; delete waits for desktop confirmation. Use only for user-requested changes, and handle your own session last because closing it stops your turn. "
                     "{\"action\":\"status\",\"session_id\":\"s2\"} returns your worker's state (verifying while verify runs), latest result, error_kind, the verify outcome and, for local models, context_tokens and context_limit; {\"action\":\"send\",\"session_id\":\"s2\",\"text\":\"follow-up\"} messages any session, including parents, siblings and other workers. Messages start a turn when idle or queue while busy. {\"action\":\"receive\"} reads and removes the oldest queued message during your turn (null when empty). Unread messages start a turn when you become idle. Runtime subagents can register a separate inbox with {\"action\":\"register\",\"label\":\"your name\"}; pass its returned agent_id on send and receive. To address a registered subagent, use its session_id and recipient_agent_id from list. Poll receive for your inbox; unregister with your agent_id when finished. "
                     "{\"action\":\"publish_image\",\"path\":\"path/to/image.png\",\"caption\":\"Short description\"} displays an existing PNG, JPEG, WebP, GIF or SVG inline in this chat. Relative paths resolve in the command's working directory. "
@@ -2523,43 +2541,182 @@ private:
         const UserConfig config = loadUserConfig(s.launch.config.directory);
         if (!config.sessionNaming || !s.agent)
             return;
-        auto *namer = new SessionNamer(this);
-        connect(namer, &SessionNamer::finished, this,
-                [this, namer, savedId = s.saved->id, fallback = s.saved->title](const QString &name) {
-                    namer->deleteLater();
-                    if (!name.isEmpty())
-                        applySessionName(savedId, fallback, name);
-                });
         QString error;
-        if (!namer->start(config, {s.launch.runtime, s.agent->model(), Redactor::redact(prompt), Redactor::redact(reply)},
-                          &error)) {
+        if (!startNamer(config, s.launch.runtime, s.agent->model(), prompt, reply,
+                        [this, savedId = s.saved->id, fallback = s.saved->title](const QString &name) {
+                            if (!name.isEmpty())
+                                applySessionName({}, savedId, fallback, name);
+                        },
+                        &error)) {
             qWarning("licode app-server: could not name session: %s", qPrintable(error));
-            namer->deleteLater();
         }
     }
 
-    void applySessionName(const QString &savedId, const QString &fallback, const QString &name)
+    bool startNamer(const UserConfig &config, Runtime runtime, const QString &localModel, const QString &prompt,
+                    const QString &reply, std::function<void(const QString &)> done, QString *error)
     {
+        auto *namer = new SessionNamer(this);
+        connect(namer, &SessionNamer::finished, this, [namer, done = std::move(done)](const QString &name) {
+            namer->deleteLater();
+            done(name);
+        });
+        if (namer->start(config, {runtime, localModel, Redactor::redact(prompt), Redactor::redact(reply)}, error))
+            return true;
+        namer->deleteLater();
+        return false;
+    }
+
+    // Sets the title of the live session `sessionId`, or of the saved
+    // session `savedId` (live or not), if it is still `fallback`.
+    bool applySessionName(const QString &sessionId, const QString &savedId, const QString &fallback, const QString &name)
+    {
+        ServerSession *live = nullptr;
         for (const auto &[id, s] : m_sessions) {
-            if (!s->saved || s->saved->id != savedId)
-                continue;
-            if (s->saved->title != fallback)
-                return;
-            s->saved->title = name;
-            persistSaved(*s);
-            publishState(*s);
-            notify(QStringLiteral("saved/changed"), {});
-            return;
+            if (savedId.isEmpty() ? id == sessionId : (s->saved && s->saved->id == savedId)) {
+                live = s.get();
+                break;
+            }
         }
+        if (live) {
+            QString &title = live->saved ? live->saved->title : live->title;
+            if (title != fallback)
+                return false;
+            title = name;
+            publishState(*live);
+            if (!live->saved)
+                return true;
+            persistSaved(*live);
+            notify(QStringLiteral("saved/changed"), {});
+            return true;
+        }
+        if (savedId.isEmpty())
+            return false;
         std::optional<SavedSession> saved = SessionStore().find(savedId);
         if (!saved || saved->title != fallback)
-            return;
+            return false;
         saved->title = name;
         QString error;
-        if (!SessionStore().save(*saved, &error))
+        if (!SessionStore().save(*saved, &error)) {
             qWarning("licode app-server: could not save session: %s", qPrintable(error));
-        else
-            notify(QStringLiteral("saved/changed"), {});
+            return false;
+        }
+        notify(QStringLiteral("saved/changed"), {});
+        return true;
+    }
+
+    // A live session ("session_id") or a saved one ("id"); a saved session
+    // that is open is renamed through its live session.
+    struct RenameTarget {
+        QString sessionId;
+        QString savedId;
+        QString title;
+        Runtime runtime = Runtime::Claude;
+        QString model;
+        QString configDirectory;
+        QString firstPrompt;
+        QString firstReply;
+    };
+
+    RenameTarget renameTarget(const Params &p)
+    {
+        RenameTarget t;
+        QJsonArray events;
+        const ServerSession *live = nullptr;
+        if (p.o.contains(QStringLiteral("session_id"))) {
+            live = &session(p);
+        } else {
+            const SavedSession saved = savedParam(p);
+            for (const auto &[id, s] : m_sessions) {
+                if (s->saved && s->saved->id == saved.id)
+                    live = s.get();
+            }
+            if (!live) {
+                t.savedId = saved.id;
+                t.title = saved.title;
+                t.runtime = saved.runtime;
+                t.model = saved.model;
+                t.configDirectory = configDirectory();
+                events = SessionStore().readEvents(saved.id, nullptr, 1);
+            }
+        }
+        if (live) {
+            t.sessionId = live->id;
+            t.savedId = live->saved ? live->saved->id : QString();
+            t.title = live->saved ? live->saved->title : live->title;
+            t.runtime = live->launch.runtime;
+            t.model = live->agent && !live->agent->model().isEmpty() ? live->agent->model() : live->model;
+            t.configDirectory = live->launch.config.directory;
+            if (live->agent) {
+                for (const Event &e : live->agent->record().events())
+                    events.append(e.toJson());
+            }
+        }
+        int turns = 0;
+        for (const QJsonValue &v : std::as_const(events)) {
+            const QJsonObject ev = v.toObject();
+            const QString type = ev.value(QStringLiteral("type")).toString();
+            if (type == QLatin1String("turn_started")) {
+                if (++turns > 1)
+                    break;
+                t.firstPrompt = ev.value(QStringLiteral("text")).toString();
+            } else if (type == QLatin1String("text") && turns == 1 && t.firstReply.size() < 2000) {
+                t.firstReply += ev.value(QStringLiteral("text")).toString() + QLatin1Char('\n');
+            }
+        }
+        return t;
+    }
+
+    QJsonObject renameNow(const RenameTarget &t, const QString &title)
+    {
+        const QString name = Redactor::redact(title.simplified()).left(120);
+        if (name.isEmpty())
+            Params::bad(QStringLiteral("\"title\" is empty"));
+        if (!applySessionName(t.sessionId, t.savedId, t.title, name))
+            throw wrongState(QStringLiteral("rename_failed"), QStringLiteral("the session changed or could not be saved"));
+        return QJsonObject{{QStringLiteral("title"), name}};
+    }
+
+    // Generates a name from the first exchange (whatever the sessionNaming
+    // setting: this is an explicit request) and applies it.
+    void generateTitle(const RenameTarget &t, std::function<void(const QString &, const RpcFailure *)> done)
+    {
+        if (t.firstPrompt.trimmed().isEmpty())
+            throw wrongState(QStringLiteral("nothing_to_name"), QStringLiteral("the session has no prompt to name it from"));
+        QString error;
+        const bool started = startNamer(loadUserConfig(t.configDirectory), t.runtime, t.model, t.firstPrompt, t.firstReply,
+                                        [this, t, done](const QString &name) {
+                                            if (name.isEmpty()) {
+                                                const RpcFailure f = wrongState(QStringLiteral("naming_failed"),
+                                                                                QStringLiteral("the provider returned no name"));
+                                                done({}, &f);
+                                            } else if (!applySessionName(t.sessionId, t.savedId, t.title, name)) {
+                                                const RpcFailure f = wrongState(QStringLiteral("rename_failed"),
+                                                                                QStringLiteral("the session changed or could not be saved"));
+                                                done({}, &f);
+                                            } else {
+                                                done(name, nullptr);
+                                            }
+                                        },
+                                        &error);
+        if (!started)
+            throw wrongState(QStringLiteral("naming_failed"), error);
+    }
+
+    // session/rename: `session_id` (live) or `id` (saved), and `title`;
+    // without a title a name is generated and the reply waits for it.
+    std::optional<QJsonValue> sessionRename(const Params &p, const QJsonValue &id)
+    {
+        const RenameTarget target = renameTarget(p);
+        const QString title = p.string("title", false, 200);
+        if (!title.trimmed().isEmpty())
+            return renameNow(target, title);
+        generateTitle(target, [this, id](const QString &name, const RpcFailure *failure) {
+            if (failure)
+                respondError(id, *failure);
+            else
+                respond(id, QJsonObject{{QStringLiteral("title"), name}});
+        });
+        return std::nullopt;
     }
 
     QJsonObject savedJson(const SavedSession &saved) const

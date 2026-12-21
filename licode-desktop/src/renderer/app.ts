@@ -929,6 +929,7 @@ function savedRow(saved: SavedSession): HTMLElement {
   }, h('span', { class: 'session-name' }, visibleText(saved.title || folderName(saved.directory)))));
   addSessionMenu(row, () => [
     { label: 'Open session', run: () => void openSaved(saved) },
+    { label: 'Rename…', icon: 'compose', run: () => void renameSession({ id: saved.id }, saved.title) },
     { label: 'Archive', icon: 'archive', disabled: openingSaved.has(saved.id), run: () => void archiveSaved(saved.id) },
     { label: 'Delete saved session…', icon: 'trash', danger: true, run: () => void deleteSaved(saved) },
   ]);
@@ -949,6 +950,44 @@ async function openSaved(saved: SavedSession): Promise<void> {
     openingSaved.delete(saved.id);
     renderSidebar();
   }
+}
+
+// A live session (`session_id`) or a saved one (`id`). Generate asks the
+// session's provider for a name from the first prompt and applies it.
+async function renameSession(target: { session_id: string } | { id: string }, current: string): Promise<void> {
+  await showDialog<void>(
+    'Rename session',
+    (_body, close) => {
+      const input = h('input', { type: 'text', id: 'rename-title', value: current, 'aria-label': 'Session name' }) as HTMLInputElement;
+      input.maxLength = 200;
+      const message = h('div', { 'aria-live': 'polite' });
+      const generate = h('button', { type: 'button' }, 'Generate') as HTMLButtonElement;
+      const save = h('button', { type: 'button', class: 'primary' }, 'Rename') as HTMLButtonElement;
+      const run = async (title: string) => {
+        clear(message);
+        input.disabled = generate.disabled = save.disabled = true;
+        if (!title) message.appendChild(h('p', { class: 'muted small' }, 'Generating a name…'));
+        const r = await call<{ title: string }>('session/rename', { ...target, ...(title ? { title } : {}) });
+        input.disabled = generate.disabled = save.disabled = false;
+        clear(message);
+        if (r.ok) close();
+        else message.appendChild(h('p', { class: 'notice error' }, visibleText(errorText(r.error))));
+      };
+      generate.addEventListener('click', () => void run(''));
+      save.addEventListener('click', () => {
+        if (input.value.trim()) void run(input.value.trim());
+      });
+      input.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter' && input.value.trim()) {
+          e.preventDefault();
+          void run(input.value.trim());
+        }
+      });
+      queueMicrotask(() => input.select());
+      return [input, message, buttonRow(generate, h('button', { type: 'button', onclick: () => close() }, 'Cancel'), save)];
+    },
+    undefined,
+  );
 }
 
 async function archiveSaved(id: string): Promise<void> {
@@ -1517,6 +1556,7 @@ function sessionActions(ui: SessionUI): MenuItem[] {
   const savedId = s.saved_id;
   items.push(
     { separator: true, label: '' },
+    { label: 'Rename…', icon: 'compose', run: () => void renameSession({ session_id: s.session_id }, sessionTitle(ui)) },
     { label: 'Compact context', icon: 'refresh', disabled: s.state !== 'idle', run: () => void compactContext(ui) },
     { label: 'New conversation', icon: 'refresh', disabled: s.state === 'busy' || s.state === 'interrupting', run: () => void clearConversation(ui) },
   );

@@ -320,7 +320,8 @@ licode session receive
 Workers launch under the calling session by default and have their own
 conversation and diff. Messages to busy sessions queue. Use `receive`
 during a turn to read the next message. Use `list_saved` with an absolute
-directory to find saved records. `close` keeps saved history. `delete`
+directory to find saved records. `rename` sets a session's title, or
+generates one from its first prompt when `title` is left out. `close` keeps saved history. `delete`
 removes the saved history and its runtime transcript when present. Both
 require desktop confirmation.
 

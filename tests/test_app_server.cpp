@@ -767,6 +767,19 @@ private Q_SLOTS:
                                        {QStringLiteral("directory"), otherProject}}).value(QStringLiteral("result")).toArray();
         QCOMPARE(filtered.size(), 2);
         QCOMPARE(filtered.last().toObject().value(QStringLiteral("saved_id")).toString(), savedId);
+        const auto renamed = command({{QStringLiteral("action"), QStringLiteral("rename")},
+                                      {QStringLiteral("session_id"), liveId},
+                                      {QStringLiteral("title"), QStringLiteral("  Agent \n named ")}});
+        QCOMPARE(renamed.value(QStringLiteral("result")).toObject().value(QStringLiteral("title")).toString(), QStringLiteral("Agent named"));
+        QCOMPARE(command(listSaved).value(QStringLiteral("result")).toArray().first().toObject()
+                     .value(QStringLiteral("title")).toString(), QStringLiteral("Agent named"));
+        QVERIFY(command({{QStringLiteral("action"), QStringLiteral("rename")}, {QStringLiteral("session_id"), QStringLiteral("s3")},
+                         {QStringLiteral("title"), QStringLiteral("Codex worker")}}).contains(QStringLiteral("result")));
+        QCOMPARE(command(list).value(QStringLiteral("result")).toArray().at(2).toObject().value(QStringLiteral("title")).toString(),
+                 QStringLiteral("Codex worker"));
+        // Nothing was asked yet, so there is nothing to name it from.
+        QVERIFY(command({{QStringLiteral("action"), QStringLiteral("rename")}, {QStringLiteral("session_id"), liveId}})
+                    .contains(QStringLiteral("error")));
 
         const QJsonObject close{{QStringLiteral("action"), QStringLiteral("close")}, {QStringLiteral("session_id"), liveId}};
         const QJsonObject remove{{QStringLiteral("action"), QStringLiteral("delete")}, {QStringLiteral("id"), savedId}};
@@ -1913,6 +1926,41 @@ private Q_SLOTS:
         }
         QVERIFY(namerSeen);
         QVERIFY(rulesSent);
+    }
+
+    void sessionRename()
+    {
+        Server s(fixture(synthetic("synthetic-attachments.jsonl")));
+        QVERIFY(s.initialize());
+        s.result(QStringLiteral("config/write"), {{QStringLiteral("session_naming"), false}});
+        const auto snap = s.start({{QStringLiteral("save"), true}}).value(QStringLiteral("result")).toObject()
+                              .value(QStringLiteral("session")).toObject();
+        const auto sid = snap.value(QStringLiteral("session_id"));
+        const QString savedId = snap.value(QStringLiteral("saved_id")).toString();
+        QVERIFY(s.waitState("idle"));
+        QCOMPARE(errorData(s.call(QStringLiteral("session/rename"), {{QStringLiteral("session_id"), sid}}))
+                     .value(QStringLiteral("kind")).toString(), QStringLiteral("nothing_to_name"));
+        s.result(QStringLiteral("turn/start"), {{QStringLiteral("session_id"), sid}, {QStringLiteral("text"), QStringLiteral("Look at these")}});
+        QVERIFY(s.waitMethod("turn/finished"));
+
+        // Without a title the provider names it, even with automatic naming off.
+        QCOMPARE(s.result(QStringLiteral("session/rename"), {{QStringLiteral("session_id"), sid}}).value(QStringLiteral("title")).toString(),
+                 QStringLiteral("I see a picture and a file"));
+        QCOMPARE(s.result(QStringLiteral("session/rename"), {{QStringLiteral("session_id"), sid}, {QStringLiteral("title"), QStringLiteral("Mine")}})
+                     .value(QStringLiteral("title")).toString(), QStringLiteral("Mine"));
+        const auto updated = s.waitNote([](const QJsonObject &n) {
+            return n.value(QStringLiteral("params")).toObject().value(QStringLiteral("session")).toObject()
+                       .value(QStringLiteral("title")).toString() == QLatin1String("Mine");
+        });
+        QVERIFY(updated);
+
+        s.result(QStringLiteral("session/close"), {{QStringLiteral("session_id"), sid}});
+        QCOMPARE(s.result(QStringLiteral("session/rename"), {{QStringLiteral("id"), savedId}, {QStringLiteral("title"), QStringLiteral("Closed one")}})
+                     .value(QStringLiteral("title")).toString(), QStringLiteral("Closed one"));
+        QCOMPARE(s.result(QStringLiteral("saved/list")).value(QStringLiteral("sessions")).toArray().first().toObject()
+                     .value(QStringLiteral("title")).toString(), QStringLiteral("Closed one"));
+        QCOMPARE(s.result(QStringLiteral("session/rename"), {{QStringLiteral("id"), savedId}}).value(QStringLiteral("title")).toString(),
+                 QStringLiteral("I see a picture and a file"));
     }
 
     void savedSessionsRestart_data()
