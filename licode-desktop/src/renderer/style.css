@@ -675,6 +675,8 @@ dialog.settings .dialog-body { flex: 1; min-height: 0; display: flex; flex-direc
 .settings-pane { overflow-y: auto; min-height: 0; padding-right: 4px; }
 .settings-pane[hidden] { display: none; }
 .system-prompt { display: block; width: 100%; margin: 4px 0 12px; resize: vertical; }
+.archive-toolbar { justify-content: space-between; }
+.archive-toolbar > p { flex: 1; margin: 0; }
 .archive-row { padding: 8px 0; border-bottom: 1px solid var(--hairline); }
 .archive-info { flex: 1; min-width: 0; overflow-wrap: anywhere; }
 .archive-title { border: 0; padding: 0; text-align: left; font-weight: 600; }

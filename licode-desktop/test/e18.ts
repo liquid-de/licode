@@ -1199,7 +1199,12 @@ async function main(): Promise<void> {
         if (rearchived && await openArchiveSettings()) {
           await js(`document.querySelector('.archive-row button[aria-label^="Delete "]').click()`);
           check('archive-delete-confirmation', await js<boolean>(`document.querySelector('dialog[open]:not(.settings) h2')?.textContent === 'Delete saved session?'`));
+          await js(`[...document.querySelectorAll('dialog[open]:not(.settings) button')].find(b => b.textContent === 'Cancel')?.click()`);
+          await waitFor(() => js<boolean>(`document.querySelectorAll('dialog').length === 1`), 5000);
+          await js(`document.querySelector('.archive-toolbar button.danger').click()`);
+          check('archive-delete-all-confirmation', await js<boolean>(`document.querySelector('dialog[open]:not(.settings) h2')?.textContent === 'Delete all archived sessions?'`));
           await js(`document.querySelector('dialog[open]:not(.settings) button.danger')?.click()`);
+          check('archive-delete-all-hides-button', await waitFor(() => js<boolean>(`document.querySelector('.archive-toolbar button.danger').hidden`), 5000));
           check('archive-deleted-from-settings', await waitFor(() => js<boolean>(`!!document.querySelector('dialog.settings[open]') && !document.querySelector('.archive-row')`), 5000));
         } else {
           check('archive-closed-session', false);
