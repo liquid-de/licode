@@ -3879,7 +3879,7 @@ function archivedSessionsPanel(): { content: HTMLElement; refresh: () => Promise
   const content = h('div', { 'aria-busy': 'false' });
   const status = h('p', { class: 'muted', role: 'status' });
   const list = h('div', { role: 'list' });
-  content.append(status, list);
+  let sessions: SavedSession[] = [];
   let latest = 0;
   let actionPending = false;
   const run = (action: () => Promise<void>) => async () => {
@@ -3891,6 +3891,44 @@ function archivedSessionsPanel(): { content: HTMLElement; refresh: () => Promise
       actionPending = false;
     }
   };
+  const deleteAll = h('button', { class: 'small danger', hidden: true, onclick: run(async () => {
+    const targets = sessions.slice();
+    if (!targets.length) return;
+    const ok = await showDialog<boolean>(
+      'Delete all archived sessions?',
+      (_b, close) => [
+        h('p', null, `This deletes ${targets.length === 1 ? 'the archived session' : `all ${targets.length} archived sessions`} from Licode and also deletes each runtime’s own transcript.`),
+        buttonRow(h('button', { onclick: () => close(false) }, 'Cancel'), h('button', { class: 'danger', onclick: () => close(true) }, 'Delete all')),
+      ],
+      false, false, true,
+    );
+    if (!ok) return;
+    const errors: string[] = [];
+    for (const saved of targets) {
+      const r = await call<{ deleted: boolean; closed?: string[]; runtime_copy_removed?: boolean; error?: string }>('saved/delete', { id: saved.id });
+      const title = visibleText(saved.title || folderName(saved.directory));
+      if (!r.ok) {
+        errors.push(`${title}: ${errorText(r.error)}`);
+        continue;
+      }
+      for (const id of r.result.closed ?? []) forgetClosedSession(id);
+      if (r.result.runtime_copy_removed === false && r.result.error) errors.push(`${title}: ${r.result.error}`);
+    }
+    await refreshSaved();
+    renderMain();
+    await refresh();
+    if (errors.length && dialogEl.open && content.isConnected) {
+      await showDialog<void>(
+        'Some sessions were not fully deleted',
+        (_b, close) => [
+          ...errors.map((e) => h('p', { class: 'notice error' }, visibleText(e))),
+          buttonRow(h('button', { class: 'primary', onclick: () => close() }, 'OK')),
+        ],
+        undefined, false, true,
+      );
+    }
+  }) }, 'Delete all…');
+  content.append(h('div', { class: 'row archive-toolbar' }, status, deleteAll), list);
 
   const refresh = async () => {
     const request = ++latest;
@@ -3901,11 +3939,15 @@ function archivedSessionsPanel(): { content: HTMLElement; refresh: () => Promise
     clear(list);
     content.setAttribute('aria-busy', 'false');
     if (!r.ok) {
+      sessions = [];
+      deleteAll.hidden = true;
       status.textContent = visibleText(errorText(r.error));
       return;
     }
-    status.textContent = r.result.sessions.length ? '' : 'No archived sessions.';
-    for (const saved of r.result.sessions) {
+    sessions = r.result.sessions;
+    deleteAll.hidden = !sessions.length;
+    status.textContent = sessions.length ? '' : 'No archived sessions.';
+    for (const saved of sessions) {
       const title = visibleText(saved.title || folderName(saved.directory));
       const row: HTMLDivElement = h('div', { class: 'row archive-row', role: 'listitem' },
         h('div', { class: 'archive-info' },
