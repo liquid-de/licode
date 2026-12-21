@@ -44,7 +44,7 @@ Every request except `initialize` needs an initialized connection.
 | `initialize` | `protocol_version: 1`, `client`, `developer_mode?` | `protocol_version`, `event_schema`, `server {name, version}`, `runtimes`, `tested_versions`, `permission_modes`, `efforts`, `developer_mode` |
 | `shutdown` | | `{}`; the server then exits |
 | `config/read` | | Licode's settings and any problems reading them |
-| `config/write` | `allow_bypass_permissions?`, `diff_max_file_bytes?`, `diff_max_total_bytes?` (1024 to 2^40), `claude_path?` and `codex_path?` (absolute, or `""` to clear), `appearance?` (`system`, `light` or `dark`), `share_system_prompt?` (boolean), `shared_system_prompt?`, `claude_system_prompt?`, `codex_system_prompt?` (strings, up to 32768 characters) | the new settings; files are written `0600` in a `0700` folder |
+| `config/write` | `allow_bypass_permissions?`, `diff_max_file_bytes?`, `diff_max_total_bytes?` (1024 to 2^40), `claude_path?` and `codex_path?` (absolute, or `""` to clear), `appearance?` (`system`, `light` or `dark`), `share_system_prompt?` (boolean), `shared_system_prompt?`, `claude_system_prompt?`, `codex_system_prompt?` (strings, up to 32768 characters), `session_naming?` (boolean), `session_naming_prompt?` (string, up to 4096 characters) | the new settings; files are written `0600` in a `0700` folder |
 | `runtime/check` | `runtime?` (`claude`, default, or `codex`), `claude_path?`, `codex_path?` | `runtime`, `found`, `path`, `source`, `override_error`, `version`, `version_error`, `version_status` (verified, unverified or refused), `tested`, `tested_versions`, `auth {logged_in, auth_method, api_provider, error}`; for Codex also `models` and `models_reported` (from `model/list`; a refused Codex is not started, and only `account.type` is read) |
 | `developer/setEnabled` | `enabled` | `{developer_mode}` |
 | `runtime/requestUsage` | `runtime` (`claude` or `codex`) | `{report, models}` with live account quota windows and reset times, using a temporary restricted runtime independently of chat sessions |
@@ -98,7 +98,9 @@ imported session in its own runtime (Claude `--resume --fork-session`, Codex
 an ephemeral `thread/fork`); the original is never changed, and the folder's
 trust rules apply as for any start. With `save: true` (or `resume: "saved:ID"`),
 the session is persisted under `$XDG_DATA_HOME/licode/sessions/` (`0700`/`0600`)
-and exposed as `saved_id` in session snapshots (`null` when unsaved). `resume: "saved:ID"`
+and exposed as `saved_id` in session snapshots (`null` when unsaved), with its
+`title`: the first prompt line, replaced by a generated name after the first turn
+when `session_naming` is on (`session/updated` and `saved/changed` follow). `resume: "saved:ID"`
 continues a saved session in place (Claude without `--no-session-persistence` or
 `--fork-session`; Codex with `thread/resume` and persistent threads). `initialize` reports `runtimes`
 (`claude`, `codex`) and `tested_versions` for each. The model must match `^[A-Za-z0-9][A-Za-z0-9._:/\[\]@-]*$`.

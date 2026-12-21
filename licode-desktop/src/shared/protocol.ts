@@ -95,6 +95,8 @@ export interface SessionSnapshot {
   // "RUNTIME:ID" of an imported session this one continues.
   resumed_from?: string | null;
   saved_id?: string | null;
+  // The saved session's title: a generated name, or the first prompt line.
+  title?: string;
   conversation: number;
   state: SessionState;
   mode: string;
@@ -300,6 +302,8 @@ export interface UserConfig {
   codex_system_prompt: string;
   gemini_system_prompt: string;
   local_system_prompt: string;
+  session_naming?: boolean;
+  session_naming_prompt?: string;
   gemini_api_key_set: boolean;
   gemini_api_key_in_config: boolean;
   gemini_base_url: string;

@@ -138,6 +138,18 @@ UserConfig loadUserConfig(const QString &directory)
                     cfg.shareSystemPrompt = it->toBool();
                 else
                     cfg.problems.append({QStringLiteral("settings.json"), QStringLiteral("shareSystemPrompt must be true or false")});
+            } else if (it.key() == QLatin1String("sessionNaming")) {
+                if (it->isBool())
+                    cfg.sessionNaming = it->toBool();
+                else
+                    cfg.problems.append({QStringLiteral("settings.json"), QStringLiteral("sessionNaming must be true or false")});
+            } else if (it.key() == QLatin1String("sessionNamingPrompt")) {
+                if (it->isString() && it->toString().size() <= kMaxSessionNamingPromptChars)
+                    cfg.sessionNamingPrompt = it->toString();
+                else
+                    cfg.problems.append({QStringLiteral("settings.json"),
+                                         QStringLiteral("sessionNamingPrompt must be a string of at most %1 characters")
+                                             .arg(kMaxSessionNamingPromptChars)});
             } else if (it.key() == QLatin1String("sharedSystemPrompt") || it.key() == QLatin1String("claudeSystemPrompt")
                        || it.key() == QLatin1String("codexSystemPrompt") || it.key() == QLatin1String("geminiSystemPrompt")
                        || it.key() == QLatin1String("localSystemPrompt")) {
@@ -318,6 +330,10 @@ bool saveUserSettings(const UserConfig &config, QString *error, const QString &d
         obj.insert(QStringLiteral("geminiSystemPrompt"), config.geminiSystemPrompt);
     if (!config.localSystemPrompt.isEmpty())
         obj.insert(QStringLiteral("localSystemPrompt"), config.localSystemPrompt);
+    if (!config.sessionNaming)
+        obj.insert(QStringLiteral("sessionNaming"), false);
+    if (!config.sessionNamingPrompt.isEmpty())
+        obj.insert(QStringLiteral("sessionNamingPrompt"), config.sessionNamingPrompt);
     return PrivateFiles::writeJson(directory + QStringLiteral("/settings.json"), obj, error);
 }
 

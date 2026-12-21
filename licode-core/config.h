@@ -15,6 +15,7 @@ namespace licode {
 
 inline constexpr qsizetype kMaxSystemPromptChars = 32768;
 inline constexpr qsizetype kMaxUserNameChars = 64;
+inline constexpr qsizetype kMaxSessionNamingPromptChars = 4096;
 
 // User configuration shared by the CLI and (later) the desktop app.
 // Lives only in the user's config directory: Licode reads no
@@ -48,6 +49,10 @@ struct UserConfig {
     QString codexSystemPrompt;
     QString geminiSystemPrompt;
     QString localSystemPrompt;
+    // Saved sessions get a short generated name after their first turn;
+    // off: the first line of the first prompt.
+    bool sessionNaming = true;
+    QString sessionNamingPrompt; // the user's extra naming rules
     QString claudePathOverride;     // empty when not set
     bool claudeOverrideSet = false; // a "path" key was present, even if invalid
     QString codexPathOverride;      // providers.json {"codex": {"path": ...}}

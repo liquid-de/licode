@@ -10,6 +10,7 @@ add_library(licode-cli-lib STATIC
     interactive.cpp interactive.h
     appserver.cpp appserver.h
     imagegeneration.cpp imagegeneration.h
+    sessionnamer.cpp sessionnamer.h
     importcmd.cpp importcmd.h
     diffrender.cpp diffrender.h
     terminal/textwidth.cpp terminal/textwidth.h
