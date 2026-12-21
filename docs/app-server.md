@@ -52,6 +52,7 @@ Every request except `initialize` needs an initialized connection.
 | `session/start` | `directory` or `scratch: true`, `save?` (boolean), `mode?`, `runtime?`, `model?` (`codex:<id>` also selects Codex), `effort?`, `trust?`, `always_trust?` (boolean), `resume?` (`RUNTIME:ID` from `import/list` or `saved:ID` from `saved/list`), `parent_session_id?`, `prompt?` | `{session}` (a snapshot; `runtime {name, version, version_status, session_id}`, `resumed_from`, `saved_id`) |
 | `session/list` | | `{sessions}` |
 | `session/close` | `session_id` | `{closed: true}`; stops the runtime, removes a scratch folder |
+| `session/rename` | `session_id` (live) or `id` (saved), `title?` (up to 200 characters) | `{title}`; without `title` the session's provider generates a name from the first prompt and reply, and the reply waits for it (`naming_failed`, `nothing_to_name`). An open saved session is renamed through its live session; `session/updated` and `saved/changed` follow |
 | `session/answerConfirmation` | `request_id`, `approved` | `{approved: false}` for a declined or expired request, or `{approved: true, …}` with the close or delete result |
 | `session/setTrust` | `session_id`, `trust` (`open_restricted` or `trust_project`) | `{session}` (starts a new conversation if the launch mode changes) |
 | `session/clear` | `session_id` | `{session}`: a new conversation in the same folder; refused during a turn |
@@ -247,6 +248,8 @@ licode session '{"action":"start","directory":"/home/me/another-project","runtim
 licode session '{"action":"list"}'
 licode session '{"action":"list","directory":"/home/me/another-project"}'
 licode session '{"action":"list_saved","directory":"/home/me/another-project"}'
+licode session '{"action":"rename","session_id":"s2","title":"Dock blur fix"}'
+licode session '{"action":"rename","session_id":"s2"}'
 licode session '{"action":"close","session_id":"s2"}'
 licode session '{"action":"delete","id":"saved-record-id"}'
 licode session '{"action":"status","session_id":"s2"}'
@@ -284,10 +287,12 @@ output?}`, where `status` is `running`, `retrying`, `passed` or `failed`.
 `list` returns the live sessions, including their current model and a
 `saved_id` when they have saved history. `list_saved` returns saved records
 for an exact absolute launch directory, even if the directory no longer exists.
-Use `close` with a live session ID to stop it and retain its saved history.
+`rename` sets the `title` of a live session (`session_id`) or a saved record
+(`id`); without `title` it generates one from the first prompt and reply, as
+`session/rename` does. Use `close` with a live session ID to stop it and retain its saved history.
 Use `delete` with a saved record ID to delete its saved history and runtime
 transcript and close any live session using that record. `close` acts at once;
-`delete` waits for desktop confirmation and returns `approved: false` on decline. In Plan mode they are
+`delete` waits for desktop confirmation and returns `approved: false` on decline. In Plan mode these three are
 unavailable. Close or delete the calling session last because that stops its turn.
 
 Workers run concurrently. By default they are nested under the requesting

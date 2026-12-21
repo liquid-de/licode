@@ -141,6 +141,7 @@ export const BRIDGE_METHODS: Record<string, Record<string, Field>> = {
   'recent/remove': { path: { type: 'string', required: true, max: 4096 } },
   'session/list': {},
   'session/close': { session_id: SESSION_ID },
+  'session/rename': { session_id: { type: 'string', max: 64 }, id: { type: 'string', max: 64 }, title: { type: 'string', max: 200 } },
   'session/clear': { session_id: SESSION_ID },
   'session/setTrust': { session_id: SESSION_ID, trust: { type: 'string', required: true, values: ['open_restricted', 'trust_project'] } },
   'session/readImage': { session_id: SESSION_ID, id: SESSION_ID },
