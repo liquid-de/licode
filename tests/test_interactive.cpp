@@ -743,7 +743,7 @@ private Q_SLOTS:
         Sandbox sb;
         sb.setClaudePath(fakeClaude());
         QProcessEnvironment env = fixtureEnv(sb, synthetic("synthetic-interactive.jsonl"));
-        env.insert(QStringLiteral("FAKE_CLAUDE_VERSION"), QStringLiteral("2.2.0 (Claude Code)"));
+        env.insert(QStringLiteral("FAKE_CLAUDE_VERSION"), QStringLiteral("2.0.1 (Claude Code)"));
         Pty pty;
         QVERIFY(pty.start({}, env, sb.project));
         QCOMPARE(pty.waitExit(), 5);

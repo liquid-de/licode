@@ -13,9 +13,9 @@ namespace licode {
 
 // One version policy for every runtime (docs/design.md, "Version mismatch"):
 //  - Verified: a version with recorded evidence;
-//  - Unverified: the same major.minor as a verified version, with a higher
-//    patch. It runs, with a visible "not verified" notice everywhere;
-//  - Refused: any other version (another major or minor, an older patch).
+//  - Unverified: newer than a verified version (any patch, minor or major).
+//    It runs, with a visible "not verified" notice everywhere;
+//  - Refused: older than every verified version.
 // An unreadable version is refused as well (RuntimeVersionCheck::text empty).
 enum class VersionStatus { Verified, Unverified, Refused };
 

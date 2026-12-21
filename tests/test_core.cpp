@@ -432,8 +432,9 @@ private Q_SLOTS:
         QCOMPARE(classifyVersion(2, 1, 346, versions), VersionStatus::Verified);
         QCOMPARE(classifyVersion(2, 1, 347, versions), VersionStatus::Unverified);
         QCOMPARE(classifyVersion(2, 1, 300, versions), VersionStatus::Refused);
-        QCOMPARE(classifyVersion(2, 2, 0, versions), VersionStatus::Refused);
-        QCOMPARE(classifyVersion(3, 0, 0, versions), VersionStatus::Refused);
+        QCOMPARE(classifyVersion(2, 2, 0, versions), VersionStatus::Unverified);
+        QCOMPARE(classifyVersion(3, 0, 0, versions), VersionStatus::Unverified);
+        QCOMPARE(classifyVersion(2, 0, 999, versions), VersionStatus::Refused);
     }
 
     // No weaker fallback: unsupported modes stay unsupported.

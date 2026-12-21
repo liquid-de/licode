@@ -541,7 +541,7 @@ private Q_SLOTS:
         Sandbox sb;
         sb.setClaudePath(fakeClaude());
         QProcessEnvironment env = withFixture(sb, recorded("e05-manual-deny.jsonl"));
-        env.insert(QStringLiteral("FAKE_CLAUDE_VERSION"), QStringLiteral("2.2.0 (Claude Code)"));
+        env.insert(QStringLiteral("FAKE_CLAUDE_VERSION"), QStringLiteral("2.0.1 (Claude Code)"));
         const Run r = runLicode(json("x"), env, sb.project);
         QCOMPARE(r.exitCode, 5);
         QCOMPARE(r.json().value(QStringLiteral("error")).toObject().value(QStringLiteral("kind")).toString(),

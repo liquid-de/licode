@@ -131,7 +131,8 @@ private Q_SLOTS:
         QCOMPARE(classifyVersion(0, 177, 5, versions), VersionStatus::Unverified);
         QCOMPARE(classifyVersion(0, 177, 3, versions), VersionStatus::Refused);
         QCOMPARE(classifyVersion(0, 178, 1, versions), VersionStatus::Unverified);
-        QCOMPARE(classifyVersion(0, 179, 0, versions), VersionStatus::Refused);
+        QCOMPARE(classifyVersion(0, 179, 0, versions), VersionStatus::Unverified);
+        QCOMPARE(classifyVersion(0, 176, 9, versions), VersionStatus::Refused);
         QVERIFY(!parseCodexVersion(QStringLiteral("claude 0.178.0")).has_value());
         QVERIFY(!parseCodexVersion(QStringLiteral("codex-cli 0.178.0-beta")));
         QVERIFY(!parseCodexVersion(QStringLiteral("codex-cli 0.178.99999999999999999999")));
@@ -890,7 +891,7 @@ private Q_SLOTS:
         Sandbox sb;
         QProcessEnvironment env = sb.env();
         if (setting == QLatin1String("version"))
-            env.insert(QStringLiteral("FAKE_CODEX_VERSION"), QStringLiteral("0.179.0"));
+            env.insert(QStringLiteral("FAKE_CODEX_VERSION"), QStringLiteral("0.176.0"));
         if (setting == QLatin1String("skills"))
             QDir().mkpath(sb.project + QStringLiteral("/.agents/skills/x"));
         const Run r = runLicode(args, env, sb.project);

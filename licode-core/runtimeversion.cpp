@@ -8,6 +8,8 @@
 #include "codex/codexprobe.h"
 #include "codex/codexversion.h"
 
+#include <tuple>
+
 namespace licode {
 
 QString versionStatusName(VersionStatus status)
@@ -26,16 +28,15 @@ QString versionStatusName(VersionStatus status)
 VersionStatus classifyVersion(int major, int minor, int patch, const QStringList &verified)
 {
     VersionStatus best = VersionStatus::Refused;
+    const auto version = std::make_tuple(major, minor, patch);
     for (const QString &v : verified) {
         const QStringList parts = v.split(QLatin1Char('.'));
         if (parts.size() != 3)
             continue;
-        const int vMajor = parts[0].toInt(), vMinor = parts[1].toInt(), vPatch = parts[2].toInt();
-        if (vMajor != major || vMinor != minor)
-            continue;
-        if (vPatch == patch)
+        const auto known = std::make_tuple(parts[0].toInt(), parts[1].toInt(), parts[2].toInt());
+        if (known == version)
             return VersionStatus::Verified;
-        if (vPatch < patch)
+        if (known < version)
             best = VersionStatus::Unverified;
     }
     return best;
