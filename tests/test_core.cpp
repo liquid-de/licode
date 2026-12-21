@@ -607,6 +607,11 @@ private Q_SLOTS:
         QCOMPARE(found->mode, QStringLiteral("manual"));
         QCOMPARE(found->trusted, true);
         QCOMPARE(found->turns, 3);
+        QJsonObject legacy = found->toJson();
+        legacy.remove(QStringLiteral("archived"));
+        const auto legacySession = SavedSession::fromJson(legacy);
+        QVERIFY(legacySession.has_value());
+        QVERIFY(!legacySession->archived);
 
         const QList<SavedSession> listed = store.list();
         QCOMPARE(listed.size(), 3);

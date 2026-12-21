@@ -267,7 +267,7 @@ export class Desktop {
       if (!this.server || !this.server.running)
         return { ok: false, error: { code: -32099, message: 'licode app-server is not running' } };
       const result = await this.server.request(checked.method, checked.params);
-      if (result.ok && checked.method === 'saved/list') {
+      if (result.ok && checked.method === 'saved/list' && checked.params.archived !== true) {
         // These folders were chosen in a previous app run and recorded by the server.
         for (const saved of result.result.sessions) {
           if (saved.directory_exists && typeof saved.directory === 'string') this.grantDirectory(saved.directory);

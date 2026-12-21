@@ -1853,6 +1853,23 @@ private Q_SLOTS:
                  QStringLiteral("rewind_unavailable"));
     }
 
+    void cannotArchiveBusySession()
+    {
+        Server s(fixture(synthetic("synthetic-interactive.jsonl")));
+        QVERIFY(s.initialize());
+        const auto started = s.start({{QStringLiteral("save"), true}});
+        const auto session = started.value(QStringLiteral("result")).toObject().value(QStringLiteral("session")).toObject();
+        const QJsonObject saved{{QStringLiteral("id"), session.value(QStringLiteral("saved_id"))}};
+        QVERIFY(s.waitState("idle"));
+        QVERIFY(!s.result(QStringLiteral("turn/start"), {{QStringLiteral("session_id"), session.value(QStringLiteral("session_id"))},
+                                                        {QStringLiteral("text"), QStringLiteral("edit hello.txt")}}).isEmpty());
+        QVERIFY(s.waitMethod("approval/requested"));
+        QCOMPARE(errorData(s.call(QStringLiteral("saved/archive"), saved)).value(QStringLiteral("kind")).toString(),
+                 QStringLiteral("session_active"));
+        QCOMPARE(s.result(QStringLiteral("saved/list")).value(QStringLiteral("sessions")).toArray().size(), 1);
+        QCOMPARE(s.result(QStringLiteral("session/list")).value(QStringLiteral("sessions")).toArray().size(), 1);
+    }
+
     void savedSessionsRestart_data()
     {
         QTest::addColumn<QString>("runtime");
@@ -1872,9 +1889,18 @@ private Q_SLOTS:
         QVERIFY(!savedId.isEmpty());
         QVERIFY(s.waitState("idle"));
         const auto sid = snap.value(QStringLiteral("session_id"));
+        const QJsonObject saved{{QStringLiteral("id"), savedId}};
+        const QJsonObject archive{{QStringLiteral("archived"), true}};
+        const QString reference = QStringLiteral("saved:") + savedId;
+        const QJsonObject resume{{QStringLiteral("resume"), reference}};
         s.result(QStringLiteral("turn/start"), {{QStringLiteral("session_id"), sid},
                                                 {QStringLiteral("text"), QStringLiteral("Remember this prompt")}});
         QVERIFY(s.waitMethod("turn/finished"));
+        const auto archived = s.result(QStringLiteral("saved/archive"), saved).value(QStringLiteral("session")).toObject();
+        QCOMPARE(archived.value(QStringLiteral("archived")), QJsonValue(true));
+        QVERIFY(s.waitMethod("session/closed"));
+        QVERIFY(s.waitMethod("saved/changed"));
+        QVERIFY(s.result(QStringLiteral("saved/list")).value(QStringLiteral("sessions")).toArray().isEmpty());
         s.result(QStringLiteral("shutdown"));
         QVERIFY(s.waitExit(10000));
         s.notes.clear();
@@ -1883,18 +1909,22 @@ private Q_SLOTS:
         s.p.start();
         QVERIFY(s.p.waitForStarted(10000));
         QVERIFY(s.initialize());
-        const auto entries = s.result(QStringLiteral("saved/list")).value(QStringLiteral("sessions")).toArray();
+        const auto entries = s.result(QStringLiteral("saved/list"), archive).value(QStringLiteral("sessions")).toArray();
         QCOMPARE(entries.size(), 1);
         const auto record = entries.first().toObject();
         QCOMPARE(record.value(QStringLiteral("id")).toString(), savedId);
         QCOMPARE(record.value(QStringLiteral("title")).toString(), QStringLiteral("Remember this prompt"));
         QCOMPARE(record.value(QStringLiteral("turns")).toInt(), 1);
-        const auto history = s.result(QStringLiteral("saved/read"), {{QStringLiteral("id"), savedId}});
+        const auto history = s.result(QStringLiteral("saved/read"), saved);
         QVERIFY(QJsonDocument(history).toJson().contains(runtime == QLatin1String("codex")
                     ? "Hello from fake Codex." : "I see a picture and a file."));
         const QString runtimeId = record.value(QStringLiteral("runtime_session_id")).toString();
         QVERIFY(!runtimeId.isEmpty());
-        const auto resumed = s.start({{QStringLiteral("resume"), QString(QStringLiteral("saved:") + savedId)}});
+        QCOMPARE(errorData(s.start(resume)).value(QStringLiteral("kind")).toString(), QStringLiteral("session_archived"));
+        const auto restored = s.result(QStringLiteral("saved/restore"), saved).value(QStringLiteral("session")).toObject();
+        QCOMPARE(restored.value(QStringLiteral("archived")), QJsonValue(false));
+        QCOMPARE(restored.value(QStringLiteral("runtime_session_id")).toString(), runtimeId);
+        const auto resumed = s.start(resume);
         QVERIFY(resumed.contains(QStringLiteral("result")));
         QVERIFY(s.waitState("idle"));
         if (runtime == QLatin1String("claude")) {
@@ -1912,6 +1942,9 @@ private Q_SLOTS:
         QVERIFY(QJsonDocument(continued).toJson().contains("Remember this prompt"));
         QVERIFY(QJsonDocument(continued).toJson().contains("Second prompt"));
         QCOMPARE(continued.value(QStringLiteral("session")).toObject().value(QStringLiteral("turns")).toInt(), 2);
+        QVERIFY(!s.result(QStringLiteral("saved/archive"), saved).isEmpty());
+        QCOMPARE(s.result(QStringLiteral("saved/delete"), saved).value(QStringLiteral("deleted")), QJsonValue(true));
+        QVERIFY(s.result(QStringLiteral("saved/list"), archive).value(QStringLiteral("sessions")).toArray().isEmpty());
     }
 
     void codexPlanReview()

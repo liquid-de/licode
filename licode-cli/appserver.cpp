@@ -480,6 +480,7 @@ struct ServerSession {
         QList<PromptAttachment> attachments;
     };
     std::optional<Edit> edit;
+    bool sideQuestionPending = false;
     PermissionMode mode = PermissionMode::Manual;
     QString model;
     std::optional<ReasoningEffort> effort;
@@ -879,7 +880,7 @@ private:
             const QString directory = sessionDirectoryFilter(p, true);
             QJsonArray sessions;
             for (const SavedSession &saved : SessionStore().list()) {
-                if (saved.directory == directory) {
+                if (!saved.archived && saved.directory == directory) {
                     sessions.append(QJsonObject{{QStringLiteral("id"), saved.id},
                                                 {QStringLiteral("title"), saved.title},
                                                 {QStringLiteral("runtime"), runtimeName(saved.runtime)},
@@ -1230,9 +1231,13 @@ private:
         if (m == QLatin1String("import/list"))
             return importList(p, id);
         if (m == QLatin1String("saved/list"))
-            return savedList();
+            return savedList(p);
         if (m == QLatin1String("saved/read"))
             return savedRead(p);
+        if (m == QLatin1String("saved/archive"))
+            return savedSetArchived(p, true);
+        if (m == QLatin1String("saved/restore"))
+            return savedSetArchived(p, false);
         if (m == QLatin1String("saved/delete"))
             return savedDelete(p);
         if (m == QLatin1String("recent/list"))
@@ -1736,9 +1741,10 @@ private:
         const qint64 limit = (what.isEmpty() || what == QLatin1String("sessions"))
             ? p.integer("limit", 1, 5000).value_or(200)
             : 200;
+        const bool hideArchived = p.boolean("hide_archived").value_or(false);
         const RuntimeStores stores = RuntimeStores::fromEnvironment(
             runtimeEnvironment(QProcessEnvironment::systemEnvironment(), {}).environment);
-        m_workers.start([this, id, what, runtime, limit, stores] {
+        m_workers.start([this, id, what, runtime, limit, hideArchived, stores] {
             QJsonObject result;
             if (what == QLatin1String("skills")) {
                 QJsonArray a;
@@ -1748,13 +1754,23 @@ private:
                 }
                 result = QJsonObject{{QStringLiteral("skills"), a}};
             } else {
-                const QList<ImportedSession> sessions = listImportedSessions(stores, runtime);
+                QList<ImportedSession> sessions = listImportedSessions(stores, runtime);
                 if (what == QLatin1String("projects")) {
                     QJsonArray a;
                     for (const ImportedProject &pr : importedProjects(sessions))
                         a.append(pr.toJson());
                     result = QJsonObject{{QStringLiteral("projects"), a}};
                 } else {
+                    if (hideArchived) {
+                        QSet<QPair<Runtime, QString>> archived;
+                        for (const SavedSession &saved : SessionStore().list()) {
+                            if (saved.archived && !saved.runtimeSessionId.isEmpty())
+                                archived.insert({saved.runtime, saved.runtimeSessionId});
+                        }
+                        sessions.removeIf([&archived](const ImportedSession &s) {
+                            return archived.contains({s.runtime, s.id});
+                        });
+                    }
                     QJsonArray a;
                     for (const ImportedSession &se : sessions) {
                         if (a.size() >= limit)
@@ -1961,6 +1977,8 @@ private:
             saved = SessionStore().find(resume.mid(6));
             if (!saved)
                 throw RpcFailure{InvalidParams, QStringLiteral("no saved session \"%1\"").arg(resume.mid(6))};
+            if (saved->archived)
+                throw wrongState(QStringLiteral("session_archived"), QStringLiteral("Restore the archived session before opening it"));
             if (runtimeChoice && *runtimeChoice != saved->runtime)
                 Params::bad(QStringLiteral("\"resume\" names a different runtime"));
             runtimeChoice = saved->runtime;
@@ -2379,12 +2397,16 @@ private:
             notify(QStringLiteral("session/controlFailed"),
                    {{QStringLiteral("session_id"), id}, {QStringLiteral("message"), message}});
         });
-        connect(c, &AgentSession::sideQuestionAnswered, this, [this, id](const QString &requestId, const QString &answer) {
+        connect(c, &AgentSession::sideQuestionAnswered, this, [this, find, id](const QString &requestId, const QString &answer) {
+            if (ServerSession *s = find())
+                s->sideQuestionPending = false;
             notify(QStringLiteral("session/sideAnswer"), {{QStringLiteral("session_id"), id},
                                                           {QStringLiteral("request_id"), requestId},
                                                           {QStringLiteral("text"), answer}});
         });
-        connect(c, &AgentSession::sideQuestionFailed, this, [this, id](const QString &requestId, const QString &message) {
+        connect(c, &AgentSession::sideQuestionFailed, this, [this, find, id](const QString &requestId, const QString &message) {
+            if (ServerSession *s = find())
+                s->sideQuestionPending = false;
             notify(QStringLiteral("session/sideAnswer"), {{QStringLiteral("session_id"), id},
                                                           {QStringLiteral("request_id"), requestId},
                                                           {QStringLiteral("error"), message}});
@@ -2491,12 +2513,15 @@ private:
         return o;
     }
 
-    QJsonValue savedList()
+    QJsonValue savedList(const Params &p)
     {
         requireSafeProfile();
+        const bool archived = p.boolean("archived").value_or(false);
         QJsonArray out;
-        for (const SavedSession &saved : SessionStore().list())
-            out.append(savedJson(saved));
+        for (const SavedSession &saved : SessionStore().list()) {
+            if (saved.archived == archived)
+                out.append(savedJson(saved));
+        }
         return QJsonObject{{QStringLiteral("sessions"), out}};
     }
 
@@ -2518,6 +2543,36 @@ private:
         return QJsonObject{{QStringLiteral("session"), savedJson(saved)},
                            {QStringLiteral("events"), events},
                            {QStringLiteral("truncated"), truncated}};
+    }
+
+    QJsonValue savedSetArchived(const Params &p, bool archived)
+    {
+        SavedSession saved = savedParam(p);
+        if (saved.archived == archived)
+            return QJsonObject{{QStringLiteral("session"), savedJson(saved)}};
+
+        ServerSession *live = nullptr;
+        if (archived) {
+            for (const auto &[id, session] : m_sessions) {
+                if (!session->saved || session->saved->id != saved.id)
+                    continue;
+                const auto state = session->agent ? session->agent->state() : AgentSession::State::Ended;
+                if ((state != AgentSession::State::Idle && state != AgentSession::State::Ended)
+                    || session->edit || session->verifyProcess || session->imageJob || session->sideQuestionPending) {
+                    throw wrongState(QStringLiteral("session_active"), QStringLiteral("Wait for the session to finish before archiving it"));
+                }
+                live = session.get();
+                break;
+            }
+        }
+        saved.archived = archived;
+        QString error;
+        if (!SessionStore().save(saved, &error))
+            throw refusal(Refused, ExitFailure, archived ? QStringLiteral("archive_failed") : QStringLiteral("restore_failed"), error);
+        if (live)
+            removeSession(*live);
+        notify(QStringLiteral("saved/changed"), {});
+        return QJsonObject{{QStringLiteral("session"), savedJson(saved)}};
     }
 
     // Deletes the record, its events and the runtime's copy. A live session
@@ -2693,6 +2748,7 @@ private:
 
     void stopAgent(ServerSession &s)
     {
+        s.sideQuestionPending = false;
         cancelVerify(s);
         if (s.edit)
             finishEdit(s, QStringLiteral("Session closed during rewind"));
@@ -3031,6 +3087,7 @@ private:
         QString why;
         if (!liveAgent(s).askSideQuestion(requestId, text, history, &why))
             throw wrongState(QStringLiteral("side_question_unavailable"), why);
+        s.sideQuestionPending = true;
         return QJsonObject{{QStringLiteral("request_id"), requestId}};
     }
 

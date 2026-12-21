@@ -48,6 +48,7 @@ const PATHS: Record<string, string[]> = {
   output: ['M6 3.5h8.5L19 8v12.5H6z', 'M9.5 14.5l2.5 2.5 2.5-2.5', 'M12 10v7'],
   layers: ['M12 4l8 4-8 4-8-4z', 'M4 12l8 4 8-4', 'M4 16l8 4 8-4'],
   trash: ['M5 7h14', 'M9.5 7V5h5v2', 'M7 7l.8 12.5h8.4L17 7'],
+  archive: ['M4 5h16v4H4z', 'M6 9v10h12V9', 'M10 13h4'],
 };
 
 export function icon(name: keyof typeof PATHS | string, label?: string): SVGSVGElement {

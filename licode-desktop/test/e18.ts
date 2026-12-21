@@ -1162,6 +1162,50 @@ async function main(): Promise<void> {
         }
       }
     }
+    if (listed) {
+      const archiveViaMenu = async (selector: string, title?: string) => {
+        await js(`[...document.querySelectorAll(${JSON.stringify(selector)})].find(row =>
+          ${title === undefined} || row.querySelector('.session-name')?.textContent === ${JSON.stringify(title)}
+        )?.querySelector('.session-menu')?.click()`);
+        await js(`[...document.querySelectorAll('#menu .menu-label')].find(label => label.textContent === 'Archive')?.closest('button')?.click()`);
+        return waitFor(async () => {
+          const r = await req('saved/list', { archived: true });
+          return r.ok && r.result.sessions.some((s: { id: string }) => s.id === savedId)
+            && await js<boolean>(`!document.querySelector('dialog[open]') && !document.querySelector('.session-item.active')`);
+        }, 5000);
+      };
+      const openArchiveSettings = async () => {
+        await js(`document.querySelector('#welcome-settings').click()`);
+        if (!await waitFor(() => js<boolean>(`!!document.querySelector('dialog.settings[open]')`), 5000)) return false;
+        await js(`document.querySelector('[role="tab"][data-tab="archive"]').click()`);
+        return waitFor(() => js<boolean>(`!!document.querySelector('.archive-row')`), 5000);
+      };
+      const archived = await archiveViaMenu('.session-item.active');
+      check('archive-live-session-without-confirmation', archived);
+      const archiveOpened = archived && await openArchiveSettings();
+      check('archived-session-in-settings', archiveOpened);
+      if (archiveOpened) {
+        const title = await js<string>(`document.querySelector('.archive-title').textContent`);
+        await js(`document.querySelector('.archive-title').click()`);
+        const previewed = await waitFor(() => js<boolean>(`document.querySelector('dialog[open]:not(.settings) .imported-transcript')?.textContent.includes('Hello from fake Codex.')`), 5000);
+        check('archived-session-preview', previewed);
+        await js(`document.querySelector('dialog[open]:not(.settings) .dialog-header button')?.click()`);
+        await js(`document.querySelector('.archive-row button[aria-label^="Restore "]').click()`);
+        const restored = await waitFor(() => js<boolean>(`!document.querySelector('.archive-row')
+          && [...document.querySelectorAll('.session-item .session-name')].some(name => name.textContent === ${JSON.stringify(title)})`), 5000);
+        check('archive-restore-to-sidebar', restored);
+        await js(`document.querySelector('dialog.settings .dialog-header button').click()`);
+        const rearchived = restored && await archiveViaMenu('.session-item', title);
+        if (rearchived && await openArchiveSettings()) {
+          await js(`document.querySelector('.archive-row button[aria-label^="Delete "]').click()`);
+          check('archive-delete-confirmation', await js<boolean>(`document.querySelector('dialog[open]:not(.settings) h2')?.textContent === 'Delete saved session?'`));
+          await js(`document.querySelector('dialog[open]:not(.settings) button.danger')?.click()`);
+          check('archive-deleted-from-settings', await waitFor(() => js<boolean>(`!!document.querySelector('dialog.settings[open]') && !document.querySelector('.archive-row')`), 5000));
+        } else {
+          check('archive-closed-session', false);
+        }
+      }
+    }
     await desktop.server?.stop();
   }
 

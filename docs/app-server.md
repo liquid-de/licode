@@ -66,10 +66,12 @@ Every request except `initialize` needs an initialized connection.
 | `turn/start` | `session_id`, `text`, `attachments?` | `{turn}`; `text` may be empty when there are attachments |
 | `turn/interrupt` | `session_id`, optional `turn` (current turn count) | `{state}`; open approvals close and `turn/finished` follows. Supplying `turn` targets that turn and makes repeat requests while interrupting safe. |
 | `approval/answer` | `session_id`, `request_id`, `decision` (`allow`, `deny`, `allow_and_switch_mode`), `mode?`, `answers?`, `message?` | Only the options listed in the approval are accepted. For question requests, `allow` requires one answer array per question, containing zero-based option indices or custom text strings. `message` (with `deny` only) is passed to the runtime as feedback, e.g. how to revise a plan (Claude and Codex). |
-| `import/list` | `what?` (`sessions`, default; `projects`; `skills`), `runtime?`, `limit?` (1–5000, default 200) | `{sessions, total}`, `{projects}` or `{skills}` from the user's own Claude Code and Codex stores, read only and redacted |
+| `import/list` | `what?` (`sessions`, default; `projects`; `skills`), `runtime?`, `limit?` (1–5000, default 200), `hide_archived?` (boolean, sessions only) | `{sessions, total}`, `{projects}` or `{skills}` from the user's own Claude Code and Codex stores, read only and redacted. `hide_archived` filters runtime transcripts linked to archived Licode sessions. |
 | `import/read` | `ref` (`RUNTIME:ID`) | `{session, entries [{role, text, tool?, timestamp}], truncated}` |
-| `saved/list` | | `{sessions}` saved in `$XDG_DATA_HOME/licode/sessions/`, newest first (`id`, `title`, `directory`, `directory_exists`, `runtime`, `runtime_session_id`, `model`, `effort`, `mode`, `trusted`, `created`, `updated`, `turns`, `session_id`) |
+| `saved/list` | `archived?` (boolean, default false) | `{sessions}` saved in `$XDG_DATA_HOME/licode/sessions/`, newest first (`id`, `title`, `directory`, `directory_exists`, `runtime`, `runtime_session_id`, `model`, `effort`, `mode`, `trusted`, `created`, `updated`, `turns`, `session_id`, `archived`) |
 | `saved/read` | `id` | `{session, events, truncated}`: the saved record and its redacted event log |
+| `saved/archive` | `id` | `{session}` with `archived: true`. Closes an idle or ended live session after saving the archive state. Rejects active work. |
+| `saved/restore` | `id` | `{session}` with `archived: false`. Restores the session to the regular list and allows it to resume. |
 | `saved/delete` | `id` | `{deleted, closed, runtime_copy_removed, runtime_files_removed, error}`: closes any live session using `id`, removes Licode's record and events, and deletes the runtime's own transcript |
 | `recent/list` | | `{folders}` (`path`, `display`, `exists`, `last_used`), most recent first, up to 20 |
 | `recent/remove` | `path` | `{folders}`: the updated recent-folders list |
@@ -208,7 +210,7 @@ and the runtime keeps its restricted launch.
 | `session/closed` | `{session_id}` when a live session is removed |
 | `session/confirmationRequested` | `{request_id, action, source_id, target_id, title, directory}` for an agent-requested delete |
 | `session/confirmationCancelled` | `{request_id}` when the requesting turn or connection ends |
-| `saved/changed` | `{}` after a saved session is deleted |
+| `saved/changed` | `{}` after a saved session is archived, restored or deleted |
 | `session/controlFailed` | a model, mode or effort change the runtime refused |
 | `session/usage` | the `/usage` report (limits, extra usage), or why it is unavailable |
 | `session/sideAnswer` | `{session_id, request_id, text}` or `{session_id, request_id, error}` for a `session/sideQuestion` |

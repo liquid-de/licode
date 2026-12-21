@@ -129,7 +129,6 @@ let localModelsData: LocalModelsListResult | null = null;
 let nativeCommands: NativeCommand[] = [];
 const activePulls = new Map<string, LocalModelPullProgress>();
 let pullProgressListener: ((p: LocalModelPullProgress) => void) | null = null;
-// The user's own Claude Code and Codex history (import/list).
 interface SavedSession {
   id: string;
   title: string;
@@ -150,6 +149,7 @@ let recentFolders: RecentFolder[] = [];
 const openingSaved = new Set<string>();
 let imported: ImportedSession[] = [];
 let importedTotal = 0;
+let importedRequest = 0;
 let current: string | null = null;
 let developerMode = false;
 let serverDown = false;
@@ -354,19 +354,22 @@ function showDialog<T>(
   build: (body: HTMLElement, close: (v: T) => void) => Child[] | void,
   fallback: T,
   kind: boolean | 'settings' | 'search' | 'editor' = false,
+  nested = false,
 ): Promise<T> {
   return new Promise<T>((resolve) => {
-    if (dialogEl.open) dialogEl.close();
-    clear(dialogEl);
-    dialogEl.className = typeof kind === 'string' ? kind : kind ? 'wide' : '';
+    const dialog = nested ? h('dialog') : dialogEl;
+    if (nested) document.body.appendChild(dialog);
+    if (dialog.open) dialog.close();
+    clear(dialog);
+    dialog.className = typeof kind === 'string' ? kind : kind ? 'wide' : '';
     let value = fallback;
     let done = false;
     const close = (v: T) => {
       value = v;
-      dialogEl.close();
+      dialog.close();
     };
-    const titleId = 'dialog-title';
-    dialogEl.setAttribute('aria-labelledby', titleId);
+    const titleId = nested ? 'nested-dialog-title' : 'dialog-title';
+    dialog.setAttribute('aria-labelledby', titleId);
     const body = h('div', { class: 'dialog-body' });
     const header = h(
       'header',
@@ -374,19 +377,20 @@ function showDialog<T>(
       h('h2', { id: titleId }, title),
       h('button', { class: 'tool-button', tooltip: 'Close', 'aria-label': 'Close', onclick: () => close(fallback) }, icon('close')),
     );
-    append(dialogEl, header, body);
+    append(dialog, header, body);
     const extra = build(body, close);
     if (extra) append(body, ...extra);
-    dialogEl.addEventListener(
+    dialog.addEventListener(
       'close',
       () => {
         if (done) return;
         done = true;
+        if (nested) dialog.remove();
         resolve(value);
       },
       { once: true },
     );
-    dialogEl.showModal();
+    dialog.showModal();
     hideTooltip();
   });
 }
@@ -944,6 +948,7 @@ function savedRow(saved: SavedSession): HTMLElement {
   }, h('span', { class: 'session-name' }, visibleText(saved.title || folderName(saved.directory)))));
   addSessionMenu(row, () => [
     { label: 'Open session', run: () => void openSaved(saved) },
+    { label: 'Archive', icon: 'archive', disabled: openingSaved.has(saved.id), run: () => void archiveSaved(saved.id) },
     { label: 'Delete saved session…', icon: 'trash', danger: true, run: () => void deleteSaved(saved) },
   ]);
   return row;
@@ -965,7 +970,25 @@ async function openSaved(saved: SavedSession): Promise<void> {
   }
 }
 
-async function deleteSaved(saved: Pick<SavedSession, 'id' | 'title' | 'directory' | 'runtime'>): Promise<void> {
+async function archiveSaved(id: string): Promise<void> {
+  const r = await call('saved/archive', { id });
+  if (!r.ok) {
+    await showSessionChangeError('Could not archive the session', r.error, false);
+  }
+}
+
+async function showSessionChangeError(title: string, error: RpcError, nested: boolean): Promise<void> {
+  await showDialog<void>(
+    title,
+    (_body, close) => [
+      h('p', { class: 'notice error' }, visibleText(errorText(error))),
+      buttonRow(h('button', { class: 'primary', onclick: () => close() }, 'OK')),
+    ],
+    undefined, false, nested,
+  );
+}
+
+async function deleteSaved(saved: Pick<SavedSession, 'id' | 'title' | 'directory' | 'runtime'>, nested = false): Promise<boolean> {
   const label = visibleText(saved.title || folderName(saved.directory));
   const ok = await showDialog<boolean>(
     'Delete saved session?',
@@ -973,13 +996,13 @@ async function deleteSaved(saved: Pick<SavedSession, 'id' | 'title' | 'directory
       h('p', null, `This deletes “${label}” from Licode and also deletes ${runtimeTitle(saved.runtime)}’s own transcript for this session.`),
       buttonRow(h('button', { onclick: () => close(false) }, 'Cancel'), h('button', { class: 'danger', onclick: () => close(true) }, 'Delete')),
     ],
-    false,
+    false, false, nested,
   );
-  if (!ok) return;
+  if (!ok) return false;
   const r = await call<{ deleted: boolean; closed?: string[]; runtime_copy_removed?: boolean; error?: string }>('saved/delete', { id: saved.id });
   if (!r.ok) {
-    await showLaunchError(r.error);
-    return;
+    await showSessionChangeError('Could not delete the session', r.error, nested);
+    return false;
   }
   for (const id of r.result.closed ?? []) {
     forgetClosedSession(id);
@@ -991,11 +1014,12 @@ async function deleteSaved(saved: Pick<SavedSession, 'id' | 'title' | 'directory
         h('p', { class: 'notice error' }, visibleText(r.result.error!)),
         buttonRow(h('button', { class: 'primary', onclick: () => close() }, 'OK')),
       ],
-      undefined,
+      undefined, false, nested,
     );
   }
   await refreshSaved();
   renderMain();
+  return true;
 }
 
 async function refreshRecent(): Promise<void> {
@@ -1108,8 +1132,9 @@ function renderImported(list: HTMLElement): void {
 }
 
 async function refreshImported(): Promise<void> {
-  const r = await call<{ sessions: ImportedSession[]; total: number }>('import/list', { what: 'sessions', limit: 100 });
-  if (!r.ok) return;
+  const request = ++importedRequest;
+  const r = await call<{ sessions: ImportedSession[]; total: number }>('import/list', { what: 'sessions', limit: 100, hide_archived: true });
+  if (!r.ok || request !== importedRequest) return;
   imported = r.result.sessions;
   importedTotal = r.result.total;
   renderSidebar();
@@ -1508,13 +1533,22 @@ function sessionActions(ui: SessionUI): MenuItem[] {
     items.unshift({ label: 'Open parent session', run: () => selectSession(parent) });
   }
   if (developerMode) items.push({ label: 'Events…', icon: 'events', run: () => openDebug(ui) });
+  const savedId = s.saved_id;
   items.push(
     { separator: true, label: '' },
     { label: 'Compact context', icon: 'refresh', disabled: s.state !== 'idle', run: () => void compactContext(ui) },
     { label: 'New conversation', icon: 'refresh', disabled: s.state === 'busy' || s.state === 'interrupting', run: () => void clearConversation(ui) },
     { label: 'Close session', icon: 'close', danger: true, run: () => void closeSession(s.session_id) },
-    ...(s.saved_id ? [{ label: 'Delete saved session…', icon: 'trash', danger: true, run: () => void deleteSaved({ id: s.saved_id!, title: sessionTitle(ui), directory: s.project.launch_dir, runtime: s.runtime.name }) }] : []),
   );
+  if (savedId) {
+    items.push(
+      { label: 'Archive', icon: 'archive',
+        disabled: (s.state !== 'idle' && s.state !== 'ended') || ui.side.pending || !!ui.editor?.sending,
+        run: () => void archiveSaved(savedId) },
+      { label: 'Delete saved session…', icon: 'trash', danger: true,
+        run: () => void deleteSaved({ id: savedId, title: sessionTitle(ui), directory: s.project.launch_dir, runtime: s.runtime.name }) },
+    );
+  }
   return items;
 }
 
@@ -3791,6 +3825,89 @@ function openDebug(ui: SessionUI): void {
 
 // ------------------------------------------------------------------ settings
 
+async function viewArchivedSession(saved: SavedSession, row: HTMLElement): Promise<void> {
+  const r = await call<{ events: SessionEvent[]; truncated: boolean }>('saved/read', { id: saved.id });
+  if (!dialogEl.open || !row.isConnected) return;
+  if (!r.ok) {
+    await showSessionChangeError('Could not read the session', r.error, true);
+    return;
+  }
+  const entries = h('div', { class: 'imported-transcript', 'aria-label': 'Transcript', tabindex: 0 });
+  for (const e of r.result.events) {
+    const user = e.type === 'turn_started';
+    if (!user && e.type !== 'text') continue;
+    const text = typeof e.text === 'string' ? e.text : '';
+    const attachments = user && Array.isArray(e.attachments) ? e.attachments as AttachmentSummary[] : [];
+    if (!text && !attachments.length) continue;
+    entries.appendChild(h('div', { class: `msg ${user ? 'user' : 'assistant'}` },
+      h('div', { class: 'msg-head' }, user ? 'You' : runtimeTitle(saved.runtime)),
+      text ? h('div', { class: 'msg-body' }, visibleText(text)) : null,
+      attachments.length ? sentChips(attachments) : null,
+    ));
+  }
+  await showDialog<void>(
+    visibleText(saved.title || folderName(saved.directory)),
+    () => [
+      h('p', { class: 'muted small' }, visibleText(saved.directory)),
+      r.result.truncated ? h('p', { class: 'notice warn' }, 'Only the most recent messages are available.') : null,
+      entries.childElementCount ? entries : h('p', { class: 'muted' }, 'No messages saved.'),
+    ],
+    undefined, true, true,
+  );
+}
+
+function archivedSessionsPanel(): { content: HTMLElement; refresh: () => Promise<void> } {
+  const content = h('div', { 'aria-busy': 'false' });
+  const status = h('p', { class: 'muted', role: 'status' });
+  const list = h('div', { role: 'list' });
+  content.append(status, list);
+  let latest = 0;
+  let actionPending = false;
+  const run = (action: () => Promise<void>) => async () => {
+    if (actionPending) return;
+    actionPending = true;
+    try {
+      await action();
+    } finally {
+      actionPending = false;
+    }
+  };
+
+  const refresh = async () => {
+    const request = ++latest;
+    content.setAttribute('aria-busy', 'true');
+    status.textContent = 'Loading archived sessions…';
+    const r = await call<{ sessions: SavedSession[] }>('saved/list', { archived: true });
+    if (request !== latest) return;
+    clear(list);
+    content.setAttribute('aria-busy', 'false');
+    if (!r.ok) {
+      status.textContent = visibleText(errorText(r.error));
+      return;
+    }
+    status.textContent = r.result.sessions.length ? '' : 'No archived sessions.';
+    for (const saved of r.result.sessions) {
+      const title = visibleText(saved.title || folderName(saved.directory));
+      const row: HTMLDivElement = h('div', { class: 'row archive-row', role: 'listitem' },
+        h('div', { class: 'archive-info' },
+          h('button', { class: 'archive-title', onclick: run(() => viewArchivedSession(saved, row)) }, title),
+          h('div', { class: 'muted small' }, visibleText(saved.directory)),
+        ),
+        h('button', { class: 'small', 'aria-label': `Restore ${title}`, onclick: run(async () => {
+          const restored = await call('saved/restore', { id: saved.id });
+          if (restored.ok) await refresh();
+          else if (dialogEl.open && content.isConnected) await showSessionChangeError('Could not restore the session', restored.error, true);
+        }) }, 'Restore'),
+        h('button', { class: 'small danger', 'aria-label': `Delete ${title}`, onclick: run(async () => {
+          if (await deleteSaved(saved, true)) await refresh();
+        }) }, 'Delete…'),
+      );
+      list.appendChild(row);
+    }
+  };
+  return { content, refresh };
+}
+
 async function openSettings(initialTab = 'general'): Promise<void> {
   const cfg = await call<UserConfig>('config/read');
   if (!cfg.ok) {
@@ -4752,6 +4869,7 @@ async function openSettings(initialTab = 'general'): Promise<void> {
         }
         renderImportPreview(r.result);
       });
+      const archive = archivedSessionsPanel();
       const sections: [string, string, string, Child[]][] = [
         [
           'general',
@@ -4911,6 +5029,7 @@ async function openSettings(initialTab = 'general'): Promise<void> {
             h('div', { class: 'row' }, h('label', { for: 'diff-total' }, 'Snapshot memory budget (MiB)'), maxTotal),
           ],
         ],
+        ['archive', 'Archived sessions', 'archive', [archive.content]],
       ];
       const tabs = h('div', { class: 'settings-tabs', role: 'tablist', 'aria-orientation': 'vertical' });
       const panes = h('div', { class: 'settings-pane-box' });
@@ -4922,6 +5041,9 @@ async function openSettings(initialTab = 'general'): Promise<void> {
         }
         if (id === 'skills') {
           void refreshSkillsTab();
+        }
+        if (id === 'archive') {
+          void archive.refresh();
         }
         if (id === 'usage') {
           void refreshUsage('claude');
@@ -5082,6 +5204,7 @@ function onNotification(n: Notification): void {
   }
   if (n.method === 'saved/changed') {
     void refreshSaved();
+    void refreshImported();
     return;
   }
   if (n.method === 'localModels/pullProgress') {

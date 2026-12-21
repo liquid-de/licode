@@ -109,7 +109,7 @@ export class SidePane {
     return this.isOpen;
   }
 
-  private get pending(): boolean {
+  get pending(): boolean {
     return this.entries.some((e) => e.response === undefined && e.error === undefined);
   }
 

@@ -40,6 +40,7 @@ struct SavedSession {
     QDateTime created;
     QDateTime updated;
     int turns = 0;
+    bool archived = false;
 
     QJsonObject toJson() const;
     static std::optional<SavedSession> fromJson(const QJsonObject &o);

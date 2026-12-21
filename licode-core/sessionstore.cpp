@@ -89,6 +89,7 @@ QJsonObject SavedSession::toJson() const
         {QStringLiteral("created"), isoTime(created)},
         {QStringLiteral("updated"), isoTime(updated)},
         {QStringLiteral("turns"), turns},
+        {QStringLiteral("archived"), archived},
     };
 }
 
@@ -112,6 +113,7 @@ std::optional<SavedSession> SavedSession::fromJson(const QJsonObject &o)
     s.created = parseTime(o.value(QStringLiteral("created")));
     s.updated = parseTime(o.value(QStringLiteral("updated")));
     s.turns = std::max(0, o.value(QStringLiteral("turns")).toInt());
+    s.archived = o.value(QStringLiteral("archived")).toBool();
     return s;
 }
 
