@@ -684,25 +684,6 @@ function selectSession(id: string | null): void {
   renderMain();
 }
 
-async function closeSession(id: string): Promise<void> {
-  const ui = sessions.get(id);
-  if (!ui) return;
-  if (ui.snap.state === 'busy' || ui.approvals.length) {
-    const ok = await showDialog<boolean>(
-      'Close this session?',
-      (_b, close) => [
-        h('p', null, `A turn is running. Closing stops ${rt(ui)} and discards this conversation.`),
-        buttonRow(h('button', { onclick: () => close(false) }, 'Cancel'), h('button', { class: 'danger', onclick: () => close(true) }, 'Close session')),
-      ],
-      false,
-    );
-    if (!ok) return;
-  }
-  const closed = await call('session/close', { session_id: id });
-  if (!closed.ok) { await showLaunchError(closed.error); return; }
-  forgetClosedSession(id);
-}
-
 function forgetClosedSession(id: string): void {
   const ui = sessions.get(id);
   if (!ui) return;
@@ -1538,17 +1519,14 @@ function sessionActions(ui: SessionUI): MenuItem[] {
     { separator: true, label: '' },
     { label: 'Compact context', icon: 'refresh', disabled: s.state !== 'idle', run: () => void compactContext(ui) },
     { label: 'New conversation', icon: 'refresh', disabled: s.state === 'busy' || s.state === 'interrupting', run: () => void clearConversation(ui) },
-    { label: 'Close session', icon: 'close', danger: true, run: () => void closeSession(s.session_id) },
   );
-  if (savedId) {
-    items.push(
-      { label: 'Archive', icon: 'archive',
-        disabled: (s.state !== 'idle' && s.state !== 'ended') || ui.side.pending || !!ui.editor?.sending,
-        run: () => void archiveSaved(savedId) },
-      { label: 'Delete saved session…', icon: 'trash', danger: true,
-        run: () => void deleteSaved({ id: savedId, title: sessionTitle(ui), directory: s.project.launch_dir, runtime: s.runtime.name }) },
-    );
-  }
+  items.push(
+    { label: 'Archive', icon: 'archive',
+      disabled: !savedId || (s.state !== 'idle' && s.state !== 'ended') || ui.side.pending || !!ui.editor?.sending,
+      run: () => { if (savedId) void archiveSaved(savedId); } },
+    { label: 'Delete…', icon: 'trash', danger: true, disabled: !savedId,
+      run: () => { if (savedId) void deleteSaved({ id: savedId, title: sessionTitle(ui), directory: s.project.launch_dir, runtime: s.runtime.name }); } },
+  );
   return items;
 }
 
@@ -2087,7 +2065,8 @@ function renderDetails(ui: SessionUI | undefined): void {
       { class: 'details-actions' },
       h('button', { disabled: s.state !== 'idle', onclick: () => void compactContext(ui) }, 'Compact context'),
       h('button', { disabled: s.state === 'busy' || s.state === 'interrupting', tooltip: 'The Session diff keeps its start', onclick: () => void clearConversation(ui) }, 'New conversation'),
-      h('button', { class: 'danger-outline', onclick: () => void closeSession(s.session_id) }, 'Close session'),
+      h('button', { disabled: !s.saved_id || (s.state !== 'idle' && s.state !== 'ended'), onclick: () => void archiveSaved(s.saved_id!) }, 'Archive'),
+      h('button', { class: 'danger-outline', disabled: !s.saved_id, onclick: () => void deleteSaved({ id: s.saved_id!, title: sessionTitle(ui), directory: s.project.launch_dir, runtime: s.runtime.name }) }, 'Delete…'),
     ),
   );
   box.scrollTop = scroll;
